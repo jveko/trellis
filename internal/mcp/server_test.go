@@ -1325,9 +1325,9 @@ func TestStructuredErrorPayloads(t *testing.T) {
 		want := structuredToolError{
 			Code:    "invalid_request",
 			Message: "at least one url is required",
-			Hint:    "provider options: auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; provide 1-20 valid http(s) URLs and valid formats",
+			Hint:    "provider options: auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; provide 1-20 valid http(s) URLs and valid formats",
 		}
-		wantText := "Error [invalid_request]: at least one url is required Hint: provider options: auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; provide 1-20 valid http(s) URLs and valid formats"
+		wantText := "Error [invalid_request]: at least one url is required Hint: provider options: auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; provide 1-20 valid http(s) URLs and valid formats"
 		assertToolError(t, res, want, wantText)
 	})
 
@@ -1663,14 +1663,14 @@ func TestToolInputSchemaEnums(t *testing.T) {
 	assertEnum(t, searchProps, "mode", []string{"auto", "web", "news", "social", "docs", "research", "github", "pdf"})
 	assertEnum(t, searchProps, "intent", []string{"auto", "factual", "status", "comparison", "tutorial", "exploratory", "news", "resource"})
 	assertEnum(t, searchProps, "strategy", []string{"auto", "fast", "balanced", "verify", "deep", "max"})
-	assertEnum(t, searchProps, "provider", []string{"auto", "tavily", "firecrawl", "exa", "xai", "brave", "parallel", "perplexity", "you", "linkup", "kagi", "serper", "serpapi", "searxng", "arxiv", "semantic_scholar", "pubmed", "social"})
+	assertEnum(t, searchProps, "provider", []string{"auto", "tavily", "firecrawl", "exa", "epochal", "xai", "brave", "parallel", "perplexity", "you", "linkup", "kagi", "serper", "serpapi", "searxng", "arxiv", "semantic_scholar", "pubmed", "social"})
 	assertItemEnum(t, searchProps, "sources", []string{"web", "x"})
 	assertEnum(t, searchProps, "time_range", []string{"day", "week", "month", "year"})
 	assertEnum(t, searchProps, "search_depth", []string{"basic", "advanced", "fast", "ultra-fast", "auto", "lite", "deep", "deep-lite", "deep-reasoning", "instant"})
 	assertEnum(t, searchProps, "response_format", []string{"auto", "concise", "full"})
 
 	extractProps := propsFor(t, "extract_url")
-	assertEnum(t, extractProps, "provider", []string{"auto", "native", "firecrawl", "parallel", "you", "exa", "tavily", "perplexity", "linkup", "kagi", "jina", "nimble", "brightdata", "apify"})
+	assertEnum(t, extractProps, "provider", []string{"auto", "native", "firecrawl", "parallel", "you", "exa", "epochal", "tavily", "perplexity", "linkup", "kagi", "jina", "nimble", "brightdata", "apify"})
 	for _, field := range []string{"schema", "prompt", "extraction_depth"} {
 		if _, ok := extractProps[field]; !ok {
 			t.Errorf("extract_url schema missing property %q", field)
@@ -1804,7 +1804,7 @@ func TestActionableErrors(t *testing.T) {
 			wantCode:   "invalid_request",
 			wantSubs: []string{
 				"Error [invalid_request]: at least one url is required",
-				"Hint: provider options: auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; provide 1-20 valid http(s) URLs and valid formats",
+				"Hint: provider options: auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; provide 1-20 valid http(s) URLs and valid formats",
 			},
 		},
 		{
@@ -1815,7 +1815,7 @@ func TestActionableErrors(t *testing.T) {
 			wantCode:   "invalid_request",
 			wantSubs: []string{
 				`Error [invalid_request]: unknown extract provider "bogus"`,
-				"Hint: provider options: auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; call trellis_health to see configured providers",
+				"Hint: provider options: auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; call trellis_health to see configured providers",
 			},
 		},
 		{

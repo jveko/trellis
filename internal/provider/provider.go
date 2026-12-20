@@ -75,7 +75,7 @@ func (e *HTTPError) Error() string {
 // rate limiting for the named provider (mysearch EXHAUSTED_STATUS table).
 func IsExhaustedStatus(providerName string, status int) bool {
 	switch providerName {
-	case "firecrawl", "exa", "brave", "parallel", "perplexity", "you":
+	case "firecrawl", "exa", "epochal", "brave", "parallel", "perplexity", "you":
 		return status == http.StatusPaymentRequired || status == http.StatusTooManyRequests
 	case "tavily":
 		return status == http.StatusTooManyRequests || status == 432 || status == 433
@@ -112,6 +112,7 @@ var defaultPacingPolicy = pacingPolicy{ratePerSec: 20, burst: 20, concurrency: 1
 var defaultPacingPolicies = map[string]pacingPolicy{
 	"firecrawl":        {ratePerSec: 10.0 / 60.0, burst: 10, concurrency: 2},
 	"exa":              {ratePerSec: 10, burst: 10, concurrency: 8},
+	"epochal":          {ratePerSec: 10, burst: 10, concurrency: 8},
 	"tavily":           {ratePerSec: 100.0 / 60.0, burst: 100, concurrency: 8},
 	"you":              {ratePerSec: 10, burst: 10, concurrency: 8},
 	"parallel":         {ratePerSec: 600.0 / 60.0, burst: 600, concurrency: 16},

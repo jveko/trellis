@@ -49,6 +49,7 @@ type Config struct {
 	Tavily               ProviderConfig
 	Firecrawl            ProviderConfig
 	Exa                  ProviderConfig
+	Epochal              ProviderConfig
 	Xai                  ProviderConfig
 	Brave                ProviderConfig
 	Parallel             ProviderConfig
@@ -103,8 +104,8 @@ func Load(getenv func(string) string) (Config, error) {
 		ExtractMaxTotalChars: 100000,
 		ProviderCosts:        make(map[string]float64, 24),
 		ProviderWeights:      make(map[string]float64, 24),
-		ProviderPriority:     []string{"exa", "firecrawl", "parallel", "perplexity", "linkup", "kagi", "serper", "serpapi", "tavily", "brave", "you", "searxng", "arxiv", "semantic_scholar", "pubmed", "jina", "nimble", "brightdata", "apify", "newapi", "xai"},
-		ExtractPriority:      []string{"firecrawl", "parallel", "you", "nimble", "brightdata", "jina", "exa", "tavily", "apify", "linkup", "kagi", "perplexity"},
+		ProviderPriority:     []string{"epochal", "exa", "firecrawl", "parallel", "perplexity", "linkup", "kagi", "serper", "serpapi", "tavily", "brave", "you", "searxng", "arxiv", "semantic_scholar", "pubmed", "jina", "nimble", "brightdata", "apify", "newapi", "xai"},
+		ExtractPriority:      []string{"firecrawl", "parallel", "you", "nimble", "brightdata", "jina", "exa", "epochal", "tavily", "apify", "linkup", "kagi", "perplexity"},
 		PubmedTool:           "trellis",
 		SearxngCategories:    []string{"general"},
 		SearxngMaxPages:      2,
@@ -211,7 +212,7 @@ func Load(getenv func(string) string) (Config, error) {
 				continue
 			}
 			switch name {
-			case "tavily", "firecrawl", "exa", "xai", "brave", "parallel", "perplexity", "you",
+			case "tavily", "firecrawl", "exa", "epochal", "xai", "brave", "parallel", "perplexity", "you",
 				"linkup", "kagi", "serper", "serpapi", "jina", "nimble", "brightdata", "apify",
 				"newapi", "searxng", "arxiv", "semantic_scholar", "pubmed":
 			default:
@@ -237,7 +238,7 @@ func Load(getenv func(string) string) (Config, error) {
 				continue
 			}
 			switch name {
-			case "native", "firecrawl", "tavily", "exa", "you", "parallel", "nimble", "brightdata", "apify", "jina", "linkup", "kagi", "perplexity":
+			case "native", "firecrawl", "tavily", "exa", "epochal", "you", "parallel", "nimble", "brightdata", "apify", "jina", "linkup", "kagi", "perplexity":
 			default:
 				return Config{}, fmt.Errorf("TRELLIS_EXTRACT_PRIORITY: unknown provider %q", name)
 			}
@@ -321,6 +322,7 @@ func Load(getenv func(string) string) (Config, error) {
 		{"TAVILY", &cfg.Tavily},
 		{"FIRECRAWL", &cfg.Firecrawl},
 		{"EXA", &cfg.Exa},
+		{"EPOCHAL", &cfg.Epochal},
 		{"XAI", &cfg.Xai},
 		{"BRAVE", &cfg.Brave},
 		{"PARALLEL", &cfg.Parallel},

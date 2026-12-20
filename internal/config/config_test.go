@@ -99,10 +99,10 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.NativeAllowedDomains != nil {
 		t.Fatalf("NativeAllowedDomains = %#v, want nil", cfg.NativeAllowedDomains)
 	}
-	if want := []string{"exa", "firecrawl", "parallel", "perplexity", "linkup", "kagi", "serper", "serpapi", "tavily", "brave", "you", "searxng", "arxiv", "semantic_scholar", "pubmed", "jina", "nimble", "brightdata", "apify", "newapi", "xai"}; !reflect.DeepEqual(cfg.ProviderPriority, want) {
+	if want := []string{"epochal", "exa", "firecrawl", "parallel", "perplexity", "linkup", "kagi", "serper", "serpapi", "tavily", "brave", "you", "searxng", "arxiv", "semantic_scholar", "pubmed", "jina", "nimble", "brightdata", "apify", "newapi", "xai"}; !reflect.DeepEqual(cfg.ProviderPriority, want) {
 		t.Fatalf("ProviderPriority = %#v, want %#v", cfg.ProviderPriority, want)
 	}
-	if want := []string{"firecrawl", "parallel", "you", "nimble", "brightdata", "jina", "exa", "tavily", "apify", "linkup", "kagi", "perplexity"}; !reflect.DeepEqual(cfg.ExtractPriority, want) {
+	if want := []string{"firecrawl", "parallel", "you", "nimble", "brightdata", "jina", "exa", "epochal", "tavily", "apify", "linkup", "kagi", "perplexity"}; !reflect.DeepEqual(cfg.ExtractPriority, want) {
 		t.Fatalf("ExtractPriority = %#v, want %#v", cfg.ExtractPriority, want)
 	}
 	if cfg.StateFlushInterval != 10*time.Second {
@@ -191,6 +191,8 @@ func TestLoadOverridesAllFields(t *testing.T) {
 		"TRELLIS_FIRECRAWL_WEIGHT":          "2.5",
 		"TRELLIS_EXA_COST":                  "0.03",
 		"TRELLIS_EXA_WEIGHT":                "3.5",
+		"TRELLIS_EPOCHAL_COST":              "0.22",
+		"TRELLIS_EPOCHAL_WEIGHT":            "22.5",
 		"TRELLIS_XAI_COST":                  "0.04",
 		"TRELLIS_XAI_WEIGHT":                "4.5",
 		"TRELLIS_BRAVE_COST":                "0.05",
@@ -234,6 +236,8 @@ func TestLoadOverridesAllFields(t *testing.T) {
 		"TRELLIS_FIRECRAWL_BASE_URL":        " https://firecrawl.example ",
 		"TRELLIS_EXA_API_KEYS":              " ex1 , ex2 ",
 		"TRELLIS_EXA_BASE_URL":              " https://exa.example ",
+		"TRELLIS_EPOCHAL_API_KEYS":          " ep1 , ep2 ",
+		"TRELLIS_EPOCHAL_BASE_URL":          " https://epochal.example ",
 		"TRELLIS_XAI_API_KEY":               " x1 ",
 		"TRELLIS_XAI_API_KEYS":              " x2, x1 ",
 		"TRELLIS_XAI_BASE_URL":              " https://xai.example/v1 ",
@@ -394,6 +398,7 @@ func TestLoadOverridesAllFields(t *testing.T) {
 		"tavily":           0.01,
 		"firecrawl":        0.02,
 		"exa":              0.03,
+		"epochal":          0.22,
 		"xai":              0.04,
 		"brave":            0.05,
 		"parallel":         0.06,
@@ -420,6 +425,7 @@ func TestLoadOverridesAllFields(t *testing.T) {
 		"tavily":           1.5,
 		"firecrawl":        2.5,
 		"exa":              3.5,
+		"epochal":          22.5,
 		"xai":              4.5,
 		"brave":            5.5,
 		"parallel":         6.5,
@@ -459,6 +465,12 @@ func TestLoadOverridesAllFields(t *testing.T) {
 	}
 	if cfg.Exa.BaseURL != "https://exa.example" {
 		t.Fatalf("Exa.BaseURL = %q, want trimmed URL", cfg.Exa.BaseURL)
+	}
+	if !reflect.DeepEqual(cfg.Epochal.APIKeys, []string{"ep1", "ep2"}) {
+		t.Fatalf("Epochal.APIKeys = %#v, want [ep1 ep2]", cfg.Epochal.APIKeys)
+	}
+	if cfg.Epochal.BaseURL != "https://epochal.example" {
+		t.Fatalf("Epochal.BaseURL = %q, want trimmed URL", cfg.Epochal.BaseURL)
 	}
 	if !reflect.DeepEqual(cfg.Xai.APIKeys, []string{"x1", "x2"}) {
 		t.Fatalf("Xai.APIKeys = %#v, want [x1 x2]", cfg.Xai.APIKeys)
@@ -549,7 +561,7 @@ func TestNativeAllowedDomainsParsing(t *testing.T) {
 
 func TestProviderPriorityParsing(t *testing.T) {
 	t.Parallel()
-	defaultPriority := []string{"exa", "firecrawl", "parallel", "perplexity", "linkup", "kagi", "serper", "serpapi", "tavily", "brave", "you", "searxng", "arxiv", "semantic_scholar", "pubmed", "jina", "nimble", "brightdata", "apify", "newapi", "xai"}
+	defaultPriority := []string{"epochal", "exa", "firecrawl", "parallel", "perplexity", "linkup", "kagi", "serper", "serpapi", "tavily", "brave", "you", "searxng", "arxiv", "semantic_scholar", "pubmed", "jina", "nimble", "brightdata", "apify", "newapi", "xai"}
 	tests := []struct {
 		name string
 		raw  string
@@ -559,7 +571,7 @@ func TestProviderPriorityParsing(t *testing.T) {
 		{name: "single provider", raw: " Brave ", want: []string{"brave"}},
 		{name: "explicit env replaces default order", raw: "brave,tavily,exa", want: []string{"brave", "tavily", "exa"}},
 		{name: "new providers accepted", raw: " Parallel , PERPLEXITY, you ", want: []string{"parallel", "perplexity", "you"}},
-		{name: "all additional providers accepted", raw: " linkup,KAGI,serper,serpapi,jina,nimble,brightdata,apify,newapi,searxng,arxiv,semantic_scholar,pubmed ", want: []string{"linkup", "kagi", "serper", "serpapi", "jina", "nimble", "brightdata", "apify", "newapi", "searxng", "arxiv", "semantic_scholar", "pubmed"}},
+		{name: "all additional providers accepted", raw: " epochal, linkup,KAGI,serper,serpapi,jina,nimble,brightdata,apify,newapi,searxng,arxiv,semantic_scholar,pubmed ", want: []string{"epochal", "linkup", "kagi", "serper", "serpapi", "jina", "nimble", "brightdata", "apify", "newapi", "searxng", "arxiv", "semantic_scholar", "pubmed"}},
 		{name: "blank env yields default", raw: "   ", want: defaultPriority},
 		{name: "empty env yields default", raw: "", want: defaultPriority},
 	}
@@ -609,7 +621,7 @@ func TestProviderPriorityValidation(t *testing.T) {
 
 func TestExtractPriorityParsing(t *testing.T) {
 	t.Parallel()
-	defaultPriority := []string{"firecrawl", "parallel", "you", "nimble", "brightdata", "jina", "exa", "tavily", "apify", "linkup", "kagi", "perplexity"}
+	defaultPriority := []string{"firecrawl", "parallel", "you", "nimble", "brightdata", "jina", "exa", "epochal", "tavily", "apify", "linkup", "kagi", "perplexity"}
 	tests := []struct {
 		name string
 		raw  string
@@ -618,7 +630,7 @@ func TestExtractPriorityParsing(t *testing.T) {
 		{name: "trims lowercases dedupes and allows native", raw: " Native, Firecrawl ,native,, EXA ", want: []string{"native", "firecrawl", "exa"}},
 		{name: "single extract provider", raw: " Tavily ", want: []string{"tavily"}},
 		{name: "explicit env replaces default order", raw: "perplexity,tavily,native", want: []string{"perplexity", "tavily", "native"}},
-		{name: "all extract providers accepted", raw: "native,firecrawl,tavily,exa,you,parallel,nimble,brightdata,apify,jina,linkup,kagi,perplexity", want: []string{"native", "firecrawl", "tavily", "exa", "you", "parallel", "nimble", "brightdata", "apify", "jina", "linkup", "kagi", "perplexity"}},
+		{name: "all extract providers accepted", raw: "native,firecrawl,tavily,exa,epochal,you,parallel,nimble,brightdata,apify,jina,linkup,kagi,perplexity", want: []string{"native", "firecrawl", "tavily", "exa", "epochal", "you", "parallel", "nimble", "brightdata", "apify", "jina", "linkup", "kagi", "perplexity"}},
 		{name: "blank env yields default", raw: "   ", want: defaultPriority},
 		{name: "empty env yields default", raw: "", want: defaultPriority},
 	}
@@ -679,6 +691,7 @@ var providerViews = []providerView{
 	{name: "tavily", singular: "TRELLIS_TAVILY_API_KEY", plural: "TRELLIS_TAVILY_API_KEYS", costEnv: "TRELLIS_TAVILY_COST", weightEnv: "TRELLIS_TAVILY_WEIGHT", get: func(c config.Config) config.ProviderConfig { return c.Tavily }},
 	{name: "firecrawl", singular: "TRELLIS_FIRECRAWL_API_KEY", plural: "TRELLIS_FIRECRAWL_API_KEYS", costEnv: "TRELLIS_FIRECRAWL_COST", weightEnv: "TRELLIS_FIRECRAWL_WEIGHT", get: func(c config.Config) config.ProviderConfig { return c.Firecrawl }},
 	{name: "exa", singular: "TRELLIS_EXA_API_KEY", plural: "TRELLIS_EXA_API_KEYS", costEnv: "TRELLIS_EXA_COST", weightEnv: "TRELLIS_EXA_WEIGHT", get: func(c config.Config) config.ProviderConfig { return c.Exa }},
+	{name: "epochal", singular: "TRELLIS_EPOCHAL_API_KEY", plural: "TRELLIS_EPOCHAL_API_KEYS", costEnv: "TRELLIS_EPOCHAL_COST", weightEnv: "TRELLIS_EPOCHAL_WEIGHT", get: func(c config.Config) config.ProviderConfig { return c.Epochal }},
 	{name: "xai", singular: "TRELLIS_XAI_API_KEY", plural: "TRELLIS_XAI_API_KEYS", costEnv: "TRELLIS_XAI_COST", weightEnv: "TRELLIS_XAI_WEIGHT", get: func(c config.Config) config.ProviderConfig { return c.Xai }},
 	{name: "brave", singular: "TRELLIS_BRAVE_API_KEY", plural: "TRELLIS_BRAVE_API_KEYS", costEnv: "TRELLIS_BRAVE_COST", weightEnv: "TRELLIS_BRAVE_WEIGHT", get: func(c config.Config) config.ProviderConfig { return c.Brave }},
 	{name: "parallel", singular: "TRELLIS_PARALLEL_API_KEY", plural: "TRELLIS_PARALLEL_API_KEYS", costEnv: "TRELLIS_PARALLEL_COST", weightEnv: "TRELLIS_PARALLEL_WEIGHT", get: func(c config.Config) config.ProviderConfig { return c.Parallel }},
@@ -825,6 +838,7 @@ func TestProviderKeysWiredPerProvider(t *testing.T) {
 		"TRELLIS_TAVILY_API_KEY":     "t1",
 		"TRELLIS_FIRECRAWL_API_KEY":  "f1",
 		"TRELLIS_EXA_API_KEY":        "e1",
+		"TRELLIS_EPOCHAL_API_KEY":    "ep1",
 		"TRELLIS_XAI_API_KEY":        "x1",
 		"TRELLIS_BRAVE_API_KEY":      "b1",
 		"TRELLIS_PARALLEL_API_KEY":   "pa1",
@@ -837,13 +851,14 @@ func TestProviderKeysWiredPerProvider(t *testing.T) {
 	if !reflect.DeepEqual(cfg.Tavily.APIKeys, []string{"t1"}) ||
 		!reflect.DeepEqual(cfg.Firecrawl.APIKeys, []string{"f1"}) ||
 		!reflect.DeepEqual(cfg.Exa.APIKeys, []string{"e1"}) ||
+		!reflect.DeepEqual(cfg.Epochal.APIKeys, []string{"ep1"}) ||
 		!reflect.DeepEqual(cfg.Xai.APIKeys, []string{"x1"}) ||
 		!reflect.DeepEqual(cfg.Brave.APIKeys, []string{"b1"}) ||
 		!reflect.DeepEqual(cfg.Parallel.APIKeys, []string{"pa1"}) ||
 		!reflect.DeepEqual(cfg.Perplexity.APIKeys, []string{"pe1"}) ||
 		!reflect.DeepEqual(cfg.You.APIKeys, []string{"yo1"}) {
-		t.Fatalf("provider keys = tavily %v firecrawl %v exa %v xai %v brave %v parallel %v perplexity %v you %v",
-			cfg.Tavily.APIKeys, cfg.Firecrawl.APIKeys, cfg.Exa.APIKeys, cfg.Xai.APIKeys, cfg.Brave.APIKeys,
+		t.Fatalf("provider keys = tavily %v firecrawl %v exa %v epochal %v xai %v brave %v parallel %v perplexity %v you %v",
+			cfg.Tavily.APIKeys, cfg.Firecrawl.APIKeys, cfg.Exa.APIKeys, cfg.Epochal.APIKeys, cfg.Xai.APIKeys, cfg.Brave.APIKeys,
 			cfg.Parallel.APIKeys, cfg.Perplexity.APIKeys, cfg.You.APIKeys)
 	}
 }

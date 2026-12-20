@@ -13,12 +13,12 @@ var (
 	searchModeValues     = []string{"auto", "web", "news", "social", "docs", "research", "github", "pdf"}
 	searchIntentValues   = []string{"auto", "factual", "status", "comparison", "tutorial", "exploratory", "news", "resource"}
 	searchStrategyValues = []string{"auto", "fast", "balanced", "verify", "deep", "max"}
-	searchProviderValues = []string{"auto", "tavily", "firecrawl", "exa", "xai", "brave", "parallel", "perplexity", "you", "linkup", "kagi", "serper", "serpapi", "searxng", "arxiv", "semantic_scholar", "pubmed", "social"}
+	searchProviderValues = []string{"auto", "tavily", "firecrawl", "exa", "epochal", "xai", "brave", "parallel", "perplexity", "you", "linkup", "kagi", "serper", "serpapi", "searxng", "arxiv", "semantic_scholar", "pubmed", "social"}
 	sourceValues         = []string{"web", "x"}
 	timeRangeValues      = []string{"day", "week", "month", "year"}
 	searchDepthValues    = []string{"basic", "advanced", "fast", "ultra-fast", "auto", "lite", "deep", "deep-lite", "deep-reasoning", "instant"}
 	responseFormatValues = []string{"auto", "concise", "full"}
-	extractProviderVals  = []string{"auto", "native", "firecrawl", "parallel", "you", "exa", "tavily", "perplexity", "linkup", "kagi", "jina", "nimble", "brightdata", "apify"}
+	extractProviderVals  = []string{"auto", "native", "firecrawl", "parallel", "you", "exa", "epochal", "tavily", "perplexity", "linkup", "kagi", "jina", "nimble", "brightdata", "apify"}
 	mapProviderVals      = []string{"auto", "firecrawl", "tavily"}
 	mapProviderItemVals  = []string{"firecrawl", "tavily"}
 	researchStrategyVals = []string{"auto", "fast", "balanced", "verify", "deep"}

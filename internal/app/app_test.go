@@ -836,6 +836,7 @@ var allProviderHealthSpecs = []providerHealthSpec{
 	{name: "tavily", search: true, extract: true},
 	{name: "firecrawl", search: true, extract: true},
 	{name: "exa", search: true, extract: true},
+	{name: "epochal", search: true, extract: true},
 	{name: "xai", search: true},
 	{name: "brave", search: true},
 	{name: "parallel", search: true, extract: true},

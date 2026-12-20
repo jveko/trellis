@@ -91,13 +91,13 @@ func classifyToolError(err error) ToolError {
 		return ToolError{
 			Code:    "invalid_request",
 			Message: err.Error(),
-			Hint:    "provider options: auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; call trellis_health to see configured providers",
+			Hint:    "provider options: auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; call trellis_health to see configured providers",
 		}
 	case errors.As(err, &extractInvalid):
 		return ToolError{
 			Code:    "invalid_request",
 			Message: err.Error(),
-			Hint:    "provider options: auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; provide 1-20 valid http(s) URLs and valid formats",
+			Hint:    "provider options: auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; provide 1-20 valid http(s) URLs and valid formats",
 		}
 	case errors.As(err, &extractFailures):
 		info := extract.ClassifyError(err)

@@ -116,7 +116,7 @@ func TestRunStratumFilter(t *testing.T) {
 
 func clearProviderEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"TAVILY", "FIRECRAWL", "EXA", "XAI", "BRAVE", "PARALLEL", "PERPLEXITY", "YOU"} {
+	for _, name := range []string{"TAVILY", "FIRECRAWL", "EXA", "EPOCHAL", "XAI", "BRAVE", "PARALLEL", "PERPLEXITY", "YOU"} {
 		t.Setenv("TRELLIS_"+name+"_API_KEY", "")
 		t.Setenv("TRELLIS_"+name+"_API_KEYS", "")
 	}
@@ -183,6 +183,7 @@ func TestBuildProvidersIsolatesInstances(t *testing.T) {
 		Tavily:            config.ProviderConfig{APIKeys: []string{"tavily-key"}},
 		Firecrawl:         config.ProviderConfig{APIKeys: []string{"firecrawl-key"}},
 		Exa:               config.ProviderConfig{APIKeys: []string{"exa-key"}},
+		Epochal:           config.ProviderConfig{APIKeys: []string{"epochal-key"}},
 		Xai:               config.ProviderConfig{APIKeys: []string{"xai-key"}},
 		Brave:             config.ProviderConfig{APIKeys: []string{"brave-key"}},
 		Parallel:          config.ProviderConfig{APIKeys: []string{"parallel-key"}},

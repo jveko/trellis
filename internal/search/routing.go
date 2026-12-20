@@ -296,6 +296,13 @@ func (a *Aggregator) resolveContentProvider(mode, intent string, sources []strin
 			Sources:  sources,
 		}, true
 	}
+	if !a.canServe("firecrawl") && a.canServe("epochal") {
+		return routeDecision{
+			Provider: "epochal",
+			Reason:   "Firecrawl not configured, content query falls back to Epochal",
+			Sources:  sources,
+		}, true
+	}
 	if a.canServe("firecrawl") {
 		return routeDecision{
 			Provider:            "firecrawl",
@@ -438,7 +445,7 @@ func (a *Aggregator) priorityRouteDecision(p searchParams, strategy, intent stri
 }
 
 func (a *Aggregator) routeFallback(mode, intent string, sources []string) routeDecision {
-	candidates := []string{"tavily", "exa", "firecrawl", "parallel", "perplexity", "brave", "you", "xai"}
+	candidates := []string{"tavily", "exa", "epochal", "firecrawl", "parallel", "perplexity", "brave", "you", "xai"}
 	if len(a.priority) > 0 {
 		candidates = a.providerOrderNames()
 	}

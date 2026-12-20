@@ -15,6 +15,7 @@ import (
 	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/provider/apify"
 	"github.com/jveko/trellis/internal/provider/brightdata"
+	"github.com/jveko/trellis/internal/provider/epochal"
 	"github.com/jveko/trellis/internal/provider/exa"
 	"github.com/jveko/trellis/internal/provider/firecrawl"
 	"github.com/jveko/trellis/internal/provider/jina"
@@ -35,7 +36,7 @@ const (
 
 // knownExtractors lists extractor names in construction/display order. Native
 // is always included; API extractors are added when configured.
-var knownExtractors = []string{"native", "firecrawl", "parallel", "you", "nimble", "brightdata", "jina", "exa", "tavily", "apify", "linkup", "kagi", "perplexity"}
+var knownExtractors = []string{"native", "firecrawl", "parallel", "you", "nimble", "brightdata", "jina", "exa", "epochal", "tavily", "apify", "linkup", "kagi", "perplexity"}
 
 type namedExtractor struct {
 	name      string
@@ -196,6 +197,17 @@ func buildExtractors(cfg config.Config, providersCSV string) ([]namedExtractor, 
 			extractor: exa.New(exa.Config{
 				APIKeys:       cfg.Exa.APIKeys,
 				BaseURL:       cfg.Exa.BaseURL,
+				Client:        client,
+				ReenableAfter: cfg.KeyReenableAfter,
+			}),
+		})
+	}
+	if include("epochal") && len(cfg.Epochal.APIKeys) > 0 {
+		out = append(out, namedExtractor{
+			name: "epochal",
+			extractor: epochal.New(epochal.Config{
+				APIKeys:       cfg.Epochal.APIKeys,
+				BaseURL:       cfg.Epochal.BaseURL,
 				Client:        client,
 				ReenableAfter: cfg.KeyReenableAfter,
 			}),

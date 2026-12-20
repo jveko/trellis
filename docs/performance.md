@@ -51,7 +51,7 @@ mise run pgo:build     # production build; Go applies cmd/trellis/default.pgo au
 | Fusion | Preallocated value slice, quality-weighted RRF (k=60), deterministic sort, MinHash fuzzy dedupe only when >1 result remains |
 | Caching | 64-shard TTL cache (RW mutex per shard) + `singleflight` coalescing of identical requests; immutable cached responses cloned per return; `force_fresh` skips cache reads/writes (requests still pass through singleflight); research page cache 120s TTL |
 | Upstream HTTP | Shared transport: HTTP/2, 256 idle conns, 32 idle/host, 64 max/host, 90s idle timeout, 32 KiB read/write buffers; per-provider circuit breaker fails fast when open |
-| Extraction | Native SSRF-safe fetch first (keyless), sequential fallback to Firecrawl/Parallel/You.com/Exa/Tavily, quality gate before accepting content, injection scan, rune-safe truncation, 8 URL workers |
+| Extraction | Native SSRF-safe fetch first (keyless), sequential fallback to Firecrawl/Parallel/You.com/Exa/Epochal/Tavily, quality gate before accepting content, injection scan, rune-safe truncation, 8 URL workers |
 | Research | Concurrent web/social legs with 8s social soft deadline, 4 scrape workers, 60s outer budget, 2s reserve, skip scrape under 5s remaining; signed cursors + cached page slicing |
 | Auth | Disabled default is a nil-store pass-through; enabled path uses amortized in-memory token cache, single mutex for atomic RPM/daily windows |
 | Telemetry | Lock-light buffered channel enqueue; one background worker batching inserts every 250ms; cost parsing only on provider attribution labels |

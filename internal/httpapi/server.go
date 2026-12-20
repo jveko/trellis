@@ -511,7 +511,7 @@ func (s *Server) doExtract(w http.ResponseWriter, r *http.Request, req extract.R
 		)
 		switch {
 		case errors.As(err, &invalid), errors.As(err, &unknown):
-			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify")
+			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify")
 		case errors.Is(err, extract.ErrNoProviders):
 			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), "configure an extraction provider key or ensure native extraction is available")
 		default:

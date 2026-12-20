@@ -1172,7 +1172,7 @@ func TestExtractErrorMapping(t *testing.T) {
 			wantStatus:    http.StatusBadRequest,
 			wantCode:      "invalid_request",
 			wantMessage:   "at least one url is required",
-			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify",
+			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify",
 			wantRetryable: false,
 		},
 		{
@@ -1181,7 +1181,7 @@ func TestExtractErrorMapping(t *testing.T) {
 			wantStatus:    http.StatusBadRequest,
 			wantCode:      "invalid_request",
 			messageSub:    "invalid url",
-			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify",
+			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify",
 			wantRetryable: false,
 		},
 		{
@@ -1190,7 +1190,7 @@ func TestExtractErrorMapping(t *testing.T) {
 			wantStatus:    http.StatusBadRequest,
 			wantCode:      "invalid_request",
 			messageSub:    `unknown extract provider "nope"`,
-			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify",
+			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify",
 			wantRetryable: false,
 		},
 		{

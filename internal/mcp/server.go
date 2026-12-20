@@ -66,7 +66,7 @@ type searchInput struct {
 	Mode             string   `json:"mode,omitempty" jsonschema:"Search mode: auto, web, news, social, docs, research, github, pdf."`
 	Intent           string   `json:"intent,omitempty" jsonschema:"Query intent: auto, factual, status, comparison, tutorial, exploratory, news, resource."`
 	Strategy         string   `json:"strategy,omitempty" jsonschema:"Evidence strategy: auto, fast (1 provider), balanced (2-provider blend), verify (3-provider corroboration), deep (blend + top-3 scrape), max (all configured providers + corroboration + top-5 scrape; maximum quality)."`
-	Provider         string   `json:"provider,omitempty" jsonschema:"Explicit provider: auto, tavily, firecrawl, exa, xai, brave, parallel, perplexity, you, linkup, kagi, serper, serpapi, searxng, arxiv, semantic_scholar, pubmed, social."`
+	Provider         string   `json:"provider,omitempty" jsonschema:"Explicit provider: auto, tavily, firecrawl, exa, epochal, xai, brave, parallel, perplexity, you, linkup, kagi, serper, serpapi, searxng, arxiv, semantic_scholar, pubmed, social."`
 	Sources          []string `json:"sources,omitempty" jsonschema:"Sources: web and/or x; default web."`
 	MaxResults       int      `json:"max_results,omitempty" jsonschema:"Maximum results (1-20, default 5)."`
 	IncludeDomains   []string `json:"include_domains,omitempty" jsonschema:"Only include results from these domains."`
@@ -92,7 +92,7 @@ type extractURLInput struct {
 	MaxChars        int            `json:"max_chars,omitempty" jsonschema:"Maximum characters per page (default 8000, max 200000)."`
 	MaxTotalChars   int            `json:"max_total_chars,omitempty" jsonschema:"Maximum total characters across all extracted pages."`
 	Concise         bool           `json:"concise,omitempty" jsonschema:"Return concise extracted content."`
-	Provider        string         `json:"provider,omitempty" jsonschema:"Extractor: auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify."`
+	Provider        string         `json:"provider,omitempty" jsonschema:"Extractor: auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify."`
 	Providers       []string       `json:"providers,omitempty" jsonschema:"Optional extractor chain filter."`
 	ForceFresh      bool           `json:"force_fresh,omitempty" jsonschema:"Bypass extractor caches."`
 	Schema          map[string]any `json:"schema,omitempty" jsonschema:"Optional JSON Schema object for structured extraction; returns json when supported."`
@@ -196,7 +196,7 @@ func NewServer(opts Options) *sdk.Server {
 
 	sdk.AddTool(server, &sdk.Tool{
 		Name: "extract_url",
-		Description: "Extract clean readable content from one or more URLs using a fallback chain of native HTML extraction and configured API extractors (Firecrawl, Parallel, You.com, Exa, Tavily, Perplexity, Linkup, Kagi, Jina, Nimble, Brightdata, Apify). " +
+		Description: "Extract clean readable content from one or more URLs using a fallback chain of native HTML extraction and configured API extractors (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Perplexity, Linkup, Kagi, Jina, Nimble, Brightdata, Apify). " +
 			"Supports prompt, extraction_depth, and schema for structured JSON extraction; returns markdown-style content, title, description, language, provider, optional json, truncation flag, warnings, and per-URL errors. " +
 			"To discover URLs for a site instead, use trellis_map. " +
 			"Do not use extract_url to discover pages or answer questions across the web — use search instead; do not use extract_url for multi-source investigations — use research instead. " +

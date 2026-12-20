@@ -16,6 +16,7 @@ var keyedProviders = map[string]struct{}{
 	"tavily":           {},
 	"firecrawl":        {},
 	"exa":              {},
+	"epochal":          {},
 	"xai":              {},
 	"brave":            {},
 	"parallel":         {},
@@ -88,7 +89,7 @@ func runKeys(dbPath string, args []string) error {
 		}
 		provider := strings.ToLower(strings.TrimSpace(rest[0]))
 		if _, ok := keyedProviders[provider]; !ok {
-			return fmt.Errorf("unknown provider %q (want tavily, firecrawl, exa, xai, brave, parallel, perplexity, you, linkup, kagi, serper, serpapi, jina, nimble, brightdata, apify, newapi, semantic_scholar, pubmed)", provider)
+			return fmt.Errorf("unknown provider %q (want tavily, firecrawl, exa, epochal, xai, brave, parallel, perplexity, you, linkup, kagi, serper, serpapi, jina, nimble, brightdata, apify, newapi, semantic_scholar, pubmed)", provider)
 		}
 		key := rest[1]
 		if key == "-" {

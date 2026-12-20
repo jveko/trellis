@@ -28,6 +28,7 @@ import (
 	"github.com/jveko/trellis/internal/provider/arxiv"
 	"github.com/jveko/trellis/internal/provider/brave"
 	"github.com/jveko/trellis/internal/provider/brightdata"
+	"github.com/jveko/trellis/internal/provider/epochal"
 	"github.com/jveko/trellis/internal/provider/exa"
 	"github.com/jveko/trellis/internal/provider/firecrawl"
 	"github.com/jveko/trellis/internal/provider/jina"
@@ -148,6 +149,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		{name: "tavily", search: true, extract: true, keysNeeded: true},
 		{name: "firecrawl", search: true, extract: true, keysNeeded: true},
 		{name: "exa", search: true, extract: true, keysNeeded: true},
+		{name: "epochal", search: true, extract: true, keysNeeded: true},
 		{name: "xai", search: true, extract: false, keysNeeded: true},
 		{name: "brave", search: true, extract: false, keysNeeded: true},
 		{name: "parallel", search: true, extract: true, keysNeeded: true},
@@ -215,7 +217,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	}
 
 	searchProviders := make([]provider.SearchProvider, 0, 21)
-	var tavilyExtract, firecrawlExtract, exaExtract, parallelExtract, youExtract provider.ExtractProvider
+	var tavilyExtract, firecrawlExtract, exaExtract, epochalExtract, parallelExtract, youExtract provider.ExtractProvider
 	var perplexityExtract, linkupExtract, kagiExtract, jinaExtract, nimbleExtract, brightdataExtract, apifyExtract provider.ExtractProvider
 	var xaiProvider *xai.Provider
 	var newapiProvider *newapi.Provider
@@ -271,6 +273,24 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		searchProviders = append(searchProviders, p)
 		exaExtract = p
 		e := entry("exa")
+		e.configured, e.status = true, p
+	}
+
+	pool, configured, err = preparePool("epochal", cfg.Epochal.APIKeys)
+	if err != nil {
+		return nil, err
+	}
+	if configured {
+		p := epochal.New(epochal.Config{
+			BaseURL:       cfg.Epochal.BaseURL,
+			Client:        client,
+			ReenableAfter: cfg.KeyReenableAfter,
+			Keys:          pool,
+			Breaker:       breakerFor("epochal"),
+		})
+		searchProviders = append(searchProviders, p)
+		epochalExtract = p
+		e := entry("epochal")
 		e.configured, e.status = true, p
 	}
 
@@ -597,7 +617,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Breaker:         breakerFor("native"),
 	})
 	allExtractors := []provider.ExtractProvider{
-		firecrawlExtract, parallelExtract, youExtract, exaExtract, tavilyExtract,
+		firecrawlExtract, parallelExtract, youExtract, exaExtract, epochalExtract, tavilyExtract,
 		perplexityExtract, linkupExtract, kagiExtract, jinaExtract, nimbleExtract,
 		brightdataExtract, apifyExtract,
 	}
@@ -622,7 +642,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			}
 		}
 	}
-	for _, name := range []string{"firecrawl", "parallel", "you", "exa", "tavily", "perplexity", "linkup", "kagi", "jina", "nimble", "brightdata", "apify"} {
+	for _, name := range []string{"firecrawl", "parallel", "you", "exa", "epochal", "tavily", "perplexity", "linkup", "kagi", "jina", "nimble", "brightdata", "apify"} {
 		if p, ok := extractByName[name]; ok {
 			if _, dup := extractSeen[name]; !dup {
 				extractProviders = append(extractProviders, p)

@@ -20,6 +20,7 @@ import (
 	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/provider/arxiv"
 	"github.com/jveko/trellis/internal/provider/brave"
+	"github.com/jveko/trellis/internal/provider/epochal"
 	"github.com/jveko/trellis/internal/provider/exa"
 	"github.com/jveko/trellis/internal/provider/firecrawl"
 	"github.com/jveko/trellis/internal/provider/kagi"
@@ -43,7 +44,7 @@ const (
 	maxMaxResults   = 20
 )
 
-var knownProviders = []string{"tavily", "firecrawl", "exa", "xai", "brave", "parallel", "perplexity", "you", "linkup", "kagi", "serper", "serpapi", "searxng", "arxiv", "semantic_scholar", "pubmed"}
+var knownProviders = []string{"tavily", "firecrawl", "exa", "epochal", "xai", "brave", "parallel", "perplexity", "you", "linkup", "kagi", "serper", "serpapi", "searxng", "arxiv", "semantic_scholar", "pubmed"}
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -403,6 +404,8 @@ func providerKeys(cfg config.Config, name string) []string {
 		return cfg.Firecrawl.APIKeys
 	case "exa":
 		return cfg.Exa.APIKeys
+	case "epochal":
+		return cfg.Epochal.APIKeys
 	case "xai":
 		return cfg.Xai.APIKeys
 	case "brave":
@@ -487,6 +490,16 @@ func buildProviders(cfg config.Config, names []string) ([]provider.SearchProvide
 			out = append(out, exa.New(exa.Config{
 				APIKeys:       cfg.Exa.APIKeys,
 				BaseURL:       cfg.Exa.BaseURL,
+				Client:        client,
+				ReenableAfter: cfg.KeyReenableAfter,
+			}))
+		case "epochal":
+			if len(cfg.Epochal.APIKeys) == 0 {
+				continue
+			}
+			out = append(out, epochal.New(epochal.Config{
+				APIKeys:       cfg.Epochal.APIKeys,
+				BaseURL:       cfg.Epochal.BaseURL,
 				Client:        client,
 				ReenableAfter: cfg.KeyReenableAfter,
 			}))

@@ -154,6 +154,8 @@ func defaultFallbackChain(name string) []string {
 		return []string{"firecrawl", "exa", "tavily", "parallel", "perplexity", "brave", "you"}
 	case "exa":
 		return []string{"exa", "firecrawl", "tavily", "parallel", "perplexity", "brave", "you"}
+	case "epochal":
+		return []string{"epochal", "exa", "firecrawl", "tavily", "parallel", "perplexity", "brave", "you"}
 	case "xai":
 		return []string{"xai"}
 	case "brave":
