@@ -2549,7 +2549,7 @@ func TestAppKeyExhaustionPersistsAcrossRestart(t *testing.T) {
 	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "trellis.db")
 	mock := newMockUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
-		w.Header().Set("Retry-After", "2")
+		w.Header().Set("Retry-After", "600")
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 	})
 	cfg := loadTestConfig(t, map[string]string{
@@ -2570,14 +2570,14 @@ func TestAppKeyExhaustionPersistsAcrossRestart(t *testing.T) {
 	var got apiError
 	decodeJSON(t, rec.Body.Bytes(), &got)
 	if got.Error != "provider_error" || got.Code != "provider_error" || got.Status != http.StatusBadGateway ||
-		!got.Retryable || got.RetryAfterSeconds != 2 || got.Hint == "" {
-		t.Errorf("first search error = %+v, want retryable typed provider_error with 2s retry-after", got)
+		!got.Retryable || got.RetryAfterSeconds != 600 || got.Hint == "" {
+		t.Errorf("first search error = %+v, want retryable typed provider_error with 600s retry-after", got)
 	}
 	if len(got.ProviderErrors) != 1 {
 		t.Fatalf("first search provider_errors = %+v, want exactly 1", got.ProviderErrors)
 	}
 	if pe := got.ProviderErrors[0]; pe.Provider != "tavily" || pe.Code != provider.ErrorCodeRateLimited ||
-		!pe.Retryable || pe.StatusCode != http.StatusTooManyRequests || pe.RetryAfterSeconds != 2 || pe.Hint == "" {
+		!pe.Retryable || pe.StatusCode != http.StatusTooManyRequests || pe.RetryAfterSeconds != 600 || pe.Hint == "" {
 		t.Errorf("first search provider error = %+v, want typed tavily rate_limited HTTP 429", pe)
 	}
 	if mock.callCount() != 1 {

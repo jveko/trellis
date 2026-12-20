@@ -14,10 +14,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  quality:
-    name: Quality (fmt, vet, lint, tests)
+  verify:
+    name: Verify and build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,30 +33,8 @@ jobs:
           install: true
           cache: true
 
-      - name: Run CI checks
+      - name: Run CI checks with coverage
         run: mise run ci
-
-  coverage:
-    name: Coverage
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Ensure mise env file exists
-        run: '[ -f .env ] || touch .env'
-
-      - name: Install toolchain with mise
-        uses: jdx/mise-action@v2
-        with:
-          install: true
-          cache: true
-
-      - name: Run tests with coverage
-        run: mise exec -- go test -race -covermode=atomic -coverprofile=coverage.out ./...
 
       - name: Report coverage summary
         if: always() && hashFiles('coverage.out') != ''
@@ -75,27 +53,8 @@ jobs:
         with:
           name: coverage
           path: coverage.out
-          retention-days: 14
+          retention-days: 7
           if-no-files-found: warn
-
-  build:
-    name: Build release binaries
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Ensure mise env file exists
-        run: '[ -f .env ] || touch .env'
-
-      - name: Install toolchain with mise
-        uses: jdx/mise-action@v2
-        with:
-          install: true
-          cache: true
 
       - name: Build release binaries
         run: |
@@ -116,7 +75,7 @@ jobs:
           path: |
             bin/trellis
             bin/trellis-eval
-          retention-days: 14
+          retention-days: 7
           if-no-files-found: error
 
   docker-smoke:
@@ -134,7 +93,9 @@ jobs:
 
       - name: Build image
         run: |
-          docker build \
+          docker buildx build --load \
+            --cache-from type=gha,scope=trellis-ci \
+            --cache-to type=gha,mode=max,scope=trellis-ci \
             --build-arg VERSION=ci \
             --build-arg COMMIT="${GITHUB_SHA}" \
             --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

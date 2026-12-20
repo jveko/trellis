@@ -54,6 +54,7 @@ type Provider struct {
 
 	mu          sync.Mutex
 	lastRequest time.Time
+	turn        chan struct{}
 }
 
 // New builds an arXiv provider from cfg.
@@ -80,6 +81,7 @@ func New(cfg Config) *Provider {
 		client:      client,
 		breaker:     breaker,
 		minInterval: minInterval,
+		turn:        make(chan struct{}, 1),
 	}
 }
 
@@ -163,6 +165,16 @@ func dateClause(q provider.SearchQuery) string {
 }
 
 func (p *Provider) fetch(ctx context.Context, endpoint string) (atomFeed, error) {
+	// arXiv asks clients to use one connection at a time and no more than one
+	// request every three seconds. Serialize whole requests, then measure the
+	// interval from the previous request's completion so upstream arrival
+	// spacing cannot collapse under slow responses or retries.
+	select {
+	case p.turn <- struct{}{}:
+		defer func() { <-p.turn }()
+	case <-ctx.Done():
+		return atomFeed{}, fmt.Errorf("arxiv: %w", ctx.Err())
+	}
 	if ok, retryAfter := p.breaker.Allow(); !ok {
 		return atomFeed{}, &provider.HTTPError{
 			Provider:   p.Name(),
@@ -176,6 +188,7 @@ func (p *Provider) fetch(ctx context.Context, endpoint string) (atomFeed, error)
 		p.breaker.ReleaseProbe()
 		return atomFeed{}, fmt.Errorf("arxiv: %w", err)
 	}
+	defer p.markRequestComplete()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		p.breaker.ReleaseProbe()
@@ -229,15 +242,12 @@ func (p *Provider) waitTurn(ctx context.Context) error {
 		return ctxErr
 	}
 	p.mu.Lock()
-	now := time.Now()
-	var wait time.Duration
-	if !p.lastRequest.IsZero() {
-		if elapsed := now.Sub(p.lastRequest); elapsed < p.minInterval {
-			wait = p.minInterval - elapsed
-		}
-	}
-	p.lastRequest = now.Add(wait)
+	last := p.lastRequest
 	p.mu.Unlock()
+	if last.IsZero() {
+		return nil
+	}
+	wait := p.minInterval - time.Since(last)
 	if wait <= 0 {
 		return nil
 	}
@@ -249,6 +259,12 @@ func (p *Provider) waitTurn(ctx context.Context) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+func (p *Provider) markRequestComplete() {
+	p.mu.Lock()
+	p.lastRequest = time.Now()
+	p.mu.Unlock()
 }
 
 func (p *Provider) httpError(resp *http.Response, body []byte) *provider.HTTPError {
