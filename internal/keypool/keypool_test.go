@@ -1,0 +1,614 @@
+package keypool
+
+import (
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestNewTrimsDedupesPreservingOrder(t *testing.T) {
+	t.Parallel()
+	p := New([]string{"  first ", "", "second", "first", "\tsecond\n", "  ", "third"})
+	if p.Len() != 3 {
+		t.Fatalf("Len() = %d, want 3", p.Len())
+	}
+	want := []string{"first", "second", "third"}
+	for i, w := range want {
+		idx, key, ok := p.Acquire()
+		if !ok {
+			t.Fatalf("Acquire #%d failed", i)
+		}
+		if idx != i || key != w {
+			t.Fatalf("Acquire #%d = (%d, %q), want (%d, %q)", i, idx, key, i, w)
+		}
+	}
+}
+
+func TestAcquireRoundRobin(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single key", func(t *testing.T) {
+		t.Parallel()
+		p := New([]string{"only"})
+		for i := range 4 {
+			idx, key, ok := p.Acquire()
+			if !ok || idx != 0 || key != "only" {
+				t.Fatalf("Acquire #%d = (%d, %q, %v), want (0, \"only\", true)", i, idx, key, ok)
+			}
+		}
+	})
+
+	t.Run("three keys", func(t *testing.T) {
+		t.Parallel()
+		p := New([]string{"a", "b", "c"})
+		want := []struct {
+			idx int
+			key string
+		}{{0, "a"}, {1, "b"}, {2, "c"}, {0, "a"}, {1, "b"}}
+		for i, w := range want {
+			idx, key, ok := p.Acquire()
+			if !ok || idx != w.idx || key != w.key {
+				t.Fatalf("Acquire #%d = (%d, %q, %v), want (%d, %q, true)", i, idx, key, ok, w.idx, w.key)
+			}
+		}
+	})
+}
+
+func TestAcquireEmptyPool(t *testing.T) {
+	t.Parallel()
+	for _, keys := range [][]string{nil, {}, {"", "   ", "\t"}} {
+		p := New(keys)
+		if p.Len() != 0 {
+			t.Fatalf("Len() = %d for %v, want 0", p.Len(), keys)
+		}
+		idx, key, ok := p.Acquire()
+		if ok || idx != 0 || key != "" {
+			t.Fatalf("Acquire() = (%d, %q, %v), want (0, \"\", false)", idx, key, ok)
+		}
+		if got := p.RetryAfter(); got != 0 {
+			t.Fatalf("RetryAfter() = %v on empty pool, want 0", got)
+		}
+	}
+}
+
+func TestCooldownSkipsRetryAfterExpiryAndSuccess(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cool skips key during round robin and expiry restores", func(t *testing.T) {
+		t.Parallel()
+		now := time.Unix(2_000, 0)
+		newPool := func(keys []string) *Pool {
+			p := New(keys)
+			p.now = func() time.Time { return now }
+			return p
+		}
+		p := newPool([]string{"a", "b", "c"})
+		if idx, key, ok := p.Acquire(); !ok || idx != 0 || key != "a" {
+			t.Fatalf("initial Acquire = (%d, %q, %v)", idx, key, ok)
+		}
+		p.Cool(0, 10*time.Second)
+		if got := p.RetryAfter(); got != 0 {
+			t.Fatalf("RetryAfter() = %v while other keys ready, want 0", got)
+		}
+		if idx, key, ok := p.Acquire(); !ok || idx != 1 || key != "b" {
+			t.Fatalf("Acquire after cooling a = (%d, %q, %v), want (1, b, true)", idx, key, ok)
+		}
+		if idx, key, ok := p.Acquire(); !ok || idx != 2 || key != "c" {
+			t.Fatalf("Acquire = (%d, %q, %v), want (2, c, true)", idx, key, ok)
+		}
+		if idx, key, ok := p.Acquire(); !ok || idx != 1 || key != "b" {
+			t.Fatalf("Acquire should skip cooled a = (%d, %q, %v), want (1, b, true)", idx, key, ok)
+		}
+
+		p1 := newPool([]string{"a"})
+		p1.Cool(0, 10*time.Second)
+		if _, _, ok := p1.Acquire(); ok {
+			t.Fatal("single key should be unavailable during cooldown")
+		}
+		now = now.Add(10*time.Second - time.Nanosecond)
+		if _, _, ok := p1.Acquire(); ok {
+			t.Fatal("key should still be cooling 1ns before expiry")
+		}
+		if got := p1.RetryAfter(); got != time.Nanosecond {
+			t.Fatalf("RetryAfter() = %v, want 1ns", got)
+		}
+		now = now.Add(time.Nanosecond)
+		if idx, key, ok := p1.Acquire(); !ok || idx != 0 || key != "a" {
+			t.Fatalf("Acquire at exact expiry = (%d, %q, %v), want (0, a, true)", idx, key, ok)
+		}
+	})
+
+	t.Run("retry after returns shortest remaining across all keys", func(t *testing.T) {
+		t.Parallel()
+		now := time.Unix(3_000, 0)
+		p := New([]string{"a", "b", "c"})
+		p.now = func() time.Time { return now }
+		p.Cool(0, 10*time.Second)
+		p.Cool(1, 5*time.Second)
+		p.Cool(2, 20*time.Second)
+		if got := p.RetryAfter(); got != 5*time.Second {
+			t.Fatalf("RetryAfter() = %v, want 5s", got)
+		}
+		now = now.Add(4 * time.Second)
+		if got := p.RetryAfter(); got != time.Second {
+			t.Fatalf("RetryAfter() = %v after 4s, want 1s", got)
+		}
+		now = now.Add(time.Second)
+		if got := p.RetryAfter(); got != 0 {
+			t.Fatalf("RetryAfter() = %v once b expired, want 0", got)
+		}
+		if _, key, ok := p.Acquire(); !ok || key != "b" {
+			t.Fatalf("Acquire after b expiry = key %q ok=%v, want b", key, ok)
+		}
+	})
+
+	t.Run("success clears cooldown", func(t *testing.T) {
+		t.Parallel()
+		now := time.Unix(4_000, 0)
+		p := New([]string{"a"})
+		p.now = func() time.Time { return now }
+		p.Cool(0, 30*time.Second)
+		if got := p.RetryAfter(); got != 30*time.Second {
+			t.Fatalf("RetryAfter() = %v, want 30s", got)
+		}
+		if _, _, ok := p.Acquire(); ok {
+			t.Fatal("key should be cooling")
+		}
+		p.Success(0)
+		if got := p.RetryAfter(); got != 0 {
+			t.Fatalf("RetryAfter() after Success = %v, want 0", got)
+		}
+		if idx, key, ok := p.Acquire(); !ok || idx != 0 || key != "a" {
+			t.Fatalf("Acquire after Success = (%d, %q, %v), want (0, a, true)", idx, key, ok)
+		}
+	})
+
+	t.Run("cool never shortens cooldown", func(t *testing.T) {
+		t.Parallel()
+		now := time.Unix(5_000, 0)
+		p := New([]string{"a"})
+		p.now = func() time.Time { return now }
+		p.Cool(0, 30*time.Second)
+		p.Cool(0, 5*time.Second)
+		if got := p.RetryAfter(); got != 30*time.Second {
+			t.Fatalf("RetryAfter() = %v after shorter Cool, want 30s", got)
+		}
+		now = now.Add(10 * time.Second)
+		if got := p.RetryAfter(); got != 20*time.Second {
+			t.Fatalf("RetryAfter() = %v after 10s, want 20s", got)
+		}
+	})
+
+	t.Run("invalid cool and success are ignored", func(t *testing.T) {
+		t.Parallel()
+		p := New([]string{"a"})
+		p.now = func() time.Time { return time.Unix(6_000, 0) }
+		p.Cool(-1, time.Minute)
+		p.Cool(1, time.Minute)
+		p.Cool(0, 0)
+		p.Cool(0, -time.Second)
+		p.Success(-1)
+		p.Success(1)
+		if got := p.RetryAfter(); got != 0 {
+			t.Fatalf("RetryAfter() = %v, want 0", got)
+		}
+		if _, key, ok := p.Acquire(); !ok || key != "a" {
+			t.Fatalf("Acquire = (%q, %v), want (a, true)", key, ok)
+		}
+	})
+}
+
+func TestAcquireConcurrentRoundRobinIsExact(t *testing.T) {
+	t.Parallel()
+	const (
+		keyCount = 3
+		workers  = 9
+		perCall  = 100
+	)
+	p := New([]string{"a", "b", "c"})
+	var counts [keyCount]int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	errCh := make(chan string, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			local := make([]int, 0, perCall)
+			for range perCall {
+				idx, key, ok := p.Acquire()
+				if !ok {
+					errCh <- "Acquire returned ok=false on uncooled pool"
+					return
+				}
+				if idx < 0 || idx >= keyCount {
+					errCh <- "Acquire returned out-of-range index"
+					return
+				}
+				wantKey := []string{"a", "b", "c"}[idx]
+				if key != wantKey {
+					errCh <- "Acquire key/index mismatch"
+					return
+				}
+				local = append(local, idx)
+			}
+			mu.Lock()
+			for _, idx := range local {
+				counts[idx]++
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+	want := workers * perCall / keyCount
+	for idx, got := range counts {
+		if got != want {
+			t.Fatalf("key %d acquired %d times, want %d", idx, got, want)
+		}
+	}
+}
+
+func TestConcurrentAcquireCoolSuccessRetryAfter(t *testing.T) {
+	t.Parallel()
+	p := New([]string{"a", "b", "c"})
+	now := time.Unix(5_000, 0)
+	p.now = func() time.Time { return now }
+
+	var wg sync.WaitGroup
+	errCh := make(chan string, 12)
+	for worker := range 6 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 300 {
+				switch (worker + i) % 4 {
+				case 0:
+					idx, key, ok := p.Acquire()
+					if ok {
+						if idx < 0 || idx >= p.Len() {
+							errCh <- "out of range index"
+							return
+						}
+						if key == "" {
+							errCh <- "empty key"
+							return
+						}
+					}
+				case 1:
+					p.Cool((worker+i)%p.Len(), time.Duration(i%5+1)*time.Millisecond)
+				case 2:
+					p.Success((worker + i) % p.Len())
+				case 3:
+					if d := p.RetryAfter(); d < 0 || d > time.Hour {
+						errCh <- "implausible RetryAfter"
+						return
+					}
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+}
+
+func TestAvailableCountsOnlyReadyKeys(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(10_000, 0)
+	p := New([]string{"a", "b", "c"})
+	p.now = func() time.Time { return now }
+	if got := p.Available(); got != 3 {
+		t.Fatalf("Available() = %d, want 3", got)
+	}
+	p.Cool(0, 10*time.Second)
+	p.Cool(2, 5*time.Second)
+	if got := p.Available(); got != 1 {
+		t.Fatalf("Available() with two keys cooling = %d, want 1", got)
+	}
+	now = now.Add(5 * time.Second)
+	if got := p.Available(); got != 2 {
+		t.Fatalf("Available() after shorter cooldown = %d, want 2", got)
+	}
+	now = now.Add(5 * time.Second)
+	if got := p.Available(); got != 3 {
+		t.Fatalf("Available() after all cooldowns expired = %d, want 3", got)
+	}
+	if got := New(nil).Available(); got != 0 {
+		t.Fatalf("Available() on empty pool = %d, want 0", got)
+	}
+}
+
+func TestExhaustCoolsWithoutChangingFailures(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(11_000, 0)
+	p := New([]string{"a"})
+	p.now = func() time.Time { return now }
+	p.Fail(0)
+	if got := p.Failures(0); got != 1 {
+		t.Fatalf("Failures() after Fail = %d, want 1", got)
+	}
+	now = now.Add(time.Second)
+	p.Exhaust(0, 10*time.Second)
+	if got := p.Failures(0); got != 1 {
+		t.Fatalf("Failures() after Exhaust = %d, want 1", got)
+	}
+	if got := p.Available(); got != 0 {
+		t.Fatalf("Available() = %d, want 0", got)
+	}
+	if got := p.RetryAfter(); got != 10*time.Second {
+		t.Fatalf("RetryAfter() = %v, want 10s", got)
+	}
+	now = now.Add(10 * time.Second)
+	if got := p.Available(); got != 1 {
+		t.Fatalf("Available() after exhaust expiry = %d, want 1", got)
+	}
+}
+
+func TestFailIncrementsAndCoolsExponentially(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(12_000, 0)
+	p := New([]string{"a"})
+	p.now = func() time.Time { return now }
+
+	p.Fail(0)
+	if got := p.Failures(0); got != 1 {
+		t.Fatalf("Failures() after first Fail = %d, want 1", got)
+	}
+	if got := p.RetryAfter(); got != 2*time.Second {
+		t.Fatalf("RetryAfter() after first Fail = %v, want 2s", got)
+	}
+	p.Fail(0)
+	if got := p.Failures(0); got != 2 {
+		t.Fatalf("Failures() after second Fail = %d, want 2", got)
+	}
+	if got := p.RetryAfter(); got != 4*time.Second {
+		t.Fatalf("RetryAfter() after second Fail = %v, want 4s", got)
+	}
+	now = now.Add(4 * time.Second)
+	if got := p.Available(); got != 1 {
+		t.Fatalf("Available() after cooldown expiry = %d, want 1", got)
+	}
+}
+
+func TestThreeFailuresDisableForReenableWindow(t *testing.T) {
+	t.Parallel()
+	const reenable = 24 * time.Hour
+	now := time.Unix(13_000, 0)
+	p := NewWithReenable([]string{"a"}, reenable)
+	p.now = func() time.Time { return now }
+
+	p.Fail(0)
+	p.Fail(0)
+	p.Fail(0)
+	if got := p.Failures(0); got != 0 {
+		t.Fatalf("Failures() after three strikes = %d, want 0", got)
+	}
+	if got := p.Available(); got != 0 {
+		t.Fatalf("Available() while disabled = %d, want 0", got)
+	}
+	if got := p.RetryAfter(); got != reenable {
+		t.Fatalf("RetryAfter() while disabled = %v, want %v", got, reenable)
+	}
+	if _, _, ok := p.Acquire(); ok {
+		t.Fatal("Acquire() succeeded while key disabled")
+	}
+
+	now = now.Add(reenable - time.Nanosecond)
+	if got := p.Available(); got != 0 {
+		t.Fatalf("Available() 1ns before re-enable = %d, want 0", got)
+	}
+	if got := p.RetryAfter(); got != time.Nanosecond {
+		t.Fatalf("RetryAfter() 1ns before re-enable = %v, want 1ns", got)
+	}
+	now = now.Add(time.Nanosecond)
+	if got := p.Available(); got != 1 {
+		t.Fatalf("Available() at re-enable = %d, want 1", got)
+	}
+	if got := p.Failures(0); got != 0 {
+		t.Fatalf("Failures() at re-enable = %d, want 0", got)
+	}
+	if idx, key, ok := p.Acquire(); !ok || idx != 0 || key != "a" {
+		t.Fatalf("Acquire() after re-enable = (%d, %q, %v), want (0, a, true)", idx, key, ok)
+	}
+}
+
+func TestSuccessClearsFailuresAndCooldown(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(14_000, 0)
+	p := New([]string{"a"})
+	p.now = func() time.Time { return now }
+
+	p.Fail(0)
+	p.Fail(0)
+	if got := p.Failures(0); got != 2 {
+		t.Fatalf("Failures() = %d, want 2", got)
+	}
+	if got := p.RetryAfter(); got != 4*time.Second {
+		t.Fatalf("RetryAfter() = %v, want 4s", got)
+	}
+	p.Success(0)
+	if got := p.Failures(0); got != 0 {
+		t.Fatalf("Failures() after Success = %d, want 0", got)
+	}
+	if got := p.RetryAfter(); got != 0 {
+		t.Fatalf("RetryAfter() after Success = %v, want 0", got)
+	}
+	if got := p.Available(); got != 1 {
+		t.Fatalf("Available() after Success = %d, want 1", got)
+	}
+	p.Fail(0)
+	if got := p.Failures(0); got != 1 {
+		t.Fatalf("Failures() after Success then Fail = %d, want 1", got)
+	}
+	if got := p.RetryAfter(); got != 2*time.Second {
+		t.Fatalf("RetryAfter() after Success then Fail = %v, want 2s", got)
+	}
+}
+
+func TestNewWithOptionsRestoresState(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(20_000, 0).UTC()
+	until := now.Add(5 * time.Second)
+	callbackCalls := 0
+	p := NewWithOptions([]Key{
+		{Value: "  a  "},
+		{Value: "b", Fails: 2, CooldownUntil: until},
+		{Value: "c", Fails: 1, CooldownUntil: now.Add(-time.Hour)},
+		{Value: "a", Fails: 9, CooldownUntil: now.Add(time.Hour)},
+		{Value: "   "},
+	}, Options{
+		ReenableAfter: 12 * time.Hour,
+		OnChange: func(string, uint32, time.Time) {
+			callbackCalls++
+		},
+	})
+	p.now = func() time.Time { return now }
+
+	if callbackCalls != 0 {
+		t.Fatalf("OnChange called %d times during construction, want 0", callbackCalls)
+	}
+	if got := p.Len(); got != 3 {
+		t.Fatalf("Len() = %d, want 3", got)
+	}
+	if got := p.Failures(0); got != 0 {
+		t.Fatalf("Failures(0) = %d, want 0 (duplicate later state ignored)", got)
+	}
+	if got := p.Failures(1); got != 2 {
+		t.Fatalf("Failures(1) = %d, want restored 2", got)
+	}
+	if got := p.Failures(2); got != 1 {
+		t.Fatalf("Failures(2) = %d, want restored 1", got)
+	}
+	if got := p.Available(); got != 2 {
+		t.Fatalf("Available() = %d, want 2 (a and expired-cooldown c ready)", got)
+	}
+	if idx, key, ok := p.Acquire(); !ok || idx != 0 || key != "a" {
+		t.Fatalf("Acquire #1 = (%d, %q, %v), want (0, a, true)", idx, key, ok)
+	}
+	if idx, key, ok := p.Acquire(); !ok || idx != 2 || key != "c" {
+		t.Fatalf("Acquire #2 = (%d, %q, %v), want (2, c, true)", idx, key, ok)
+	}
+	if idx, key, ok := p.Acquire(); !ok || idx != 2 || key != "c" {
+		t.Fatalf("Acquire #3 = (%d, %q, %v), want (2, c, true)", idx, key, ok)
+	}
+	if idx, key, ok := p.Acquire(); !ok || idx != 0 || key != "a" {
+		t.Fatalf("Acquire #4 = (%d, %q, %v), want (0, a, true)", idx, key, ok)
+	}
+
+	now = now.Add(5 * time.Second)
+	if got := p.Available(); got != 3 {
+		t.Fatalf("Available() after restored cooldown expiry = %d, want 3", got)
+	}
+	// Restored Fails=2 means the next failure is the third strike.
+	p.Fail(1)
+	if got := p.Failures(1); got != 0 {
+		t.Fatalf("Failures(1) after third strike = %d, want 0", got)
+	}
+	p.Cool(0, 24*time.Hour)
+	p.Cool(2, 24*time.Hour)
+	if got := p.RetryAfter(); got != 12*time.Hour {
+		t.Fatalf("RetryAfter() after disabled key = %v, want 12h", got)
+	}
+	now = now.Add(12 * time.Hour)
+	if got := p.Available(); got != 1 {
+		t.Fatalf("Available() after re-enable window = %d, want 1", got)
+	}
+	if got := p.Failures(1); got != 0 {
+		t.Fatalf("Failures(1) at re-enable = %d, want 0", got)
+	}
+}
+
+type keyChange struct {
+	key      string
+	fails    uint32
+	cooldown time.Time
+}
+
+func changeEqual(got, want keyChange) bool {
+	if got.key != want.key || got.fails != want.fails {
+		return false
+	}
+	if want.cooldown.IsZero() {
+		return got.cooldown.IsZero()
+	}
+	return got.cooldown.Equal(want.cooldown) && got.cooldown.Location() == time.UTC
+}
+
+func TestNewWithOptionsOnChange(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("TST", 3600))
+	now := base
+	var (
+		changes []keyChange
+		p       *Pool
+	)
+	p = NewWithOptions([]Key{{Value: "a"}}, Options{
+		ReenableAfter: 12 * time.Hour,
+		OnChange: func(key string, fails uint32, cooldown time.Time) {
+			// Reentrant read proves the callback is not invoked under a lock.
+			_ = p.Available()
+			changes = append(changes, keyChange{key: key, fails: fails, cooldown: cooldown})
+		},
+	})
+	p.now = func() time.Time { return now }
+
+	expectedCount := 0
+	expectChange := func(step string, want keyChange) {
+		t.Helper()
+		expectedCount++
+		if len(changes) != expectedCount {
+			t.Fatalf("%s: changes = %+v, want %d callbacks", step, changes, expectedCount)
+		}
+		if got := changes[len(changes)-1]; !changeEqual(got, want) {
+			t.Fatalf("%s: change = %+v, want %+v", step, got, want)
+		}
+	}
+	expectNoNew := func(step string) {
+		t.Helper()
+		if len(changes) != expectedCount {
+			t.Fatalf("%s: changes = %+v, want no new callback (count %d)", step, changes, expectedCount)
+		}
+	}
+
+	p.Cool(0, 10*time.Second)
+	expectChange("Cool", keyChange{key: "a", fails: 0, cooldown: base.Add(10 * time.Second).UTC()})
+	p.Cool(0, 5*time.Second)
+	expectNoNew("Cool shorter does not shorten")
+	p.Cool(0, 30*time.Second)
+	expectChange("Cool extend", keyChange{key: "a", fails: 0, cooldown: base.Add(30 * time.Second).UTC()})
+	p.Exhaust(0, 45*time.Second)
+	expectChange("Exhaust", keyChange{key: "a", fails: 0, cooldown: base.Add(45 * time.Second).UTC()})
+
+	p.Cool(-1, time.Hour)
+	p.Cool(1, time.Hour)
+	p.Cool(0, 0)
+	p.Cool(0, -time.Second)
+	p.Success(-1)
+	p.Success(1)
+	expectNoNew("invalid indices and non-positive durations")
+
+	p.Success(0)
+	expectChange("Success clears state", keyChange{key: "a", fails: 0, cooldown: time.Time{}})
+	p.Success(0)
+	expectNoNew("Success with no state change")
+
+	p.Fail(0)
+	expectChange("Fail 1", keyChange{key: "a", fails: 1, cooldown: base.Add(2 * time.Second).UTC()})
+	p.Exhaust(0, 5*time.Minute)
+	expectChange("Exhaust preserves failures", keyChange{key: "a", fails: 1, cooldown: base.Add(5 * time.Minute).UTC()})
+	p.Success(0)
+	expectChange("Success after Fail", keyChange{key: "a", fails: 0, cooldown: time.Time{}})
+
+	p.Fail(0)
+	expectChange("Fail 1 for strikes", keyChange{key: "a", fails: 1, cooldown: base.Add(2 * time.Second).UTC()})
+	p.Fail(0)
+	expectChange("Fail 2 for strikes", keyChange{key: "a", fails: 2, cooldown: base.Add(4 * time.Second).UTC()})
+	p.Fail(0)
+	expectChange("Fail 3 disables with reset fails", keyChange{key: "a", fails: 0, cooldown: base.Add(12 * time.Hour).UTC()})
+}

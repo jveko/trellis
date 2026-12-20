@@ -1,0 +1,74 @@
+[tools]
+go = "1.27.5"
+golangci-lint = "2.16.0"
+
+[env]
+_.file = ".env"
+
+[tasks.build]
+description = "Build the production binaries (trimmed, no debug info)"
+run = "CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o bin/trellis ./cmd/trellis && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o bin/trellis-eval ./cmd/trellis-eval"
+
+[tasks.dev]
+description = "Run the server locally with race detector"
+run = "go run -race ./cmd/trellis serve"
+
+[tasks.test]
+description = "Run all tests"
+run = "go test -race ./..."
+
+[tasks.bench]
+description = "Run allocation benchmarks"
+run = "go test -run='^$' -bench=. -benchmem -benchtime=1s ./internal/httpapi ./internal/search"
+
+[tasks.lint]
+description = "Run golangci-lint"
+run = "golangci-lint run ./..."
+
+[tasks.fmt]
+description = "Format all Go sources"
+run = "go fmt ./..."
+
+[tasks."fmt:check"]
+description = "Fail if any Go source needs gofmt"
+run = "bash -c 'out=$(gofmt -l .); if [ -n \"$out\" ]; then echo \"$out\"; exit 1; fi'"
+
+[tasks.ci]
+description = "Run the full CI gate (fmt, vet, lint, race tests)"
+run = "bash scripts/ci.sh"
+
+[tasks."cover:html"]
+description = "Generate an HTML coverage report"
+run = "go test -coverprofile=coverage.out ./... && go tool cover -html=coverage.out -o coverage.html"
+
+[tasks."build:release"]
+description = "Build release binaries with version metadata"
+run = "bash scripts/build-release.sh"
+
+[tasks."docker:build"]
+description = "Build the local Docker image"
+run = "bash -c 'VERSION=${VERSION:-dev}; COMMIT=${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}; BUILD_DATE=${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}; docker build --build-arg VERSION=$VERSION --build-arg COMMIT=$COMMIT --build-arg BUILD_DATE=$BUILD_DATE -t ${IMAGE_TAG:-trellis:local} .'"
+
+[tasks."docker:smoke"]
+description = "Run the Docker image smoke test"
+run = "bash scripts/docker-smoke.sh"
+
+[tasks.vet]
+description = "Run go vet"
+run = "go vet ./..."
+
+[tasks.cover]
+description = "Run tests with coverage summary"
+run = "go test -cover ./..."
+
+[tasks.eval]
+description = "Run the offline provider bake-off eval CLI (pass flags after --)"
+run = "go run ./cmd/trellis-eval"
+
+[tasks."pgo:collect"]
+description = "Collect a PGO profile from the hot-path benchmarks"
+run = "bash scripts/pgo-collect.sh"
+
+[tasks."pgo:build"]
+description = "Build with the collected default.pgo profile"
+run = "CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o bin/trellis ./cmd/trellis"

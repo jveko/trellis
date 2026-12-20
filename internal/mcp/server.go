@@ -1,0 +1,581 @@
+// Package mcp exposes Trellis search, extraction, research, and health tools
+// over the Model Context Protocol.
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/jveko/trellis/internal/extract"
+	"github.com/jveko/trellis/internal/provider"
+	"github.com/jveko/trellis/internal/reqid"
+	"github.com/jveko/trellis/internal/research"
+	"github.com/jveko/trellis/internal/search"
+	"github.com/jveko/trellis/internal/telemetry"
+	"github.com/jveko/trellis/internal/tokenauth"
+)
+
+// Searcher is the search aggregator contract consumed by the MCP server.
+type Searcher interface {
+	Search(ctx context.Context, req search.Request) (*search.Response, error)
+}
+
+// Extractor is the URL extractor contract consumed by the MCP server.
+type Extractor interface {
+	Extract(ctx context.Context, req extract.Request) (*extract.Response, error)
+}
+
+// Researcher is the research aggregator contract consumed by the MCP server.
+type Researcher interface {
+	Research(ctx context.Context, req research.Request) (*research.Response, error)
+}
+
+// Mapper is the URL discovery contract consumed by the MCP server.
+type Mapper interface {
+	Map(ctx context.Context, req extract.MapRequest) (*extract.MapResponse, error)
+}
+
+// HealthFunc returns the current provider health statuses.
+type HealthFunc func(context.Context) []provider.HealthStatus
+
+// Options configures the MCP server.
+type Options struct {
+	Version    string
+	Searcher   Searcher
+	Extractor  Extractor
+	Researcher Researcher
+	Mapper     Mapper
+	Health     HealthFunc
+	Telemetry  *telemetry.Logger
+	Costs      map[string]float64
+}
+
+// HealthResult is the structured output of the trellis_health tool.
+type HealthResult struct {
+	Providers []provider.HealthStatus `json:"providers"`
+	Healthy   bool                    `json:"healthy"`
+}
+
+type searchInput struct {
+	Query            string   `json:"query" jsonschema:"Natural-language search query."`
+	Mode             string   `json:"mode,omitempty" jsonschema:"Search mode: auto, web, news, social, docs, research, github, pdf."`
+	Intent           string   `json:"intent,omitempty" jsonschema:"Query intent: auto, factual, status, comparison, tutorial, exploratory, news, resource."`
+	Strategy         string   `json:"strategy,omitempty" jsonschema:"Evidence strategy: auto, fast (1 provider), balanced (2-provider blend), verify (3-provider corroboration), deep (blend + top-3 scrape), max (all configured providers + corroboration + top-5 scrape; maximum quality)."`
+	Provider         string   `json:"provider,omitempty" jsonschema:"Explicit provider: auto, tavily, firecrawl, exa, xai, brave, parallel, perplexity, you, linkup, kagi, serper, serpapi, searxng, arxiv, semantic_scholar, pubmed, social."`
+	Sources          []string `json:"sources,omitempty" jsonschema:"Sources: web and/or x; default web."`
+	MaxResults       int      `json:"max_results,omitempty" jsonschema:"Maximum results (1-20, default 5)."`
+	IncludeDomains   []string `json:"include_domains,omitempty" jsonschema:"Only include results from these domains."`
+	ExcludeDomains   []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results from these domains."`
+	AllowedXHandles  []string `json:"allowed_x_handles,omitempty" jsonschema:"Only include X posts from these handles."`
+	ExcludedXHandles []string `json:"excluded_x_handles,omitempty" jsonschema:"Exclude X posts from these handles."`
+	FromDate         string   `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
+	ToDate           string   `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
+	TimeRange        string   `json:"time_range,omitempty" jsonschema:"Relative range: day, week, month, year."`
+	Country          string   `json:"country,omitempty" jsonschema:"Country or location hint."`
+	ExactMatch       bool     `json:"exact_match,omitempty" jsonschema:"Prefer exact phrase match."`
+	SearchDepth      string   `json:"search_depth,omitempty" jsonschema:"Search depth. Tavily: basic, advanced, fast, ultra-fast. Exa deep modes: auto, lite, deep, deep-lite, deep-reasoning, fast, instant."`
+	ForceFresh       bool     `json:"force_fresh,omitempty" jsonschema:"Bypass soft provider caches and the service cache."`
+	IncludeContent   bool     `json:"include_content,omitempty" jsonschema:"Return extracted page content when supported."`
+	ResponseFormat   string   `json:"response_format,omitempty" jsonschema:"Response format: auto, concise, full."`
+}
+
+type extractURLInput struct {
+	URL             string         `json:"url,omitempty" jsonschema:"A single http(s) URL to extract."`
+	URLs            []string       `json:"urls,omitempty" jsonschema:"Multiple http(s) URLs to extract (max 20)."`
+	Formats         []string       `json:"formats,omitempty" jsonschema:"Output formats such as markdown or text."`
+	OnlyMainContent *bool          `json:"only_main_content,omitempty" jsonschema:"Extract only the main content (default true)."`
+	MaxChars        int            `json:"max_chars,omitempty" jsonschema:"Maximum characters per page (default 8000, max 200000)."`
+	MaxTotalChars   int            `json:"max_total_chars,omitempty" jsonschema:"Maximum total characters across all extracted pages."`
+	Concise         bool           `json:"concise,omitempty" jsonschema:"Return concise extracted content."`
+	Provider        string         `json:"provider,omitempty" jsonschema:"Extractor: auto, native, firecrawl, parallel, you, exa, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify."`
+	Providers       []string       `json:"providers,omitempty" jsonschema:"Optional extractor chain filter."`
+	ForceFresh      bool           `json:"force_fresh,omitempty" jsonschema:"Bypass extractor caches."`
+	Schema          map[string]any `json:"schema,omitempty" jsonschema:"Optional JSON Schema object for structured extraction; returns json when supported."`
+	Prompt          string         `json:"prompt,omitempty" jsonschema:"Optional extraction prompt/instructions for structured or guided extraction."`
+	ExtractionDepth string         `json:"extraction_depth,omitempty" jsonschema:"Extraction depth hint: auto, basic, advanced, or deep."`
+}
+
+type mapInput struct {
+	URL               string   `json:"url" jsonschema:"http(s) URL of the site or sitemap to map (required)."`
+	Query             string   `json:"query,omitempty" jsonschema:"Optional query to filter discovered URLs."`
+	Provider          string   `json:"provider,omitempty" jsonschema:"Map provider: auto, firecrawl, or tavily."`
+	Providers         []string `json:"providers,omitempty" jsonschema:"Optional map provider chain filter (firecrawl, tavily)."`
+	MaxResults        int      `json:"max_results,omitempty" jsonschema:"Maximum URLs to return."`
+	IncludeSubdomains bool     `json:"include_subdomains,omitempty" jsonschema:"Include URLs from subdomains."`
+	ForceFresh        bool     `json:"force_fresh,omitempty" jsonschema:"Bypass map caches."`
+}
+
+type researchInput struct {
+	Query            string   `json:"query,omitempty" jsonschema:"Research question or topic (required for fresh research; optional with cursor)."`
+	WebMaxResults    int      `json:"web_max_results,omitempty" jsonschema:"Web results to gather (1-20, default 5)."`
+	SocialMaxResults int      `json:"social_max_results,omitempty" jsonschema:"Social/X results to gather (0-10, default 0; skips X when 0)."`
+	ScrapeTopN       int      `json:"scrape_top_n,omitempty" jsonschema:"Top web results to scrape (1-10, default 1)."`
+	Mode             string   `json:"mode,omitempty" jsonschema:"Search mode: auto, web, news, social, docs, research, github, pdf."`
+	Intent           string   `json:"intent,omitempty" jsonschema:"Query intent: auto, factual, status, comparison, tutorial, exploratory, news, resource."`
+	Strategy         string   `json:"strategy,omitempty" jsonschema:"Evidence strategy: auto, fast, balanced, verify, deep; auto/fast/deep clamp to balanced."`
+	IncludeDomains   []string `json:"include_domains,omitempty" jsonschema:"Only include results from these domains."`
+	ExcludeDomains   []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results from these domains."`
+	AllowedXHandles  []string `json:"allowed_x_handles,omitempty" jsonschema:"Only include X posts from these handles."`
+	ExcludedXHandles []string `json:"excluded_x_handles,omitempty" jsonschema:"Exclude X posts from these handles."`
+	FromDate         string   `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
+	ToDate           string   `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
+	Cursor           string   `json:"cursor,omitempty" jsonschema:"Continuation cursor returned by a previous research response."`
+	PageSize         int      `json:"page_size,omitempty" jsonschema:"Scraped pages per results page."`
+	Synthesize       bool     `json:"synthesize,omitempty" jsonschema:"Request a synthesized answer when available."`
+}
+
+type healthInput struct{}
+
+// NewServer builds the MCP server with search, extract_url, research, and
+// trellis_health tools.
+func NewServer(opts Options) *sdk.Server {
+	server := sdk.NewServer(
+		&sdk.Implementation{
+			Name:        "trellis",
+			Title:       "Trellis",
+			Description: "Multi-provider web search, extraction, and research for agents",
+			Version:     opts.Version,
+		},
+		&sdk.ServerOptions{
+			Instructions: "Use search to discover sources across providers (fast=1 provider, balanced=2-provider blend, verify=3-provider corroboration, deep=blend plus top-3 scrape, max=all configured providers + corroboration + top-5 scrape). " +
+				"Use extract_url to read full page content (including JSON-schema structured extraction) and trellis_map to discover URLs for a site; use research for multi-angle web + optional X investigations with citations. Cite result URLs.",
+		},
+	)
+
+	sdk.AddTool(server, &sdk.Tool{
+		Name: "search",
+		Description: "Search the internet for information. Default tool for any internet-based query. " +
+			"Resolution precedence: provider > sources > mode > intent > automatic query analysis. " +
+			"Strategies: fast (1 provider + snippets), balanced (2-provider RRF blend), verify (3-provider blend with corroboration counts, answer suppressed), deep (balanced blend + scrape top-3), max (all configured providers + corroboration + top-5 scrape; maximum quality). " +
+			"For multi-angle investigations including social/X, use the research tool instead. " +
+			"Do not use search to read a known URL's full content — use extract_url instead; do not use search for synthesized multi-source investigations — use research instead. " +
+			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds) and structuredContent.error.provider_errors.",
+		InputSchema: buildSearchInputSchema(),
+		Annotations: &sdk.ToolAnnotations{
+			Title:           "Web Search",
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  false,
+			OpenWorldHint:   new(true),
+		},
+	}, func(ctx context.Context, _ *sdk.CallToolRequest, in searchInput) (*sdk.CallToolResult, search.Response, error) {
+		resp, err := opts.Searcher.Search(ctx, search.Request{
+			Query:            in.Query,
+			Mode:             in.Mode,
+			Intent:           in.Intent,
+			Strategy:         in.Strategy,
+			Provider:         in.Provider,
+			Sources:          provider.StringList(in.Sources),
+			MaxResults:       in.MaxResults,
+			IncludeDomains:   provider.StringList(in.IncludeDomains),
+			ExcludeDomains:   provider.StringList(in.ExcludeDomains),
+			AllowedXHandles:  provider.StringList(in.AllowedXHandles),
+			ExcludedXHandles: provider.StringList(in.ExcludedXHandles),
+			FromDate:         in.FromDate,
+			ToDate:           in.ToDate,
+			TimeRange:        in.TimeRange,
+			Country:          in.Country,
+			ExactMatch:       in.ExactMatch,
+			SearchDepth:      in.SearchDepth,
+			ForceFresh:       in.ForceFresh,
+			IncludeContent:   in.IncludeContent,
+			ResponseFormat:   in.ResponseFormat,
+		})
+		if err != nil {
+			return errorToolResult(err), search.Response{}, nil
+		}
+		return &sdk.CallToolResult{
+			Content: []sdk.Content{&sdk.TextContent{Text: formatSearchMarkdown(resp, in.ResponseFormat)}},
+		}, *resp, nil
+	})
+
+	sdk.AddTool(server, &sdk.Tool{
+		Name: "extract_url",
+		Description: "Extract clean readable content from one or more URLs using a fallback chain of native HTML extraction and configured API extractors (Firecrawl, Parallel, You.com, Exa, Tavily, Perplexity, Linkup, Kagi, Jina, Nimble, Brightdata, Apify). " +
+			"Supports prompt, extraction_depth, and schema for structured JSON extraction; returns markdown-style content, title, description, language, provider, optional json, truncation flag, warnings, and per-URL errors. " +
+			"To discover URLs for a site instead, use trellis_map. " +
+			"Do not use extract_url to discover pages or answer questions across the web — use search instead; do not use extract_url for multi-source investigations — use research instead. " +
+			"Per-URL failures include code, message, hint, retryable, retry_after_seconds, and attempts; all-URL failure returns isError=true with the same structured errors.",
+		InputSchema:  buildExtractInputSchema(),
+		OutputSchema: buildExtractOutputSchema(),
+		Annotations: &sdk.ToolAnnotations{
+			Title:           "URL Content Extraction",
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(true),
+		},
+	}, func(ctx context.Context, _ *sdk.CallToolRequest, in extractURLInput) (*sdk.CallToolResult, extract.Response, error) {
+		urls := make([]string, 0, len(in.URLs)+1)
+		if in.URL != "" {
+			urls = append(urls, in.URL)
+		}
+		urls = append(urls, in.URLs...)
+		var schema json.RawMessage
+		if in.Schema != nil {
+			raw, marshalErr := json.Marshal(in.Schema)
+			if marshalErr != nil {
+				return errorToolResult(marshalErr), extract.Response{}, nil
+			}
+			schema = raw
+		}
+		resp, err := opts.Extractor.Extract(ctx, extract.Request{
+			URLs:            urls,
+			Provider:        in.Provider,
+			Providers:       provider.StringList(in.Providers),
+			MaxChars:        in.MaxChars,
+			MaxTotalChars:   in.MaxTotalChars,
+			Concise:         in.Concise,
+			Formats:         provider.StringList(in.Formats),
+			OnlyMainContent: in.OnlyMainContent,
+			ForceFresh:      in.ForceFresh,
+			Schema:          schema,
+			Prompt:          in.Prompt,
+			ExtractionDepth: in.ExtractionDepth,
+		})
+		if err != nil {
+			return errorToolResult(err), extract.Response{}, nil
+		}
+		result := &sdk.CallToolResult{
+			Content: []sdk.Content{&sdk.TextContent{Text: formatExtractMarkdown(resp)}},
+			IsError: len(resp.Results) == 0 && len(resp.Errors) > 0,
+		}
+		if result.IsError {
+			result.StructuredContent = *resp
+		}
+		return result, *resp, nil
+	})
+
+	sdk.AddTool(server, &sdk.Tool{
+		Name: "trellis_map",
+		Description: "Discover URLs for a site using a map-capable provider chain (Firecrawl, Tavily). " +
+			"Returns the mapped site URL, the provider used, and discovered URLs with optional title and description. " +
+			"Do not use trellis_map to read page content — use extract_url instead; do not use trellis_map for web search — use search instead. " +
+			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds, attempts, upstream_code, request_id, param, docs_url).",
+		InputSchema: buildMapInputSchema(),
+		Annotations: &sdk.ToolAnnotations{
+			Title:           "Site URL Map",
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  false,
+			OpenWorldHint:   new(true),
+		},
+	}, func(ctx context.Context, _ *sdk.CallToolRequest, in mapInput) (*sdk.CallToolResult, extract.MapResponse, error) {
+		if opts.Mapper == nil {
+			return errorToolResult(errors.New("map is not configured")), extract.MapResponse{}, nil
+		}
+		resp, err := opts.Mapper.Map(ctx, extract.MapRequest{
+			URL:               in.URL,
+			Query:             in.Query,
+			Provider:          in.Provider,
+			Providers:         provider.StringList(in.Providers),
+			MaxResults:        in.MaxResults,
+			IncludeSubdomains: in.IncludeSubdomains,
+			ForceFresh:        in.ForceFresh,
+		})
+		if err != nil {
+			return errorToolResult(err), extract.MapResponse{}, nil
+		}
+		return &sdk.CallToolResult{
+			Content: []sdk.Content{&sdk.TextContent{Text: formatMapMarkdown(resp)}},
+		}, *resp, nil
+	})
+
+	sdk.AddTool(server, &sdk.Tool{
+		Name: "research",
+		Description: "Deep multi-source investigation: web search + optional social/X search + top-page scraping. " +
+			"Defaults: web_max_results=5, social_max_results=0 (skips X/xAI), scrape_top_n=1. " +
+			"Strategy auto/fast/deep clamp to balanced; verify adds corroboration counts. Set synthesize=true for a cited synthesis. " +
+			"Emits citations and providers consulted without fabricating synthesis. " +
+			"Do not use research for quick single-fact lookups — use search instead; do not use research to read one known URL — use extract_url instead. " +
+			"Pass the cursor from a previous research response to fetch more scraped pages. " +
+			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds); scraped_pages include typed error_code/error_hint when scraping fails.",
+		InputSchema: buildResearchInputSchema(),
+		Annotations: &sdk.ToolAnnotations{
+			Title:           "Deep Research",
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  false,
+			OpenWorldHint:   new(true),
+		},
+	}, func(ctx context.Context, req *sdk.CallToolRequest, in researchInput) (*sdk.CallToolResult, research.Response, error) {
+		var onProgress func(research.Progress)
+		if req != nil && req.Params != nil && req.Session != nil {
+			if token := req.Params.GetProgressToken(); token != nil {
+				session := req.Session
+				onProgress = func(p research.Progress) {
+					_ = session.NotifyProgress(ctx, &sdk.ProgressNotificationParams{
+						ProgressToken: token,
+						Progress:      float64(p.Step),
+						Total:         float64(p.Total),
+						Message:       p.Message,
+					})
+				}
+			}
+		}
+		resp, err := opts.Researcher.Research(ctx, research.Request{
+			Query:            in.Query,
+			WebMaxResults:    in.WebMaxResults,
+			SocialMaxResults: in.SocialMaxResults,
+			ScrapeTopN:       in.ScrapeTopN,
+			Mode:             in.Mode,
+			Intent:           in.Intent,
+			Strategy:         in.Strategy,
+			IncludeDomains:   provider.StringList(in.IncludeDomains),
+			ExcludeDomains:   provider.StringList(in.ExcludeDomains),
+			AllowedXHandles:  provider.StringList(in.AllowedXHandles),
+			ExcludedXHandles: provider.StringList(in.ExcludedXHandles),
+			FromDate:         in.FromDate,
+			ToDate:           in.ToDate,
+			Cursor:           in.Cursor,
+			PageSize:         in.PageSize,
+			Synthesize:       in.Synthesize,
+			OnProgress:       onProgress,
+		})
+		if err != nil {
+			return errorToolResult(err), research.Response{}, nil
+		}
+		return &sdk.CallToolResult{
+			Content: []sdk.Content{&sdk.TextContent{Text: formatResearchMarkdown(resp)}},
+		}, *resp, nil
+	})
+
+	sdk.AddTool(server, &sdk.Tool{
+		Name: "trellis_health",
+		Description: "Check Trellis server health and provider status for search, extraction, map, and research providers. Use only when encountering errors. " +
+			"Do not use trellis_health as a routine status check — use search for normal queries; use trellis_health only to diagnose provider or configuration failures.",
+		InputSchema: schemaFor[healthInput](),
+		Annotations: &sdk.ToolAnnotations{
+			Title:           "Health Check",
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
+	}, func(ctx context.Context, _ *sdk.CallToolRequest, _ healthInput) (*sdk.CallToolResult, HealthResult, error) {
+		var statuses []provider.HealthStatus
+		if opts.Health != nil {
+			statuses = opts.Health(ctx)
+		}
+		result := HealthResult{Providers: statuses, Healthy: provider.HealthyStatuses(statuses)}
+		return &sdk.CallToolResult{
+			Content: []sdk.Content{&sdk.TextContent{Text: formatHealthMarkdown(result)}},
+		}, result, nil
+	})
+
+	if opts.Telemetry != nil {
+		server.AddReceivingMiddleware(telemetryMiddleware(opts.Telemetry, opts.Costs))
+	}
+
+	return server
+}
+
+func isTimeoutError(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timed out")
+}
+
+const telemetryMethodToolsCall = "tools/call"
+
+func telemetryMiddleware(logger *telemetry.Logger, costs map[string]float64) sdk.Middleware {
+	return func(next sdk.MethodHandler) sdk.MethodHandler {
+		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
+			if method != telemetryMethodToolsCall {
+				return next(ctx, method, req)
+			}
+			start := time.Now()
+			res, err := next(ctx, method, req)
+			latencyMS := float64(time.Since(start)) / float64(time.Millisecond)
+
+			tool := ""
+			if req != nil && sdk.HasParams(req) {
+				switch params := req.GetParams().(type) {
+				case *sdk.CallToolParamsRaw:
+					if params != nil {
+						tool = params.Name
+					}
+				case *sdk.CallToolParams:
+					if params != nil {
+						tool = params.Name
+					}
+				}
+			}
+
+			status := 200
+			providerUsed := ""
+			errText := ""
+			errorCode := ""
+			var retryAfter, providerErrors int
+			rateLimitedHint := false
+			if err != nil {
+				status = 500
+				errText = err.Error()
+			} else if result, ok := res.(*sdk.CallToolResult); ok && result != nil {
+				providerUsed = providerUsedFromStructured(result.StructuredContent)
+				if result.IsError {
+					status = 400
+					errText = callToolResultErrorText(result)
+					errorCode, retryAfter, providerErrors, rateLimitedHint = errorMetadataFromStructured(result.StructuredContent)
+				}
+			}
+			rateLimited := retryAfter > 0 &&
+				(errorCode == "rate_limited" || errorCode == "quota_exceeded" || rateLimitedHint)
+
+			logger.Enqueue(telemetry.Event{
+				Timestamp:         time.Now(),
+				RequestID:         reqid.FromContext(ctx),
+				TokenID:           tokenauth.TokenIDFromContext(ctx),
+				Method:            "MCP",
+				Path:              "/mcp",
+				Tool:              tool,
+				ProviderUsed:      providerUsed,
+				Status:            status,
+				LatencyMS:         latencyMS,
+				Error:             errText,
+				ErrorCode:         errorCode,
+				RateLimited:       rateLimited,
+				RetryAfterSeconds: retryAfter,
+				ProviderErrors:    providerErrors,
+				CostUSD:           telemetry.EstimateCost(providerUsed, costs),
+			})
+			return res, err
+		}
+	}
+}
+
+type telemetryToolErrorProbe struct {
+	Code              string `json:"code"`
+	RetryAfterSeconds int    `json:"retry_after_seconds"`
+	ProviderErrors    []struct {
+		Code string `json:"code"`
+	} `json:"provider_errors"`
+	Attempts []struct {
+		Code string `json:"code"`
+	} `json:"attempts"`
+}
+
+type telemetryStructuredErrorProbe struct {
+	Error  *telemetryToolErrorProbe `json:"error"`
+	Errors []struct {
+		Code              string `json:"code"`
+		RetryAfterSeconds int    `json:"retry_after_seconds"`
+	} `json:"errors"`
+}
+
+func errorMetadataFromStructured(structured any) (code string, retryAfter, providerErrors int, rateLimitedHint bool) {
+	if structured == nil {
+		return "", 0, 0, false
+	}
+	raw, err := json.Marshal(structured)
+	if err != nil {
+		return "", 0, 0, false
+	}
+	var probe telemetryStructuredErrorProbe
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return "", 0, 0, false
+	}
+	if probe.Error != nil {
+		code = probe.Error.Code
+		retryAfter = probe.Error.RetryAfterSeconds
+		providerErrors = len(probe.Error.ProviderErrors)
+		if providerErrors == 0 {
+			providerErrors = len(probe.Error.Attempts)
+		}
+		for _, pe := range probe.Error.ProviderErrors {
+			if isRateLimitCode(pe.Code) {
+				rateLimitedHint = true
+			}
+		}
+		for _, attempt := range probe.Error.Attempts {
+			if isRateLimitCode(attempt.Code) {
+				rateLimitedHint = true
+			}
+		}
+	}
+	if code == "" && len(probe.Errors) > 0 {
+		code = "provider_error"
+		providerErrors = len(probe.Errors)
+		for _, e := range probe.Errors {
+			if e.RetryAfterSeconds > 0 && (retryAfter == 0 || e.RetryAfterSeconds < retryAfter) {
+				retryAfter = e.RetryAfterSeconds
+			}
+			if isRateLimitCode(e.Code) {
+				rateLimitedHint = true
+			}
+		}
+	}
+	return code, retryAfter, providerErrors, rateLimitedHint
+}
+
+func isRateLimitCode(code string) bool {
+	return code == "rate_limited" || code == "quota_exceeded"
+}
+
+type telemetryProviderProbe struct {
+	ProviderUsed string `json:"provider_used"`
+	Provider     string `json:"provider"`
+	Results      []struct {
+		Provider string `json:"provider"`
+	} `json:"results"`
+	Evidence *struct {
+		ProvidersConsulted []string `json:"providers_consulted"`
+	} `json:"evidence"`
+}
+
+func providerUsedFromStructured(structured any) string {
+	if structured == nil {
+		return ""
+	}
+	raw, err := json.Marshal(structured)
+	if err != nil {
+		return ""
+	}
+	var probe telemetryProviderProbe
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return ""
+	}
+	if probe.ProviderUsed != "" {
+		return probe.ProviderUsed
+	}
+	if probe.Provider != "" {
+		return probe.Provider
+	}
+	providers := make([]string, 0, len(probe.Results))
+	seen := make(map[string]struct{}, len(probe.Results))
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		providers = append(providers, name)
+	}
+	for _, r := range probe.Results {
+		add(r.Provider)
+	}
+	if len(providers) == 0 && probe.Evidence != nil {
+		for _, name := range probe.Evidence.ProvidersConsulted {
+			add(name)
+		}
+	}
+	return strings.Join(providers, "+")
+}
+
+func callToolResultErrorText(result *sdk.CallToolResult) string {
+	if result == nil {
+		return ""
+	}
+	parts := make([]string, 0, len(result.Content))
+	for _, content := range result.Content {
+		if tc, ok := content.(*sdk.TextContent); ok && tc.Text != "" {
+			parts = append(parts, tc.Text)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n"))
+}

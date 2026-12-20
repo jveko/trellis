@@ -1,0 +1,406 @@
+// Package you implements the You.com search and extract provider.
+package you
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/jveko/trellis/internal/health"
+	"github.com/jveko/trellis/internal/keypool"
+	"github.com/jveko/trellis/internal/provider"
+)
+
+const (
+	// DefaultBaseURL is the production You.com API endpoint.
+	DefaultBaseURL     = "https://ydc-index.io"
+	defaultMaxResults  = 10
+	maxResultsLimit    = 100
+	highlightsMaxCount = 50
+	defaultMaxChars    = 8000
+	searchMaxAttempts  = 3
+	extractMaxAttempts = 2
+	maxIncludeDomains  = 500
+	maxExcludeDomains  = 5000
+	snippetContentLen  = 500
+	highlightsTokens   = 8192
+)
+
+// Config configures a You.com provider.
+type Config struct {
+	APIKeys       []string
+	BaseURL       string
+	Client        *http.Client
+	ReenableAfter time.Duration
+	Keys          *keypool.Pool
+	Breaker       *health.CircuitBreaker
+}
+
+// Provider queries the You.com search and extract APIs.
+type Provider struct {
+	baseURL string
+	client  *http.Client
+	keys    *keypool.Pool
+	breaker *health.CircuitBreaker
+}
+
+// New builds a You.com provider from cfg.
+func New(cfg Config) *Provider {
+	base := strings.TrimRight(cfg.BaseURL, "/")
+	if base == "" {
+		base = DefaultBaseURL
+	}
+	client := cfg.Client
+	if client == nil {
+		client = provider.NewHTTPClient()
+	}
+	pool := cfg.Keys
+	if pool == nil {
+		pool = keypool.NewWithReenable(cfg.APIKeys, cfg.ReenableAfter)
+	}
+	breaker := cfg.Breaker
+	if breaker == nil {
+		breaker = health.NewCircuitBreaker()
+	}
+	return &Provider{
+		baseURL: base,
+		client:  client,
+		keys:    pool,
+		breaker: breaker,
+	}
+}
+
+// Name returns the provider name.
+func (p *Provider) Name() string { return "you" }
+
+// Capabilities returns the product capabilities You.com supports.
+func (p *Provider) Capabilities() provider.Capabilities {
+	return provider.Capabilities{
+		provider.CapSearch,
+		provider.CapExtract,
+	}
+}
+
+// AvailableKeys reports how many API keys are currently ready.
+func (p *Provider) AvailableKeys() int { return p.keys.Available() }
+
+// CircuitState returns the provider's circuit breaker state.
+func (p *Provider) CircuitState() string { return p.breaker.State() }
+
+func youTerminalRateLimit(status int, body []byte) bool {
+	if status != http.StatusTooManyRequests {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(body)), "spend_cap_exceeded")
+}
+
+type fullPageOptions struct {
+	ExtractionFormats []string `json:"extraction_formats"`
+}
+
+type highlightsOptions struct {
+	TotalMaxTokens int `json:"total_max_tokens"`
+}
+
+type extractionOptions struct {
+	ExtractionMode   string             `json:"extraction_mode"`
+	ExtractionSource string             `json:"extraction_source,omitempty"`
+	FullPage         *fullPageOptions   `json:"full_page,omitempty"`
+	Highlights       *highlightsOptions `json:"highlights,omitempty"`
+}
+
+type searchRequest struct {
+	Query          string            `json:"query"`
+	Count          int               `json:"count"`
+	Freshness      string            `json:"freshness,omitempty"`
+	Country        string            `json:"country,omitempty"`
+	IncludeDomains []string          `json:"include_domains,omitempty"`
+	ExcludeDomains []string          `json:"exclude_domains,omitempty"`
+	BoostDomains   []string          `json:"boost_domains,omitempty"`
+	Extraction     extractionOptions `json:"extraction"`
+}
+
+type searchResponse struct {
+	Results searchResults `json:"results"`
+}
+
+type searchResults struct {
+	Web []searchItem `json:"web"`
+}
+
+type searchItemContents struct {
+	Markdown   string   `json:"markdown"`
+	HTML       string   `json:"html"`
+	Highlights []string `json:"highlights"`
+}
+
+type searchItem struct {
+	URL         string             `json:"url"`
+	Title       string             `json:"title"`
+	Description string             `json:"description"`
+	Snippets    []string           `json:"snippets"`
+	Contents    searchItemContents `json:"contents"`
+	PageAge     string             `json:"page_age"`
+}
+
+// youCountries is the set of country codes accepted by You.com search.
+var youCountries = map[string]struct{}{
+	"AR": {}, "AU": {}, "AT": {}, "BE": {}, "BR": {}, "CA": {}, "CL": {}, "DK": {},
+	"FI": {}, "FR": {}, "DE": {}, "HK": {}, "IN": {}, "ID": {}, "IT": {}, "JP": {},
+	"KR": {}, "MY": {}, "MX": {}, "NL": {}, "NZ": {}, "NO": {}, "CN": {}, "PL": {},
+	"PT": {}, "PH": {}, "RU": {}, "SA": {}, "ZA": {}, "ES": {}, "SE": {}, "CH": {},
+	"TW": {}, "TR": {}, "GB": {}, "US": {},
+}
+
+// Search performs a You.com web search.
+func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider.SearchOutput, error) {
+	payload := searchRequest{
+		Query:      q.Query,
+		Count:      youCount(q),
+		Freshness:  youFreshness(q),
+		Country:    youCountry(q.Country),
+		Extraction: youExtraction(q),
+	}
+	switch {
+	case len(q.IncludeDomains) > 0 && len(q.ExcludeDomains) > 0:
+		payload.ExcludeDomains = capStrings(q.ExcludeDomains, maxExcludeDomains)
+		payload.BoostDomains = capStrings(q.IncludeDomains, maxIncludeDomains)
+	case len(q.IncludeDomains) > 0:
+		payload.IncludeDomains = capStrings(q.IncludeDomains, maxIncludeDomains)
+	case len(q.ExcludeDomains) > 0:
+		payload.ExcludeDomains = capStrings(q.ExcludeDomains, maxExcludeDomains)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return provider.SearchOutput{}, fmt.Errorf("you: encode request: %w", err)
+	}
+	var resp searchResponse
+	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
+		TeamCooldown:         true,
+		MaxAttempts:          searchMaxAttempts,
+		Breaker:              p.breaker,
+		ForbiddenTerminal:    true,
+		RetryAfterUnixHeader: "X-RateLimit-Reset",
+		DefaultCooldown:      time.Second,
+		RateLimitTerminal:    youTerminalRateLimit,
+	}, func(ctx context.Context, key string) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/search", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("X-API-Key", key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	}, &resp)
+	if err != nil {
+		return provider.SearchOutput{}, err
+	}
+	results := make([]provider.SearchResult, 0, len(resp.Results.Web))
+	citations := make([]provider.Citation, 0, len(resp.Results.Web))
+	for _, item := range resp.Results.Web {
+		content := ""
+		if q.IncludeContent {
+			content = item.Contents.Markdown
+		}
+		snippet := strings.Join(item.Contents.Highlights, "\n\n")
+		if snippet == "" {
+			snippet = strings.Join(item.Snippets, " ... ")
+		}
+		if snippet == "" {
+			snippet = item.Description
+		}
+		if snippet == "" && content != "" {
+			snippet, _ = provider.Truncate(content, snippetContentLen)
+		}
+		results = append(results, provider.SearchResult{
+			Title:     item.Title,
+			URL:       item.URL,
+			Snippet:   snippet,
+			Content:   content,
+			Published: item.PageAge,
+			Provider:  p.Name(),
+			Source:    "web",
+		})
+		if item.URL != "" {
+			citations = append(citations, provider.Citation{
+				Title: item.Title,
+				URL:   item.URL,
+			})
+		}
+	}
+	return provider.SearchOutput{
+		Results:   results,
+		Citations: citations,
+	}, nil
+}
+
+func youCount(q provider.SearchQuery) int {
+	count := q.MaxResults
+	if count <= 0 {
+		count = defaultMaxResults
+	}
+	if count > maxResultsLimit {
+		count = maxResultsLimit
+	}
+	if !q.IncludeContent && count > highlightsMaxCount {
+		count = highlightsMaxCount
+	}
+	return count
+}
+
+func youFreshness(q provider.SearchQuery) string {
+	switch timeRange := strings.ToLower(strings.TrimSpace(q.TimeRange)); timeRange {
+	case "day", "week", "month", "year":
+		return timeRange
+	}
+	from := provider.ValidDate(q.FromDate)
+	to := provider.ValidDate(q.ToDate)
+	if from != "" && to != "" {
+		return from + "to" + to
+	}
+	return ""
+}
+
+func youCountry(raw string) string {
+	code := provider.CountryCode(raw)
+	if _, ok := youCountries[code]; !ok {
+		return ""
+	}
+	return code
+}
+
+func youExtraction(q provider.SearchQuery) extractionOptions {
+	if q.IncludeContent {
+		return extractionOptions{
+			ExtractionMode:   "full_page",
+			ExtractionSource: "blend",
+			FullPage: &fullPageOptions{
+				ExtractionFormats: []string{"markdown"},
+			},
+		}
+	}
+	return extractionOptions{
+		ExtractionMode: "highlights",
+		Highlights: &highlightsOptions{
+			TotalMaxTokens: highlightsTokens,
+		},
+	}
+}
+
+func capStrings(values []string, limit int) []string {
+	if len(values) > limit {
+		return values[:limit]
+	}
+	return values
+}
+
+type extractRequest struct {
+	URL              string          `json:"url"`
+	FullPage         fullPageOptions `json:"full_page"`
+	ExtractionSource string          `json:"extraction_source,omitempty"`
+}
+
+type extractResponse struct {
+	URL      string `json:"url"`
+	Title    string `json:"title"`
+	Contents struct {
+		FullPage struct {
+			Markdown string `json:"markdown"`
+			HTML     string `json:"html"`
+		} `json:"full_page"`
+	} `json:"contents"`
+}
+
+// Extract fetches readable content for one URL from You.com extract.
+func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+	maxChars := q.MaxChars
+	if maxChars <= 0 {
+		maxChars = defaultMaxChars
+	}
+	payload := extractRequest{
+		URL: q.URL,
+		FullPage: fullPageOptions{
+			ExtractionFormats: normalizeFormats(q.Formats),
+		},
+	}
+	if q.ForceFresh {
+		payload.ExtractionSource = "fetch"
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return provider.ExtractResult{}, fmt.Errorf("you: encode request: %w", err)
+	}
+	var resp extractResponse
+	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
+		TeamCooldown:         true,
+		MaxAttempts:          extractMaxAttempts,
+		StopOnTimeout:        true,
+		Breaker:              p.breaker,
+		ForbiddenTerminal:    true,
+		RetryAfterUnixHeader: "X-RateLimit-Reset",
+		DefaultCooldown:      time.Second,
+		RateLimitTerminal:    youTerminalRateLimit,
+	}, func(ctx context.Context, key string) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/extract", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("X-API-Key", key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	}, &resp)
+	if err != nil {
+		return provider.ExtractResult{}, err
+	}
+	content := resp.Contents.FullPage.Markdown
+	if strings.TrimSpace(content) == "" {
+		content = resp.Contents.FullPage.HTML
+	}
+	if strings.TrimSpace(content) == "" {
+		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}
+	}
+	content, truncated := provider.Truncate(content, maxChars)
+	resultURL := resp.URL
+	if resultURL == "" {
+		resultURL = q.URL
+	}
+	return provider.ExtractResult{
+		URL:       resultURL,
+		Title:     resp.Title,
+		Content:   content,
+		Truncated: truncated,
+		Provider:  p.Name(),
+	}, nil
+}
+
+func normalizeFormats(formats []string) []string {
+	out := make([]string, 0, len(formats))
+	seen := make(map[string]struct{}, len(formats))
+	add := func(format string) {
+		if _, dup := seen[format]; dup {
+			return
+		}
+		seen[format] = struct{}{}
+		out = append(out, format)
+	}
+	for _, raw := range formats {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "":
+			continue
+		case "html":
+			add("html")
+		default:
+			add("markdown")
+		}
+	}
+	if len(out) == 0 {
+		return []string{"markdown"}
+	}
+	return out
+}

@@ -1,0 +1,153 @@
+# Error contract for agents
+
+Trellis errors are designed to be explicit, typed, and actionable for both REST
+clients and MCP agents. The contract is additive: existing `error` strings and
+HTTP status codes are preserved, while typed metadata is added alongside them.
+
+## Top-level HTTP error envelope
+
+```json
+{
+  "error": "provider_error",
+  "code": "provider_error",
+  "message": "all search providers failed: tavily: HTTP 429 rate limit exceeded — ...",
+  "status": 502,
+  "retryable": true,
+  "retry_after_seconds": 27,
+  "request_id": "req-7f3c2a",
+  "param": "query",
+  "upstream_code": "RATE_LIMIT",
+  "docs_url": "https://github.com/jveko/trellis/blob/main/docs/errors.md#rate_limited",
+  "hint": "call trellis_health to inspect provider status, retry with strategy=fast, or specify a provider",
+  "provider_errors": [
+    {
+      "provider": "tavily",
+      "message": "HTTP 429 rate limit exceeded",
+      "error": "HTTP 429 rate limit exceeded (provider detail: slow down) — retry after 27s; ...",
+      "code": "rate_limited",
+      "hint": "retry after 27s; keys rotate automatically and the client waits/retries when timeout budget allows",
+      "detail": "slow down",
+      "retryable": true,
+      "retry_after_seconds": 27,
+      "status_code": 429
+    }
+  ]
+}
+```
+
+Fields:
+
+| Field | Meaning |
+|---|---|
+| `error` / `code` | Stable operation-level code (`provider_error`, `invalid_request`, `timeout`, `no_providers`, `synthesis_unavailable`, ...). `error` is the legacy alias. |
+| `message` | Human-readable, single-line explanation of what failed. |
+| `status` | HTTP status (matches the response). |
+| `retryable` | Always emitted. Whether retrying the same request can succeed. |
+| `retry_after_seconds` | Optional earliest plausible retry delay (minimum across retryable provider failures). Whenever it is present and positive, the response also sets the HTTP `Retry-After` header to the same integer seconds (without overwriting an existing header). |
+| `request_id` | Same value as the `X-Request-ID` response header (inbound ID when valid, else generated). |
+| `param` | Optional request parameter associated with the failure when the provider names one. |
+| `upstream_code` | Optional provider-specific error code (such as `RATE_LIMIT`). |
+| `docs_url` | Optional documentation link for the error code. |
+| `hint` | Optional imperative next step for an agent. |
+| `provider_errors` | Optional typed per-provider failures for search/research all-failed responses; for `map` all-failed responses this carries the typed attempt list. |
+
+`application/json` is retained for backward compatibility. Partial-success
+responses (`200`) keep `provider_errors[]`, `errors[]`, and typed fields.
+`Retry-After` is set on search/extract/research/map error envelopes, auth
+rate-limit/quota responses, and all-provider failure paths whenever a positive
+`retry_after_seconds` is known.
+
+## Provider error items
+
+`search` `provider_errors[]` and `research` `provider_errors[]`:
+
+```json
+{
+  "provider": "firecrawl",
+  "message": "HTTP 429 rate limit exceeded",
+  "error": "HTTP 429 rate limit exceeded (provider detail: ...) — retry after 27s; ...",
+  "code": "rate_limited",
+  "hint": "retry after 27s; keys rotate automatically and the client waits/retries when timeout budget allows",
+  "detail": "provider error body, sanitized and truncated",
+  "retryable": true,
+  "retry_after_seconds": 27,
+  "status_code": 429
+}
+```
+
+`extract` per-URL `errors[]` add `url` and `attempts[]` (the typed
+`provider.ErrorInfo` list for every extractor tried; each attempt may include
+`upstream_code`, `request_id`, `param`, and `docs_url`). If no URL succeeds, the
+body also carries the top-level error envelope fields (`error`, `code`,
+`message`, `status`, `hint`, `retryable`, `retry_after_seconds`,
+`request_id`).
+
+`extract` results include `json` as a raw JSON value (not a quoted string) when
+a schema/prompt extraction returns structured output.
+
+Research `scraped_pages[]` failures include `error`, `error_code`,
+`error_hint`, `retryable`, and `retry_after_seconds`.
+
+## Map endpoint errors
+
+`POST /v1/map` and `GET /v1/map` return `{url, provider, results:[{url,title,description}]}`.
+A missing/invalid URL or unknown provider returns `400 invalid_request`; no
+configured map provider returns `503 no_providers`; nil mapper returns `503
+unavailable`. When every map provider fails the response is `502 provider_error`
+with `provider_errors[]` carrying the typed attempts (`provider`, `code`,
+`hint`, `detail`, `retryable`, `retry_after_seconds`, `status_code`,
+`upstream_code`, `request_id`, `param`, `docs_url`), plus top-level `retryable`,
+`retry_after_seconds` (and `Retry-After` header), `hint`, and `request_id`.
+
+## Structured extraction
+
+`POST /v1/extract` accepts `schema` (JSON schema object/raw), `prompt`, and
+`extraction_depth`; `GET /v1/extract` accepts `prompt`, `extraction_depth`, and
+`schema` as a URL-encoded raw JSON string. Invalid `schema` JSON returns `400
+invalid_request` before calling extractors. MCP `extract_url` accepts the same
+`schema`, `prompt`, and `extraction_depth` fields.
+
+## Provider error codes
+
+| Code | Meaning | Retryable |
+|---|---|---|
+| `invalid_request` | Provider rejected request fields/limits (HTTP 400/422) | no |
+| `authentication_failed` | Missing/invalid/revoked API key (401) | no |
+| `permission_denied` | Key scope, plan, or account restriction (403) | no |
+| `quota_exceeded` | Credits/plan/usage quota exhausted (402/432/433/terminal 429) | no |
+| `rate_limited` | Rate/concurrency/capacity limit (429/434) | yes |
+| `not_found` | Provider endpoint/resource missing (404) | no |
+| `timeout` | Request timed out (408/504/context deadline) | yes |
+| `canceled` | Caller canceled request | no |
+| `upstream_unavailable` | Provider 5xx/transient failure | yes |
+| `circuit_open` | Circuit breaker open after failures | yes |
+| `no_usable_content` | Empty, anti-bot, or too-short extraction content / no results | no |
+| `extract_failed` | All extractors failed for one URL (see `attempts`) | conditional |
+| `not_configured` | Provider has no API key / disabled | no |
+| `unknown` | Unclassified failure; inspect `detail`/logs | no |
+
+## Automatic rate-limit handling
+
+On HTTP 429 (and Tavily 434), Trellis rotates to ready keys first. If all keys
+are cooling and the caller's timeout has remaining budget, it waits for the
+earliest cooldown and retries up to 3 rounds seamlessly. Cooldowns use
+`Retry-After`, Brave's delta-seconds `X-RateLimit-Reset`, or You.com's
+Unix-epoch `X-RateLimit-Reset`; otherwise providers get a 1–2s fallback cooldown.
+Terminal quota errors (Brave `QUOTA_LIMITED`, You.com `spend_cap_exceeded`,
+Perplexity Time Machine quota, Firecrawl index daily limit) and `402` credit
+exhaustion are not retried.
+
+## MCP behavior
+
+- Partial results return `isError: false` with typed `provider_errors[]` /
+  `errors[]` / `scraped_pages[]`.
+- Expected failures return `isError: true` with:
+  - one concise text line: `Error [code]: message [providers: ...] Retry after Ns. Upstream code: ... Param: ... Request ID: ... Docs: ... Hint: ...` (metadata segments appear only when present)
+  - `structuredContent.error`: `{code,message,hint,retryable,retry_after_seconds,provider_errors,attempts,upstream_code,request_id,param,docs_url}`
+- `extract_url` all-URL failure keeps its `extract.Response` in
+  `structuredContent` (including typed `errors[]` and `attempts[]`).
+- `trellis_map` returns `extract.MapResponse` in `structuredContent`; failures
+  return the typed error object above with `attempts[]` and provider metadata.
+- Tool descriptions state the error contract so agents can inspect `code`,
+  `hint`, `retryable`, `retry_after_seconds`, `upstream_code`, `request_id`,
+  `param`, and `docs_url` instead of parsing prose.

@@ -1,0 +1,9 @@
+/bin/
+*.test
+*.out
+*.pprof
+*.db
+*.db-wal
+*.db-shm
+.env
+.DS_Store
