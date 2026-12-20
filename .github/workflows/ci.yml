@@ -28,7 +28,7 @@ jobs:
         run: '[ -f .env ] || touch .env'
 
       - name: Install toolchain with mise
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
         with:
           install: true
           cache: true
@@ -50,7 +50,7 @@ jobs:
         run: '[ -f .env ] || touch .env'
 
       - name: Install toolchain with mise
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
         with:
           install: true
           cache: true
@@ -91,7 +91,7 @@ jobs:
         run: '[ -f .env ] || touch .env'
 
       - name: Install toolchain with mise
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
         with:
           install: true
           cache: true
