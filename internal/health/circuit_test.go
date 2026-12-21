@@ -1,6 +1,7 @@
 package health
 
 import (
+	"strconv"
 	"testing"
 	"time"
 )
@@ -137,12 +138,14 @@ func TestCircuitBreakerRecordOutcomeRules(t *testing.T) {
 	}{
 		{name: "transport error", status: 0, transportErr: true, want: "failure"},
 		{name: "transport error overrides 2xx", status: 200, transportErr: true, want: "failure"},
-		{name: "429 failure", status: 429, want: "failure"},
 		{name: "500 failure", status: 500, want: "failure"},
 		{name: "501 failure", status: 501, want: "failure"},
 		{name: "502 failure", status: 502, want: "failure"},
 		{name: "504 failure", status: 504, want: "failure"},
 		{name: "503 neutral", status: 503, want: "neutral"},
+		{name: "429 rate limit neutral", status: 429, want: "neutral"},
+		{name: "402 quota neutral", status: 402, want: "neutral"},
+		{name: "403 forbidden neutral", status: 403, want: "neutral"},
 		{name: "400 neutral", status: 400, want: "neutral"},
 		{name: "404 neutral", status: 404, want: "neutral"},
 		{name: "408 neutral", status: 408, want: "neutral"},
@@ -188,8 +191,8 @@ func TestCircuitBreakerRecordOutcomeRules(t *testing.T) {
 
 func TestCircuitBreakerNeutralOutcomesReleaseHalfOpenProbe(t *testing.T) {
 	t.Parallel()
-	for _, status := range []int{503, 400, 404} {
-		t.Run(httpStatusName(status), func(t *testing.T) {
+	for _, status := range []int{429, 402, 403, 503, 400, 404} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			t.Parallel()
 			now := time.Unix(500, 0)
 			b := newTestBreaker(&now)
@@ -218,17 +221,6 @@ func TestCircuitBreakerNeutralOutcomesReleaseHalfOpenProbe(t *testing.T) {
 				t.Fatalf("State() = %q, want closed", b.State())
 			}
 		})
-	}
-}
-
-func httpStatusName(status int) string {
-	switch status {
-	case 503:
-		return "503"
-	case 400:
-		return "400"
-	default:
-		return "404"
 	}
 }
 

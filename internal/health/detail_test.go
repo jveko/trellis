@@ -1,9 +1,11 @@
 package health
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestTrackerProviderErrorDetailsAndCounters(t *testing.T) {
@@ -101,4 +103,17 @@ func TestTrackerConcurrentErrorDetails(t *testing.T) {
 		t.Fatalf("Details(p) = %+v, want last error details", details)
 	}
 	_ = tr.Snapshot()
+}
+
+func TestRecordProviderErrorTruncatesMultibyteMessageRuneSafe(t *testing.T) {
+	t.Parallel()
+	tr := NewTracker()
+	tr.RecordProviderError("p", "rate_limited", 429, strings.Repeat("é", maxLastErrorLen+20))
+	details := tr.Details("p")
+	if !utf8.ValidString(details.LastError) {
+		t.Fatalf("LastError is not valid UTF-8: %q", details.LastError)
+	}
+	if got := utf8.RuneCountInString(details.LastError); got != maxLastErrorLen {
+		t.Fatalf("LastError rune count = %d, want %d", got, maxLastErrorLen)
+	}
 }

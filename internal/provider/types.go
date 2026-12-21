@@ -13,13 +13,62 @@ type Capability string
 const (
 	CapSearch    Capability = "search"
 	CapExtract   Capability = "extract_content"
+	CapMap       Capability = "map"
 	CapAnswer    Capability = "answer"
 	CapNewsTopic Capability = "news_topic"
-	CapSocial    Capability = "social"
 )
 
 // Capabilities is a provider capability list.
 type Capabilities []Capability
+
+// ExtractFormat is an output format an extractor can emit.
+type ExtractFormat string
+
+const (
+	FormatMarkdown ExtractFormat = "markdown"
+	FormatText     ExtractFormat = "text"
+	FormatHTML     ExtractFormat = "html"
+	FormatJSON     ExtractFormat = "json"
+)
+
+// SearchCaps describes optional search features a provider honors. Missing
+// features are reported as diagnostics instead of being silently dropped.
+type SearchCaps struct {
+	TimeRange  bool
+	ForceFresh bool
+	Answer     bool
+	Content    bool
+	Domains    bool
+	ExactMatch bool
+}
+
+// ExtractCaps describes what an extractor can honor. Schema/Prompt/Format
+// requirements are enforced by the extract aggregator.
+type ExtractCaps struct {
+	Formats    []ExtractFormat
+	Schema     bool
+	Prompt     bool
+	FullPage   bool
+	Depth      bool
+	ForceFresh bool
+}
+
+// MapCaps describes optional map discovery features.
+type MapCaps struct {
+	Subdomains bool
+	Query      bool
+	ForceFresh bool
+}
+
+// HasFormat reports whether the extractor can emit format f.
+func (c ExtractCaps) HasFormat(f ExtractFormat) bool {
+	for _, existing := range c.Formats {
+		if existing == f {
+			return true
+		}
+	}
+	return false
+}
 
 // Has reports whether the capability list contains cap.
 func (c Capabilities) Has(cap Capability) bool {
@@ -77,11 +126,8 @@ type SearchQuery struct {
 	Mode                string
 	Intent              string
 	Strategy            string
-	Sources             []string
 	IncludeDomains      []string
 	ExcludeDomains      []string
-	AllowedXHandles     []string
-	ExcludedXHandles    []string
 	FromDate            string
 	ToDate              string
 	TimeRange           string
@@ -226,9 +272,20 @@ type HealthStatus struct {
 	RateLimitCount   int64      `json:"rate_limit_count,omitempty"`
 }
 
-// IsHealthy reports whether the status is ok or legitimately unconfigured.
+// IsHealthy reports whether the provider is ready to serve traffic: its
+// credential state is ok (or it is legitimately unconfigured), its circuit is
+// not open, and it is not marked quota-exhausted.
 func (s HealthStatus) IsHealthy() bool {
-	return s.Status == HealthOK || s.Status == HealthNotConfigured
+	if s.Status != HealthOK && s.Status != HealthNotConfigured {
+		return false
+	}
+	if s.CircuitState == "open" {
+		return false
+	}
+	if s.QuotaExhaustedAt != nil && !s.QuotaExhaustedAt.IsZero() {
+		return false
+	}
+	return true
 }
 
 // HealthyStatuses reports whether every provider status is healthy.

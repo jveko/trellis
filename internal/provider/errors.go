@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -39,6 +40,7 @@ const (
 	ErrorCodeUpstreamUnavailable  ErrorCode = "upstream_unavailable"
 	ErrorCodeCircuitOpen          ErrorCode = "circuit_open"
 	ErrorCodeNoContent            ErrorCode = "no_usable_content"
+	ErrorCodeNoResults            ErrorCode = "no_results"
 	ErrorCodeExtractFailed        ErrorCode = "extract_failed"
 	ErrorCodeNotConfigured        ErrorCode = "not_configured"
 	ErrorCodeUnknown              ErrorCode = "unknown"
@@ -212,7 +214,8 @@ func classifyHTTPError(e *HTTPError) ErrorInfo {
 			info.Code = ErrorCodeUnknown
 			info.Message = "provider request failed"
 		case strings.Contains(lower, "no results"), strings.Contains(lower, "empty content"),
-			strings.Contains(lower, "no usable"), strings.Contains(lower, "empty"):
+			strings.Contains(lower, "no usable"), strings.Contains(lower, "empty"),
+			strings.Contains(lower, "unsupported content"):
 			info.Code = ErrorCodeNoContent
 			info.Message = "no usable content returned"
 			info.Hint = "try another provider/URL or force_fresh; fallback providers are attempted automatically"
@@ -241,7 +244,7 @@ func classifyHTTPError(e *HTTPError) ErrorInfo {
 		}
 		info.Code = ErrorCodeRateLimited
 		info.Message = "HTTP 429 rate limit exceeded"
-		info.Retryable = true
+		info.Retryable = e.Retryable
 		if info.RetryAfterSeconds > 0 {
 			info.Hint = fmt.Sprintf("retry after %ds; keys rotate automatically and the client waits/retries when timeout budget allows", info.RetryAfterSeconds)
 		} else {
@@ -260,7 +263,7 @@ func classifyHTTPError(e *HTTPError) ErrorInfo {
 	case status == 434:
 		info.Code = ErrorCodeRateLimited
 		info.Message = "HTTP 434 live-content capacity temporarily unavailable"
-		info.Retryable = true
+		info.Retryable = e.Retryable
 		info.Hint = "retry shortly, or omit force_fresh to use cached results"
 	case status == 401:
 		info.Code = ErrorCodeAuthenticationFailed
@@ -275,7 +278,7 @@ func classifyHTTPError(e *HTTPError) ErrorInfo {
 	case status == 408 || status == 504:
 		info.Code = ErrorCodeTimeout
 		info.Message = fmt.Sprintf("HTTP %d request timed out", status)
-		info.Retryable = true
+		info.Retryable = e.Retryable
 		info.Hint = "reduce scope (fewer results/URLs, lower depth) or retry later; fallback providers are tried"
 	case status == 404:
 		info.Code = ErrorCodeNotFound
@@ -300,7 +303,7 @@ func classifyHTTPError(e *HTTPError) ErrorInfo {
 		} else {
 			info.Code = ErrorCodeUpstreamUnavailable
 			info.Message = fmt.Sprintf("HTTP %d provider temporarily unavailable", status)
-			info.Retryable = true
+			info.Retryable = e.Retryable
 			info.Hint = "retry later or use another provider"
 		}
 	default:
@@ -322,7 +325,6 @@ func isTerminalQuotaBody(lower string) bool {
 	for _, marker := range []string{
 		"quota_limited",
 		"spend_cap_exceeded",
-		"request_rate_limit_exceeded",
 		"index_daily_limit",
 		"daily research index limit",
 	} {
@@ -335,16 +337,18 @@ func isTerminalQuotaBody(lower string) bool {
 
 func compactDetail(s string) string {
 	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
-	if len(s) > maxErrorBodyLen {
-		s = s[:maxErrorBodyLen] + "..."
+	if truncated, cut := Truncate(s, maxErrorBodyLen); cut {
+		s = truncated + "..."
 	}
 	return s
 }
 
 // extractBodyMetadata pulls machine-readable upstream error fields out of a
 // JSON error body without depending on any provider's full schema. It accepts
-// common shapes such as {"error":{"code":"...","param":"..."},"request_id":...}
-// as well as flat {"code":...,"type":...,"requestId":...} payloads.
+// common shapes such as {"error":{"code":"...","param":"..."},"request_id":...},
+// flat {"code":...,"type":...,"requestId":...} payloads, and FastAPI
+// validation envelopes such as
+// {"detail":[{"type":"missing","loc":["body","country"],"msg":"Field required"}]}.
 func extractBodyMetadata(body string) (upstreamCode, requestID, param string) {
 	trimmed := strings.TrimSpace(body)
 	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
@@ -355,8 +359,19 @@ func extractBodyMetadata(body string) (upstreamCode, requestID, param string) {
 		return "", "", ""
 	}
 	var errObj map[string]any
+	fastapiDetail := false
 	if nested, ok := root["error"].(map[string]any); ok {
 		errObj = nested
+	} else if nested, ok := root["detail"].(map[string]any); ok {
+		errObj = nested
+	} else if items, ok := root["detail"].([]any); ok {
+		fastapiDetail = true
+		for _, item := range items {
+			if nested, ok := item.(map[string]any); ok {
+				errObj = nested
+				break
+			}
+		}
 	}
 	pick := func(m map[string]any, keys ...string) string {
 		if m == nil {
@@ -372,9 +387,15 @@ func extractBodyMetadata(body string) (upstreamCode, requestID, param string) {
 	upstreamCode = firstMetadataValue(
 		pick(errObj, "code"),
 		pick(root, "code"),
-		pick(errObj, "type"),
-		pick(root, "type"),
 	)
+	if upstreamCode == "" && !fastapiDetail {
+		upstreamCode = firstMetadataValue(
+			pick(errObj, "tag"),
+			pick(root, "tag"),
+			pick(errObj, "type"),
+			pick(root, "type"),
+		)
+	}
 	requestID = firstMetadataValue(
 		pick(errObj, "request_id", "requestId", "id"),
 		pick(root, "request_id", "requestId", "id"),
@@ -382,8 +403,104 @@ func extractBodyMetadata(body string) (upstreamCode, requestID, param string) {
 	param = firstMetadataValue(
 		pick(errObj, "param", "parameter"),
 		pick(root, "param", "parameter"),
+		paramFromLocation(errObj),
 	)
 	return sanitizeMetadataValue(upstreamCode), sanitizeMetadataValue(requestID), sanitizeMetadataValue(param)
+}
+
+// paramFromLocation derives a request parameter name from a validation
+// error's location path, e.g. ["body","country"] -> "country" and
+// ["body","filter","country"] -> "filter.country".
+func paramFromLocation(errObj map[string]any) string {
+	if errObj == nil {
+		return ""
+	}
+	loc, ok := errObj["loc"].([]any)
+	if !ok || len(loc) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(loc))
+	for _, raw := range loc {
+		switch value := raw.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		case float64:
+			parts = append(parts, strconv.FormatFloat(value, 'f', -1, 64))
+		case int:
+			parts = append(parts, strconv.Itoa(value))
+		case int64:
+			parts = append(parts, strconv.FormatInt(value, 10))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	switch strings.ToLower(parts[0]) {
+	case "body", "query", "path", "header", "cookie":
+		if len(parts) == 1 {
+			return ""
+		}
+		parts = parts[1:]
+	}
+	return strings.Join(parts, ".")
+}
+
+// extractErrorText returns the human-readable error message from common JSON
+// error envelopes ({"detail":{"error":"..."}}, {"detail":"..."},
+// {"detail":[{"msg":"..."}]}, {"error":{"message":"..."}}, {"error":"..."},
+// {"message":"..."}).
+func extractErrorText(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return ""
+	}
+	var root map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &root); err != nil {
+		return ""
+	}
+	if detail, ok := root["detail"].(map[string]any); ok {
+		if v, ok := detail["error"].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+		if v, ok := detail["message"].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	if items, ok := root["detail"].([]any); ok {
+		for _, item := range items {
+			switch detail := item.(type) {
+			case string:
+				if trimmed := strings.TrimSpace(detail); trimmed != "" {
+					return trimmed
+				}
+			case map[string]any:
+				for _, key := range []string{"msg", "message", "error", "detail"} {
+					if v, ok := detail[key].(string); ok && strings.TrimSpace(v) != "" {
+						return strings.TrimSpace(v)
+					}
+				}
+			}
+		}
+	}
+	if detail, ok := root["detail"].(string); ok && strings.TrimSpace(detail) != "" {
+		return strings.TrimSpace(detail)
+	}
+	if errObj, ok := root["error"].(map[string]any); ok {
+		for _, key := range []string{"message", "error", "detail"} {
+			if v, ok := errObj[key].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	if errText, ok := root["error"].(string); ok && strings.TrimSpace(errText) != "" {
+		return strings.TrimSpace(errText)
+	}
+	if message, ok := root["message"].(string); ok && strings.TrimSpace(message) != "" {
+		return strings.TrimSpace(message)
+	}
+	return ""
 }
 
 func firstMetadataValue(values ...string) string {
@@ -404,8 +521,8 @@ func sanitizeMetadataValue(value string) string {
 	if value == "" {
 		return ""
 	}
-	if len(value) > maxMetadataLen {
-		value = strings.TrimSpace(value[:maxMetadataLen])
+	if truncated, cut := Truncate(value, maxMetadataLen); cut {
+		value = strings.TrimSpace(truncated)
 	}
 	return value
 }

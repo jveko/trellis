@@ -91,8 +91,8 @@ func (t *Tracker) RecordProviderError(provider, code string, statusCode int, mes
 	h := t.ensureLocked(provider)
 	now := time.Now()
 	message = strings.TrimSpace(message)
-	if len(message) > maxLastErrorLen {
-		message = strings.TrimSpace(message[:maxLastErrorLen])
+	if truncated, cut := truncateRunes(message, maxLastErrorLen); cut {
+		message = strings.TrimSpace(truncated)
 	}
 	h.lastError = message
 	h.lastErrorCode = strings.TrimSpace(code)
@@ -106,6 +106,22 @@ func (t *Tracker) RecordProviderError(provider, code string, statusCode int, mes
 		h.quotaExhaustedAt = now
 	}
 	h.lastUpdated = now
+}
+
+// truncateRunes cuts s to at most max runes without splitting a multi-byte
+// rune. It reports whether anything was removed.
+func truncateRunes(s string, max int) (string, bool) {
+	if max <= 0 {
+		return s, false
+	}
+	count := 0
+	for i := range s {
+		if count == max {
+			return s[:i], true
+		}
+		count++
+	}
+	return s, false
 }
 
 // ProviderDetails is a snapshot of the detailed operational state tracked for

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jveko/trellis/internal/health"
 	"github.com/jveko/trellis/internal/keypool"
@@ -24,6 +25,15 @@ const (
 	maxFetchCharacters = 1_000_000
 	searchMaxAttempts  = 3
 	extractMaxAttempts = 2
+
+	maxQueryRunes       = 1000
+	maxDomainEntries    = 200
+	maxDomainEntryChars = 2048
+	maxIncludeTextRunes = 50_000
+	maxSnippetRunes     = 300
+
+	defaultCooldown  = 10 * time.Second
+	terminalCooldown = 5 * time.Minute
 )
 
 // Config configures an Epochal provider.
@@ -123,14 +133,17 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	if numResults > maxResultsLimit {
 		numResults = maxResultsLimit
 	}
+	query, _ := provider.Truncate(q.Query, maxQueryRunes)
+	includeDomains, excludeDomains := normalizeEpochalDomains(q.IncludeDomains, q.ExcludeDomains)
+	publishedAfter, publishedBefore := epochalPublishedBounds(q, time.Now().UTC())
 	payload := searchRequest{
-		Query:           q.Query,
+		Query:           query,
 		NumResults:      numResults,
-		Domains:         q.IncludeDomains,
-		ExcludeDomains:  q.ExcludeDomains,
+		Domains:         includeDomains,
+		ExcludeDomains:  excludeDomains,
 		Location:        provider.CountryCode(q.Country),
-		PublishedAfter:  epochalTimestamp(q.FromDate, false),
-		PublishedBefore: epochalTimestamp(q.ToDate, true),
+		PublishedAfter:  publishedAfter,
+		PublishedBefore: publishedBefore,
 		Categories:      epochalCategories(q.Mode, q.Intent),
 		IncludeText:     q.IncludeContent,
 	}
@@ -144,7 +157,9 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		MaxAttempts:       searchMaxAttempts,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
-		DefaultCooldown:   time.Second,
+		RateLimitTerminal: epochalTerminal,
+		TerminalCooldown:  epochalTerminalCooldown,
+		DefaultCooldown:   defaultCooldown,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/search", bytes.NewReader(body))
 		if err != nil {
@@ -161,12 +176,12 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	results := make([]provider.SearchResult, 0, len(resp.Results))
 	citations := make([]provider.Citation, 0, len(resp.Results))
 	for _, item := range resp.Results {
-		snippet := item.Snippet
+		snippet := epochalSnippet(item.Snippet)
 		content := ""
 		if q.IncludeContent {
-			content = item.Text
+			content, _ = provider.Truncate(item.Text, maxIncludeTextRunes)
 			if snippet == "" {
-				snippet = item.Text
+				snippet = epochalSnippet(content)
 			}
 		}
 		results = append(results, provider.SearchResult{
@@ -198,22 +213,359 @@ func epochalCategories(mode, intent string) []string {
 	return nil
 }
 
-func epochalTimestamp(raw string, endOfDay bool) string {
+func epochalSnippet(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
+	snippet, _ := provider.Truncate(raw, maxSnippetRunes)
+	return strings.TrimSpace(snippet)
+}
+
+func epochalParseTime(raw string, endOfDay bool) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
 	if t, err := time.Parse(time.RFC3339, raw); err == nil {
-		return t.UTC().Format(time.RFC3339)
+		return t.UTC(), true
 	}
 	t, err := time.Parse("2006-01-02", raw)
 	if err != nil {
-		return ""
+		return time.Time{}, false
 	}
 	if endOfDay {
 		t = t.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
 	}
-	return t.UTC().Format(time.RFC3339)
+	return t.UTC(), true
+}
+
+func epochalTimeRangeStart(timeRange string, now time.Time) (time.Time, bool) {
+	switch strings.ToLower(strings.TrimSpace(timeRange)) {
+	case "day":
+		return now.Add(-24 * time.Hour), true
+	case "week":
+		return now.Add(-7 * 24 * time.Hour), true
+	case "month":
+		return epochalMonthsAgo(now, 1), true
+	case "year":
+		return epochalMonthsAgo(now, 12), true
+	default:
+		return time.Time{}, false
+	}
+}
+
+// epochalMonthsAgo shifts now back by whole months, clamping the day to the
+// target month's last day instead of letting time.AddDate overflow into the
+// following month (Mar 31 - 1 month is Feb 28/29, not Mar 2/3).
+func epochalMonthsAgo(now time.Time, months int) time.Time {
+	target := time.Date(now.Year(), now.Month()-time.Month(months), 1,
+		now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location())
+	day := now.Day()
+	if last := target.AddDate(0, 1, -1).Day(); day > last {
+		day = last
+	}
+	return time.Date(target.Year(), target.Month(), day,
+		now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location())
+}
+
+// epochalPublishedBounds resolves absolute dates before relative windows. A
+// relative window gets the current time as its upper bound unless ToDate is
+// set. Inverted absolute ranges are swapped; a relative lower bound that
+// conflicts with an absolute ToDate is dropped so the absolute bound wins; an
+// empty absolute range is dropped because Epochal requires published_before to
+// be later than published_after.
+func epochalPublishedBounds(q provider.SearchQuery, now time.Time) (string, string) {
+	fromRaw := strings.TrimSpace(q.FromDate)
+	toRaw := strings.TrimSpace(q.ToDate)
+	after, afterOK := epochalParseTime(fromRaw, false)
+	before, beforeOK := epochalParseTime(toRaw, true)
+	relativeAfter := false
+	if !afterOK {
+		if start, ok := epochalTimeRangeStart(q.TimeRange, now); ok {
+			after, afterOK = start, true
+			relativeAfter = true
+			if !beforeOK {
+				before, beforeOK = now, true
+			}
+		}
+	}
+	if afterOK && beforeOK && after.After(before) {
+		if relativeAfter {
+			afterOK = false
+		} else if swappedAfter, okAfter := epochalParseTime(toRaw, false); okAfter {
+			if swappedBefore, okBefore := epochalParseTime(fromRaw, true); okBefore {
+				after, before = swappedAfter, swappedBefore
+			} else {
+				after, before = before, after
+			}
+		} else {
+			after, before = before, after
+		}
+	}
+	if afterOK && beforeOK && !before.After(after) {
+		if relativeAfter {
+			afterOK = false
+		} else {
+			afterOK, beforeOK = false, false
+		}
+	}
+	var afterStr, beforeStr string
+	if afterOK {
+		afterStr = after.UTC().Format(time.RFC3339)
+	}
+	if beforeOK {
+		beforeStr = before.UTC().Format(time.RFC3339)
+	}
+	return afterStr, beforeStr
+}
+
+type epochalDomain struct {
+	entry    string
+	host     string
+	path     string
+	wildcard bool
+}
+
+func normalizeEpochalDomains(include, exclude []string) ([]string, []string) {
+	inc := normalizeEpochalDomainList(include, false)
+	exc := normalizeEpochalDomainList(exclude, true)
+	if len(inc) > 0 && len(exc) > 0 {
+		filtered := exc[:0]
+		for _, entry := range exc {
+			if epochalDomainOverlap(entry, inc) {
+				continue
+			}
+			filtered = append(filtered, entry)
+		}
+		exc = filtered
+	}
+	inc, exc = capEpochalDomains(inc, exc)
+	return epochalDomainStrings(inc), epochalDomainStrings(exc)
+}
+
+func normalizeEpochalDomainList(values []string, allowWildcard bool) []epochalDomain {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]epochalDomain, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		entry, ok := parseEpochalDomain(raw, allowWildcard)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[entry.entry]; dup {
+			continue
+		}
+		seen[entry.entry] = struct{}{}
+		out = append(out, entry)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseEpochalDomain(raw string, allowWildcard bool) (epochalDomain, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > maxDomainEntryChars || hasEpochalDomainSpace(s) {
+		return epochalDomain{}, false
+	}
+	if strings.HasPrefix(s, "//") {
+		s = s[2:]
+	} else if idx := strings.Index(s, "://"); idx >= 0 {
+		scheme := strings.ToLower(s[:idx])
+		if scheme != "http" && scheme != "https" {
+			return epochalDomain{}, false
+		}
+		s = s[idx+3:]
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	if s == "" || strings.HasPrefix(s, "/") {
+		return epochalDomain{}, false
+	}
+	host := s
+	path := ""
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		host = s[:idx]
+		path = strings.TrimRight(s[idx:], "/")
+	}
+	if host == "" || strings.Contains(host, "@") {
+		return epochalDomain{}, false
+	}
+	if idx := strings.LastIndexByte(host, ':'); idx >= 0 {
+		if !allASCIIDigits(host[idx+1:]) {
+			return epochalDomain{}, false
+		}
+		host = host[:idx]
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if !validEpochalHost(host, allowWildcard) {
+		return epochalDomain{}, false
+	}
+	entry := host + path
+	if len(entry) > maxDomainEntryChars {
+		return epochalDomain{}, false
+	}
+	return epochalDomain{
+		entry:    entry,
+		host:     host,
+		path:     path,
+		wildcard: strings.Contains(host, "*"),
+	}, true
+}
+
+func hasEpochalDomainSpace(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func allASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validEpochalHost(host string, allowWildcard bool) bool {
+	if host == "" || len(host) > maxDomainEntryChars || strings.Contains(host, "..") ||
+		strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") ||
+		strings.HasPrefix(host, "-") || strings.HasSuffix(host, "-") {
+		return false
+	}
+	wildcards := 0
+	other := 0
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			switch {
+			case r == '*':
+				if !allowWildcard {
+					return false
+				}
+				wildcards++
+				if wildcards > 2 {
+					return false
+				}
+			case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+				other++
+			default:
+				return false
+			}
+		}
+	}
+	if wildcards > 0 && other < 3 {
+		return false
+	}
+	return other > 0
+}
+
+func epochalDomainOverlap(entry epochalDomain, includes []epochalDomain) bool {
+	for _, inc := range includes {
+		if entry.entry == inc.entry {
+			return true
+		}
+		if entry.wildcard || inc.wildcard {
+			var hostOverlap bool
+			switch {
+			case entry.wildcard && inc.wildcard:
+				hostOverlap = epochalWildcardMatch(entry.host, inc.host) ||
+					epochalWildcardMatch(inc.host, entry.host)
+			case entry.wildcard:
+				hostOverlap = epochalWildcardMatch(entry.host, inc.host)
+			default:
+				hostOverlap = epochalWildcardMatch(inc.host, entry.host)
+			}
+			if hostOverlap && epochalPathsOverlap(inc.path, entry.path) {
+				return true
+			}
+			continue
+		}
+		if entry.host == inc.host && epochalPathsOverlap(inc.path, entry.path) {
+			return true
+		}
+	}
+	return false
+}
+
+func epochalPathsOverlap(a, b string) bool {
+	return a == b || a == "" || b == "" ||
+		strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func epochalWildcardMatch(pattern, value string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == value
+	}
+	if !strings.HasPrefix(value, parts[0]) {
+		return false
+	}
+	value = value[len(parts[0]):]
+	for _, part := range parts[1 : len(parts)-1] {
+		idx := strings.Index(value, part)
+		if idx < 0 {
+			return false
+		}
+		value = value[idx+len(part):]
+	}
+	return strings.HasSuffix(value, parts[len(parts)-1])
+}
+
+func capEpochalDomains(include, exclude []epochalDomain) ([]epochalDomain, []epochalDomain) {
+	if len(include)+len(exclude) <= maxDomainEntries {
+		return include, exclude
+	}
+	incTake := min(len(include), maxDomainEntries/2)
+	excTake := min(len(exclude), maxDomainEntries-incTake)
+	remaining := maxDomainEntries - incTake - excTake
+	if remaining > 0 && incTake < len(include) {
+		extra := min(remaining, len(include)-incTake)
+		incTake += extra
+		remaining -= extra
+	}
+	if remaining > 0 && excTake < len(exclude) {
+		excTake += min(remaining, len(exclude)-excTake)
+	}
+	return include[:incTake], exclude[:excTake]
+}
+
+func epochalDomainStrings(entries []epochalDomain) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]string, len(entries))
+	for i, entry := range entries {
+		out[i] = entry.entry
+	}
+	return out
+}
+
+func epochalTerminal(status int, _ []byte) bool {
+	return status == http.StatusPaymentRequired
+}
+
+func epochalTerminalCooldown(status int, _ []byte) (team, key time.Duration) {
+	switch status {
+	case http.StatusPaymentRequired, http.StatusForbidden:
+		return terminalCooldown, 0
+	default:
+		return 0, 0
+	}
 }
 
 type fetchRequest struct {
@@ -237,6 +589,7 @@ type fetchResponse struct {
 	Author      string          `json:"author"`
 	PublishedAt string          `json:"published_at"`
 	Language    string          `json:"language"`
+	Source      string          `json:"source"`
 	Content     string          `json:"content"`
 	Truncated   bool            `json:"truncated"`
 }
@@ -259,17 +612,21 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	}
 	cacheControl := "max-age=0"
 	if q.ForceFresh {
-		cacheControl = "no-store"
+		cacheControl = "no-store, stale-if-error=0"
 	}
 	var resp fetchResponse
+	var activeKey string
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		TeamCooldown:      true,
 		MaxAttempts:       extractMaxAttempts,
 		StopOnTimeout:     true,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
-		DefaultCooldown:   time.Second,
+		RateLimitTerminal: epochalTerminal,
+		TerminalCooldown:  epochalTerminalCooldown,
+		DefaultCooldown:   defaultCooldown,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
+		activeKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/fetch", bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -293,7 +650,11 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 				msg = resp.PageError.Message
 			}
 		}
-		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: msg}
+		return provider.ExtractResult{}, &provider.HTTPError{
+			Provider:  p.Name(),
+			Body:      provider.RedactKey(msg, activeKey),
+			RequestID: provider.RedactKey(resp.RequestID, activeKey),
+		}
 	}
 	if strings.TrimSpace(resp.Content) == "" {
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}
@@ -309,6 +670,13 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	if resultURL == "" {
 		resultURL = q.URL
 	}
+	var warnings []string
+	if epochalStaleSource(resp.Source) {
+		warnings = append(warnings, fmt.Sprintf(
+			"epochal: fetch served stale cached content (source=%s); the site could not be read, content may be outdated",
+			provider.RedactKey(strings.TrimSpace(resp.Source), activeKey),
+		))
+	}
 	return provider.ExtractResult{
 		URL:         resultURL,
 		Title:       resp.Title,
@@ -317,5 +685,10 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		Content:     content,
 		Truncated:   truncated,
 		Provider:    p.Name(),
+		Warnings:    warnings,
 	}, nil
+}
+
+func epochalStaleSource(source string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(source)), "stale")
 }

@@ -74,13 +74,15 @@ func TestDoWithKeysFailoverTable(t *testing.T) {
 		statuses     []int
 		retryAfter   string
 		wantFailures uint32
+		wantCooled   bool
 	}{
-		{name: "429 then success", statuses: []int{http.StatusTooManyRequests, http.StatusOK}, retryAfter: "120", wantFailures: 0},
-		{name: "401 then success", statuses: []int{http.StatusUnauthorized, http.StatusOK}, wantFailures: 1},
-		{name: "403 then success", statuses: []int{http.StatusForbidden, http.StatusOK}, wantFailures: 1},
-		{name: "500 then success", statuses: []int{http.StatusInternalServerError, http.StatusOK}, wantFailures: 1},
-		{name: "502 then success", statuses: []int{http.StatusBadGateway, http.StatusOK}, wantFailures: 1},
-		{name: "408 then success", statuses: []int{http.StatusRequestTimeout, http.StatusOK}, wantFailures: 1},
+		{name: "429 then success", statuses: []int{http.StatusTooManyRequests, http.StatusOK}, retryAfter: "120", wantFailures: 0, wantCooled: true},
+		{name: "401 then success", statuses: []int{http.StatusUnauthorized, http.StatusOK}, wantFailures: 1, wantCooled: true},
+		{name: "403 then success", statuses: []int{http.StatusForbidden, http.StatusOK}, wantFailures: 1, wantCooled: true},
+		{name: "500 then success", statuses: []int{http.StatusInternalServerError, http.StatusOK}, wantFailures: 0},
+		{name: "502 then success", statuses: []int{http.StatusBadGateway, http.StatusOK}, wantFailures: 0},
+		{name: "408 then success", statuses: []int{http.StatusRequestTimeout, http.StatusOK}, wantFailures: 0},
+		{name: "504 then success", statuses: []int{http.StatusGatewayTimeout, http.StatusOK}, wantFailures: 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -140,13 +142,19 @@ func TestDoWithKeysFailoverTable(t *testing.T) {
 			if got := pool.Failures(1); got != 0 {
 				t.Fatalf("Failures(1) = %d, want 0 after success", got)
 			}
-			if got := pool.Available(); got != 1 {
-				t.Fatalf("Available() = %d, want 1 (only successful key ready)", got)
+			wantAvailable := 2
+			if tc.wantCooled {
+				wantAvailable = 1
 			}
-			// The rejected first key must be cooling down, so the next
-			// Acquire skips it and hands back the second key.
-			if _, key, ok := pool.Acquire(); !ok || key != "key-2" {
-				t.Fatalf("Acquire after failover = (%q, %v), want (key-2, true)", key, ok)
+			if got := pool.Available(); got != wantAvailable {
+				t.Fatalf("Available() = %d, want %d", got, wantAvailable)
+			}
+			if tc.wantCooled {
+				// The penalized first key must be cooling down, so the next
+				// Acquire skips it and hands back the second key.
+				if _, key, ok := pool.Acquire(); !ok || key != "key-2" {
+					t.Fatalf("Acquire after failover = (%q, %v), want (key-2, true)", key, ok)
+				}
 			}
 		})
 	}
@@ -189,14 +197,11 @@ func TestDoWithKeysFailoverTransportError(t *testing.T) {
 	if got := rec.snapshot(); !equalStrings(got, []string{"key-1", "key-2"}) {
 		t.Fatalf("request builder keys = %v, want [key-1 key-2]", got)
 	}
-	if got := pool.Failures(0); got != 1 {
-		t.Fatalf("Failures(0) after transport error = %d, want 1", got)
+	if got := pool.Failures(0); got != 0 {
+		t.Fatalf("Failures(0) after transport error = %d, want 0", got)
 	}
-	if got := pool.Available(); got != 1 {
-		t.Fatalf("Available() = %d, want 1", got)
-	}
-	if _, key, ok := pool.Acquire(); !ok || key != "key-2" {
-		t.Fatalf("Acquire after transport failover = (%q, %v), want (key-2, true)", key, ok)
+	if got := pool.Available(); got != 2 {
+		t.Fatalf("Available() = %d, want 2 (transport failures must not cool keys)", got)
 	}
 }
 
@@ -245,14 +250,11 @@ func TestDoWithKeysFailoverReadError(t *testing.T) {
 	if got := requests.Load(); got != 1 {
 		t.Fatalf("server requests = %d, want 1", got)
 	}
-	if got := pool.Failures(0); got != 1 {
-		t.Fatalf("Failures(0) after read error = %d, want 1", got)
+	if got := pool.Failures(0); got != 0 {
+		t.Fatalf("Failures(0) after read error = %d, want 0", got)
 	}
-	if got := pool.Available(); got != 1 {
-		t.Fatalf("Available() = %d, want 1", got)
-	}
-	if _, key, ok := pool.Acquire(); !ok || key != "key-2" {
-		t.Fatalf("Acquire after read failover = (%q, %v), want (key-2, true)", key, ok)
+	if got := pool.Available(); got != 2 {
+		t.Fatalf("Available() = %d, want 2 (read failures must not cool keys)", got)
 	}
 }
 
@@ -384,7 +386,7 @@ func TestDoWithKeysRateLimitReturnsWhenBudgetInsufficient(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	pool := keypool.New([]string{"k1"})
 	var out testOut
@@ -401,7 +403,7 @@ func TestDoWithKeysRateLimitReturnsWhenBudgetInsufficient(t *testing.T) {
 	if got := requests.Load(); got != 1 {
 		t.Fatalf("server requests = %d, want 1", got)
 	}
-	if elapsed >= 400*time.Millisecond {
+	if elapsed >= 2*time.Second {
 		t.Fatalf("elapsed = %v, want immediate return with insufficient budget", elapsed)
 	}
 	if got := pool.Failures(0); got != 0 {
@@ -555,41 +557,35 @@ func TestDoWithKeysMaxThreeAttemptsWithFiveKeys(t *testing.T) {
 	if !equalStrings(srvKeys, []string{"k1", "k2", "k3"}) {
 		t.Fatalf("server observed keys = %v, want [k1 k2 k3]", srvKeys)
 	}
-	for i := 3; i < 5; i++ {
+	for i := range 5 {
 		if got := pool.Failures(i); got != 0 {
-			t.Fatalf("Failures(%d) = %d, want 0 for untried key", i, got)
+			t.Fatalf("Failures(%d) = %d, want 0 after server errors", i, got)
 		}
 	}
-	for i := range 3 {
-		if got := pool.Failures(i); got != 1 {
-			t.Fatalf("Failures(%d) = %d, want 1", i, got)
+	if got := pool.Available(); got != 5 {
+		t.Fatalf("Available() = %d, want 5 (5xx must not cool keys)", got)
+	}
+	for _, wantKey := range []string{"k4", "k5", "k1"} {
+		if _, key, ok := pool.Acquire(); !ok || key != wantKey {
+			t.Fatalf("Acquire after capped attempts = (%q, %v), want (%s, true)", key, ok, wantKey)
 		}
-	}
-	if got := pool.Available(); got != 2 {
-		t.Fatalf("Available() = %d, want 2", got)
-	}
-	if _, key, ok := pool.Acquire(); !ok || key != "k4" {
-		t.Fatalf("first Acquire after capped attempts = (%q, %v), want (k4, true)", key, ok)
-	}
-	if _, key, ok := pool.Acquire(); !ok || key != "k5" {
-		t.Fatalf("second Acquire after capped attempts = (%q, %v), want (k5, true)", key, ok)
-	}
-	if _, key, ok := pool.Acquire(); !ok || key != "k4" {
-		t.Fatalf("post-attempt Acquire should skip cooling keys = (%q, %v), want (k4, true)", key, ok)
 	}
 }
 
 func TestDoWithKeysSingleKeyAttemptsOnce(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name         string
-		status       int
-		wantFailures uint32
+		name          string
+		status        int
+		wantFailures  uint32
+		wantAvailable int
 	}{
-		{name: "429", status: http.StatusTooManyRequests, wantFailures: 0},
-		{name: "401", status: http.StatusUnauthorized, wantFailures: 1},
-		{name: "403", status: http.StatusForbidden, wantFailures: 1},
-		{name: "500", status: http.StatusInternalServerError, wantFailures: 1},
+		{name: "429", status: http.StatusTooManyRequests, wantFailures: 0, wantAvailable: 0},
+		{name: "401", status: http.StatusUnauthorized, wantFailures: 1, wantAvailable: 0},
+		{name: "403", status: http.StatusForbidden, wantFailures: 1, wantAvailable: 0},
+		{name: "500", status: http.StatusInternalServerError, wantFailures: 0, wantAvailable: 1},
+		{name: "408", status: http.StatusRequestTimeout, wantFailures: 0, wantAvailable: 1},
+		{name: "504", status: http.StatusGatewayTimeout, wantFailures: 0, wantAvailable: 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -625,8 +621,8 @@ func TestDoWithKeysSingleKeyAttemptsOnce(t *testing.T) {
 			if got := pool.Failures(0); got != tc.wantFailures {
 				t.Fatalf("Failures(0) = %d, want %d", got, tc.wantFailures)
 			}
-			if got := pool.Available(); got != 0 {
-				t.Fatalf("Available() = %d, want 0", got)
+			if got := pool.Available(); got != tc.wantAvailable {
+				t.Fatalf("Available() = %d, want %d", got, tc.wantAvailable)
 			}
 		})
 	}
@@ -810,6 +806,30 @@ func TestDoWithKeysErrorsNeverContainAPIKeys(t *testing.T) {
 				t.Fatalf("error leaked API key fragment: %v", err)
 			}
 		})
+	}
+}
+
+func TestRedactKeySanitizesAndTruncates(t *testing.T) {
+	t.Parallel()
+	const secret = "sk-helper-secret"
+	got := provider.RedactKey("  upstream rejected "+secret+" and "+secret+"  ", secret)
+	if got != "upstream rejected [redacted] and [redacted]" {
+		t.Fatalf("RedactKey() = %q, want redacted trimmed text", got)
+	}
+	if strings.Contains(got, secret) {
+		t.Fatalf("RedactKey() leaked API key: %q", got)
+	}
+
+	long := strings.Repeat("é", 300)
+	got = provider.RedactKey(long, secret)
+	if !utf8.ValidString(got) {
+		t.Fatalf("RedactKey() produced invalid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "...") {
+		t.Fatalf("RedactKey() = %q, want ellipsis suffix", got)
+	}
+	if count := utf8.RuneCountInString(strings.TrimSuffix(got, "...")); count != 240 {
+		t.Fatalf("RedactKey() rune count = %d, want 240", count)
 	}
 }
 
@@ -1042,7 +1062,7 @@ func TestNormalizeURL(t *testing.T) {
 		{name: "http default port and path", raw: "http://Example.com:80/Path/", want: "http://example.com/Path", ok: true},
 		{name: "non-default port kept", raw: "http://example.com:8080/a/", want: "http://example.com:8080/a", ok: true},
 		{name: "fragment dropped", raw: "https://example.com/a#frag", want: "https://example.com/a", ok: true},
-		{name: "tracking params stripped and sorted", raw: "https://example.com/x?utm_source=n&b=2&a=1&fbclid=z&gclid=q&ref=r&UTM_Medium=m&mc_cid=1&keep=yes", want: "https://example.com/x?a=1&b=2&keep=yes", ok: true},
+		{name: "tracking params stripped and sorted", raw: "https://example.com/x?utm_source=n&b=2&a=1&fbclid=z&gclid=q&ref=r&ref_url=u&ref_src=s&UTM_Medium=m&mc_cid=1&keep=yes", want: "https://example.com/x?a=1&b=2&keep=yes&ref=r&ref_url=u", ok: true},
 		{name: "only tracking leaves no query", raw: "https://example.com/x?utm_campaign=c", want: "https://example.com/x", ok: true},
 		{name: "whitespace trimmed", raw: "  https://example.com/a  ", want: "https://example.com/a", ok: true},
 		{name: "nested trailing slashes trimmed", raw: "https://example.com/a/b//", want: "https://example.com/a/b", ok: true},
@@ -1166,17 +1186,11 @@ func TestIsExhaustedStatus(t *testing.T) {
 		{provider: "exa", status: http.StatusPaymentRequired, want: true},
 		{provider: "exa", status: http.StatusTooManyRequests, want: true},
 		{provider: "exa", status: http.StatusBadGateway, want: false},
-		{provider: "brave", status: http.StatusPaymentRequired, want: true},
-		{provider: "brave", status: http.StatusTooManyRequests, want: true},
-		{provider: "brave", status: http.StatusConflict, want: false},
 		{provider: "tavily", status: http.StatusTooManyRequests, want: true},
 		{provider: "tavily", status: 432, want: true},
 		{provider: "tavily", status: 433, want: true},
 		{provider: "tavily", status: http.StatusPaymentRequired, want: false},
 		{provider: "tavily", status: http.StatusInternalServerError, want: false},
-		{provider: "xai", status: http.StatusTooManyRequests, want: true},
-		{provider: "xai", status: http.StatusPaymentRequired, want: false},
-		{provider: "xai", status: http.StatusInternalServerError, want: false},
 		{provider: "other", status: http.StatusPaymentRequired, want: true},
 		{provider: "other", status: http.StatusTooManyRequests, want: true},
 		{provider: "other", status: http.StatusBadRequest, want: false},
@@ -1200,11 +1214,9 @@ func TestDoWithKeysExhaustionStatusesCoolWithoutFailStrikes(t *testing.T) {
 	}{
 		{name: "firecrawl 402", provider: "firecrawl", status: http.StatusPaymentRequired},
 		{name: "exa 402", provider: "exa", status: http.StatusPaymentRequired},
-		{name: "brave 402", provider: "brave", status: http.StatusPaymentRequired},
 		{name: "tavily 432", provider: "tavily", status: 432},
 		{name: "tavily 433", provider: "tavily", status: 433},
 		{name: "tavily 429", provider: "tavily", status: http.StatusTooManyRequests},
-		{name: "xai 429", provider: "xai", status: http.StatusTooManyRequests},
 		{name: "default 402", provider: "other", status: http.StatusPaymentRequired},
 	}
 	for _, tc := range tests {
@@ -1272,18 +1284,13 @@ func TestDoWithKeysOptionsMaxAttempts(t *testing.T) {
 		if got := requests.Load(); got != 2 {
 			t.Fatalf("server requests = %d, want 2", got)
 		}
-		for i := range 2 {
-			if got := pool.Failures(i); got != 1 {
-				t.Fatalf("Failures(%d) = %d, want 1", i, got)
-			}
-		}
-		for i := 2; i < 5; i++ {
+		for i := range 5 {
 			if got := pool.Failures(i); got != 0 {
-				t.Fatalf("Failures(%d) = %d, want 0", i, got)
+				t.Fatalf("Failures(%d) = %d, want 0 after server errors", i, got)
 			}
 		}
-		if got := pool.Available(); got != 3 {
-			t.Fatalf("Available() = %d, want 3", got)
+		if got := pool.Available(); got != 5 {
+			t.Fatalf("Available() = %d, want 5", got)
 		}
 		if _, key, ok := pool.Acquire(); !ok || key != "k3" {
 			t.Fatalf("next Acquire = (%q, %v), want (k3, true)", key, ok)
@@ -1313,12 +1320,12 @@ func TestDoWithKeysOptionsMaxAttempts(t *testing.T) {
 			t.Fatalf("server requests = %d, want 2", got)
 		}
 		for i := range 2 {
-			if got := pool.Failures(i); got != 1 {
-				t.Fatalf("Failures(%d) = %d, want 1", i, got)
+			if got := pool.Failures(i); got != 0 {
+				t.Fatalf("Failures(%d) = %d, want 0 after server errors", i, got)
 			}
 		}
-		if got := pool.Available(); got != 0 {
-			t.Fatalf("Available() = %d, want 0", got)
+		if got := pool.Available(); got != 2 {
+			t.Fatalf("Available() = %d, want 2", got)
 		}
 	})
 }
@@ -1326,69 +1333,87 @@ func TestDoWithKeysOptionsMaxAttempts(t *testing.T) {
 func TestDoWithKeysStopOnTimeout(t *testing.T) {
 	t.Parallel()
 
-	t.Run("stop on timeout returns without next key", func(t *testing.T) {
-		t.Parallel()
-		var requests atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			requests.Add(1)
-			w.WriteHeader(http.StatusRequestTimeout)
-			_, _ = io.WriteString(w, "timed out")
-		}))
-		defer srv.Close()
+	for _, status := range []int{http.StatusRequestTimeout, http.StatusGatewayTimeout} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Run("stop on timeout returns without next key or key strike", func(t *testing.T) {
+				t.Parallel()
+				var requests atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, "timed out")
+				}))
+				defer srv.Close()
 
-		pool := keypool.New([]string{"k1", "k2"})
-		var out testOut
-		err := provider.DoWithKeysOpts(context.Background(), "testprov", srv.Client(), pool, provider.DoOptions{
-			MaxAttempts:   3,
-			StopOnTimeout: true,
-		}, jsonGET(srv.URL, nil), &out)
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Status != http.StatusRequestTimeout || httpErr.Retryable || httpErr.Body != "timed out" {
-			t.Fatalf("HTTPError = %+v, want non-retryable 408 timeout", *httpErr)
-		}
-		if got := requests.Load(); got != 1 {
-			t.Fatalf("server requests = %d, want 1", got)
-		}
-		if got := pool.Failures(0); got != 1 {
-			t.Fatalf("Failures(0) = %d, want 1", got)
-		}
-		if got := pool.Failures(1); got != 0 {
-			t.Fatalf("Failures(1) = %d, want 0", got)
-		}
-	})
+				pool := keypool.New([]string{"k1", "k2"})
+				var out testOut
+				err := provider.DoWithKeysOpts(context.Background(), "testprov", srv.Client(), pool, provider.DoOptions{
+					MaxAttempts:   3,
+					StopOnTimeout: true,
+				}, jsonGET(srv.URL, nil), &out)
+				var httpErr *provider.HTTPError
+				if !errors.As(err, &httpErr) {
+					t.Fatalf("error = %v, want *provider.HTTPError", err)
+				}
+				if httpErr.Status != status || httpErr.Retryable || httpErr.Body != "timed out" {
+					t.Fatalf("HTTPError = %+v, want non-retryable %d timeout", *httpErr, status)
+				}
+				info := provider.ClassifyError(err)
+				if info.Code != provider.ErrorCodeTimeout || info.Retryable {
+					t.Fatalf("ClassifyError() = %+v, want non-retryable timeout", info)
+				}
+				if got := requests.Load(); got != 1 {
+					t.Fatalf("server requests = %d, want 1", got)
+				}
+				if got := pool.Failures(0); got != 0 {
+					t.Fatalf("Failures(0) = %d, want 0", got)
+				}
+				if got := pool.Failures(1); got != 0 {
+					t.Fatalf("Failures(1) = %d, want 0", got)
+				}
+				if got := pool.Available(); got != 2 {
+					t.Fatalf("Available() = %d, want 2", got)
+				}
+			})
 
-	t.Run("default retries 408 on next key", func(t *testing.T) {
-		t.Parallel()
-		var requests atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			requests.Add(1)
-			w.WriteHeader(http.StatusRequestTimeout)
-			_, _ = io.WriteString(w, "timed out")
-		}))
-		defer srv.Close()
+			t.Run("default retries on next key without key strikes", func(t *testing.T) {
+				t.Parallel()
+				var requests atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, "timed out")
+				}))
+				defer srv.Close()
 
-		pool := keypool.New([]string{"k1", "k2"})
-		var out testOut
-		err := provider.DoWithKeys(context.Background(), "testprov", srv.Client(), pool, jsonGET(srv.URL, nil), &out)
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Status != http.StatusRequestTimeout || !httpErr.Retryable {
-			t.Fatalf("HTTPError = %+v, want retryable 408", *httpErr)
-		}
-		if got := requests.Load(); got != 2 {
-			t.Fatalf("server requests = %d, want 2", got)
-		}
-		for i := range 2 {
-			if got := pool.Failures(i); got != 1 {
-				t.Fatalf("Failures(%d) = %d, want 1", i, got)
-			}
-		}
-	})
+				pool := keypool.New([]string{"k1", "k2"})
+				var out testOut
+				err := provider.DoWithKeys(context.Background(), "testprov", srv.Client(), pool, jsonGET(srv.URL, nil), &out)
+				var httpErr *provider.HTTPError
+				if !errors.As(err, &httpErr) {
+					t.Fatalf("error = %v, want *provider.HTTPError", err)
+				}
+				if httpErr.Status != status || !httpErr.Retryable {
+					t.Fatalf("HTTPError = %+v, want retryable %d", *httpErr, status)
+				}
+				info := provider.ClassifyError(err)
+				if info.Code != provider.ErrorCodeTimeout || !info.Retryable {
+					t.Fatalf("ClassifyError() = %+v, want retryable timeout", info)
+				}
+				if got := requests.Load(); got != 2 {
+					t.Fatalf("server requests = %d, want 2", got)
+				}
+				for i := range 2 {
+					if got := pool.Failures(i); got != 0 {
+						t.Fatalf("Failures(%d) = %d, want 0", i, got)
+					}
+				}
+				if got := pool.Available(); got != 2 {
+					t.Fatalf("Available() = %d, want 2", got)
+				}
+			})
+		})
+	}
 }
 
 func TestDoWithKeysBreakerOpenReturns503WithoutRequest(t *testing.T) {
@@ -1567,6 +1592,45 @@ func TestDoWithKeysBreakerRecordsOutcomes(t *testing.T) {
 		}
 		if got := requests.Load(); got != 5 {
 			t.Fatalf("server requests = %d, want 5", got)
+		}
+	})
+
+	t.Run("rate limits and account errors do not open breaker", func(t *testing.T) {
+		t.Parallel()
+		for _, status := range []int{
+			http.StatusTooManyRequests,
+			http.StatusPaymentRequired,
+			http.StatusForbidden,
+		} {
+			t.Run(http.StatusText(status), func(t *testing.T) {
+				t.Parallel()
+				var requests atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, "account or rate-limit status")
+				}))
+				defer srv.Close()
+
+				breaker := health.NewCircuitBreaker()
+				for range 5 {
+					pool := keypool.New([]string{"k"})
+					var out testOut
+					err := provider.DoWithKeysOpts(context.Background(), "testprov", srv.Client(), pool, provider.DoOptions{
+						MaxAttempts: 1,
+						Breaker:     breaker,
+					}, jsonGET(srv.URL, nil), &out)
+					if err == nil {
+						t.Fatalf("DoWithKeysOpts() error = nil for status %d, want error", status)
+					}
+				}
+				if breaker.State() != "closed" {
+					t.Fatalf("breaker.State() = %q, want closed after neutral %ds", breaker.State(), status)
+				}
+				if got := requests.Load(); got != 5 {
+					t.Fatalf("server requests = %d, want 5", got)
+				}
+			})
 		}
 	})
 }
@@ -2147,6 +2211,24 @@ func TestClassifyErrorTable(t *testing.T) {
 			wantHint:      true,
 		},
 		{
+			name:          "504 timeout",
+			err:           &provider.HTTPError{Provider: "tavily", Status: 504, Retryable: true},
+			wantCode:      provider.ErrorCodeTimeout,
+			wantRetryable: true,
+			wantStatus:    504,
+			wantMessage:   "HTTP 504 request timed out",
+			wantHint:      true,
+		},
+		{
+			name:          "504 timeout stop-on-timeout non-retryable",
+			err:           &provider.HTTPError{Provider: "tavily", Status: 504, Retryable: false},
+			wantCode:      provider.ErrorCodeTimeout,
+			wantRetryable: false,
+			wantStatus:    504,
+			wantMessage:   "HTTP 504 request timed out",
+			wantHint:      true,
+		},
+		{
 			name:          "422 validation",
 			err:           &provider.HTTPError{Provider: "tavily", Status: 422, Retryable: true},
 			wantCode:      provider.ErrorCodeInvalidRequest,
@@ -2212,12 +2294,12 @@ func TestClassifyErrorTable(t *testing.T) {
 			wantHint:      true,
 		},
 		{
-			name:          "429 terminal request rate limit",
+			name:          "429 request rate limit body stays retryable",
 			err:           &provider.HTTPError{Provider: "tavily", Status: 429, Body: "request_rate_limit_exceeded", Retryable: true},
-			wantCode:      provider.ErrorCodeQuotaExceeded,
-			wantRetryable: false,
+			wantCode:      provider.ErrorCodeRateLimited,
+			wantRetryable: true,
 			wantStatus:    429,
-			wantMessage:   "HTTP 429 quota or plan limit exceeded",
+			wantMessage:   "HTTP 429 rate limit exceeded",
 			wantHint:      true,
 		},
 		{
@@ -2315,6 +2397,33 @@ func TestClassifyErrorTable(t *testing.T) {
 			wantHint:      true,
 		},
 		{
+			name:          "status 0 unsupported content",
+			err:           &provider.HTTPError{Provider: "native", Status: 0, Body: "unsupported content type"},
+			wantCode:      provider.ErrorCodeNoContent,
+			wantRetryable: false,
+			wantStatus:    0,
+			wantMessage:   "no usable content returned",
+			wantHint:      true,
+		},
+		{
+			name:          "500 explicit non-retryable target error",
+			err:           &provider.HTTPError{Provider: "native", Status: 500, Body: "target failed", Retryable: false},
+			wantCode:      provider.ErrorCodeUpstreamUnavailable,
+			wantRetryable: false,
+			wantStatus:    500,
+			wantMessage:   "HTTP 500 provider temporarily unavailable",
+			wantHint:      true,
+		},
+		{
+			name:          "429 explicit non-retryable target error",
+			err:           &provider.HTTPError{Provider: "native", Status: 429, Body: "target throttled", Retryable: false},
+			wantCode:      provider.ErrorCodeRateLimited,
+			wantRetryable: false,
+			wantStatus:    429,
+			wantMessage:   "HTTP 429 rate limit exceeded",
+			wantHint:      true,
+		},
+		{
 			name:          "context deadline",
 			err:           context.DeadlineExceeded,
 			wantCode:      provider.ErrorCodeTimeout,
@@ -2403,6 +2512,238 @@ func TestClassifyErrorNeverLeaksAPIKeys(t *testing.T) {
 			}
 			if info.Message == "" || info.Hint == "" {
 				t.Fatalf("ErrorInfo = %+v, want friendly message and hint", info)
+			}
+		})
+	}
+}
+
+func TestDoWithKeysRateLimitContinuesWithReadyKeys(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		requests int
+		srvKeys  []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		n := requests
+		srvKeys = append(srvKeys, r.Header.Get("X-Test-Key"))
+		mu.Unlock()
+		if n <= 3 {
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, "slow down")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"value":"ok"}`)
+	}))
+	defer srv.Close()
+
+	pool := keypool.New([]string{"k1", "k2", "k3", "k4", "k5"})
+	var out testOut
+	start := time.Now()
+	err := provider.DoWithKeys(context.Background(), "ready-keys-test", srv.Client(), pool, jsonGET(srv.URL, nil), &out)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("DoWithKeys() error = %v, want nil", err)
+	}
+	if out.Value != "ok" {
+		t.Fatalf("out.Value = %q, want ok", out.Value)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("elapsed = %v, want immediate retry using ready keys without waiting for 5s cooldown", elapsed)
+	}
+	mu.Lock()
+	gotRequests := requests
+	gotKeys := append([]string(nil), srvKeys...)
+	mu.Unlock()
+	if gotRequests != 4 {
+		t.Fatalf("server requests = %d, want 4 (3 rate-limited keys then key 4)", gotRequests)
+	}
+	if !equalStrings(gotKeys, []string{"k1", "k2", "k3", "k4"}) {
+		t.Fatalf("server keys = %v, want [k1 k2 k3 k4]", gotKeys)
+	}
+	for i := range 3 {
+		if got := pool.Failures(i); got != 0 {
+			t.Fatalf("Failures(%d) = %d, want 0 for rate-limited key", i, got)
+		}
+	}
+	if got := pool.Available(); got != 2 {
+		t.Fatalf("Available() = %d, want 2 (keys 4 and 5 ready)", got)
+	}
+}
+
+func TestDoWithKeys504BackoffWhenNotStopping(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		opts    provider.DoOptions
+		wantMin time.Duration
+		wantMax time.Duration
+	}{
+		{
+			name:    "backoff applied",
+			opts:    provider.DoOptions{BackoffBase: 80 * time.Millisecond},
+			wantMin: 50 * time.Millisecond,
+			wantMax: 2 * time.Second,
+		},
+		{
+			name:    "backoff disabled",
+			opts:    provider.DoOptions{BackoffBase: 500 * time.Millisecond, DisableBackoff: true},
+			wantMax: 300 * time.Millisecond,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(http.StatusGatewayTimeout)
+				_, _ = io.WriteString(w, "timed out")
+			}))
+			defer srv.Close()
+
+			pool := keypool.New([]string{"k1", "k2"})
+			var out testOut
+			start := time.Now()
+			err := provider.DoWithKeysOpts(context.Background(), "backoff-504-test", srv.Client(), pool, tc.opts, jsonGET(srv.URL, nil), &out)
+			elapsed := time.Since(start)
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.Status != http.StatusGatewayTimeout || !httpErr.Retryable {
+				t.Fatalf("error = %v, want retryable HTTPError 504", err)
+			}
+			if got := requests.Load(); got != 2 {
+				t.Fatalf("server requests = %d, want 2", got)
+			}
+			if elapsed < tc.wantMin {
+				t.Fatalf("elapsed = %v, want >= %v", elapsed, tc.wantMin)
+			}
+			if elapsed >= tc.wantMax {
+				t.Fatalf("elapsed = %v, want < %v", elapsed, tc.wantMax)
+			}
+		})
+	}
+}
+
+func TestDoWithKeysRetryAfterOverflow(t *testing.T) {
+	t.Parallel()
+	for _, value := range []string{"999999999999", "999999999999999999", "99999999999999999999999"} {
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", value)
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, "slow down")
+			}))
+			defer srv.Close()
+
+			pool := keypool.New([]string{"k1"})
+			var out testOut
+			err := provider.DoWithKeys(context.Background(), "overflow-429-test", srv.Client(), pool, jsonGET(srv.URL, nil), &out)
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("error = %v, want *provider.HTTPError", err)
+			}
+			if httpErr.RetryAfter != 10*time.Minute {
+				t.Fatalf("RetryAfter = %v, want clamp to 10m", httpErr.RetryAfter)
+			}
+		})
+	}
+}
+
+func TestErrorDetailsTruncateMultibyteRuneSafe(t *testing.T) {
+	t.Parallel()
+
+	t.Run("body snippet", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, strings.Repeat("é", 300))
+		}))
+		defer srv.Close()
+
+		pool := keypool.New([]string{"k1"})
+		var out testOut
+		err := provider.DoWithKeys(context.Background(), "snippet-test", srv.Client(), pool, jsonGET(srv.URL, nil), &out)
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if !utf8.ValidString(httpErr.Body) {
+			t.Fatalf("Body is not valid UTF-8: %q", httpErr.Body)
+		}
+		if got := utf8.RuneCountInString(httpErr.Body); got != 243 {
+			t.Fatalf("Body rune count = %d, want 243 (240 runes plus ...)", got)
+		}
+		if !strings.HasSuffix(httpErr.Body, "é...") {
+			t.Fatalf("Body = %q, want rune-safe suffix", httpErr.Body)
+		}
+	})
+
+	t.Run("compact detail", func(t *testing.T) {
+		t.Parallel()
+		info := provider.ClassifyError(errors.New("native: " + strings.Repeat("é", 300)))
+		if !utf8.ValidString(info.Message) {
+			t.Fatalf("Message is not valid UTF-8: %q", info.Message)
+		}
+		if !strings.HasSuffix(info.Message, "é...") {
+			t.Fatalf("Message = %q, want rune-safe suffix", info.Message)
+		}
+	})
+
+	t.Run("metadata value", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"code":"bad"},"request_id":"`+strings.Repeat("é", 200)+`"}`)
+		}))
+		defer srv.Close()
+
+		pool := keypool.New([]string{"k1"})
+		var out testOut
+		err := provider.DoWithKeys(context.Background(), "metadata-runes-test", srv.Client(), pool, jsonGET(srv.URL, nil), &out)
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if !utf8.ValidString(httpErr.RequestID) {
+			t.Fatalf("RequestID is not valid UTF-8: %q", httpErr.RequestID)
+		}
+		if got := utf8.RuneCountInString(httpErr.RequestID); got != 128 {
+			t.Fatalf("RequestID rune count = %d, want 128", got)
+		}
+	})
+}
+
+func TestCountryCode(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "US", want: "US"},
+		{raw: "us", want: "US"},
+		{raw: " de ", want: "DE"},
+		{raw: "ZZ", want: "ZZ"},
+		{raw: "zz", want: "ZZ"},
+		{raw: "uk", want: "GB"},
+		{raw: "GB", want: "GB"},
+		{raw: "united states", want: "US"},
+		{raw: "Germany", want: "DE"},
+		{raw: "", want: ""},
+		{raw: "12", want: ""},
+		{raw: "u1", want: ""},
+		{raw: "USA", want: ""},
+		{raw: "éé", want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.raw, func(t *testing.T) {
+			t.Parallel()
+			if got := provider.CountryCode(tc.raw); got != tc.want {
+				t.Fatalf("CountryCode(%q) = %q, want %q", tc.raw, got, tc.want)
 			}
 		})
 	}

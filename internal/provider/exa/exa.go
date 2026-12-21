@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -17,11 +18,16 @@ import (
 
 const (
 	// DefaultBaseURL is the production Exa API endpoint.
-	DefaultBaseURL     = "https://api.exa.ai"
-	defaultMaxResults  = 10
-	defaultMaxChars    = 8000
-	searchMaxAttempts  = 3
-	extractMaxAttempts = 2
+	DefaultBaseURL         = "https://api.exa.ai"
+	defaultMaxResults      = 10
+	maxSearchResults       = 100
+	defaultMaxChars        = 8000
+	maxTextCharacters      = 5_000_000
+	searchContentMaxChars  = 10000
+	searchMaxAttempts      = 3
+	extractMaxAttempts     = 2
+	keyBudgetCooldown      = 60 * time.Second
+	maxAnswerResponseBytes = 8 << 20
 )
 
 // Config configures an Exa provider.
@@ -91,9 +97,9 @@ type textContents struct {
 }
 
 type searchContents struct {
-	Highlights  bool `json:"highlights"`
-	Text        bool `json:"text,omitempty"`
-	MaxAgeHours *int `json:"maxAgeHours,omitempty"`
+	Highlights  bool          `json:"highlights"`
+	Text        *textContents `json:"text,omitempty"`
+	MaxAgeHours *int          `json:"maxAgeHours,omitempty"`
 }
 
 type searchRequest struct {
@@ -117,7 +123,6 @@ type searchItem struct {
 	Title         string   `json:"title"`
 	URL           string   `json:"url"`
 	Text          string   `json:"text"`
-	Summary       string   `json:"summary"`
 	Highlights    []string `json:"highlights"`
 	PublishedDate string   `json:"publishedDate"`
 	Author        string   `json:"author"`
@@ -129,24 +134,38 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	if numResults <= 0 {
 		numResults = defaultMaxResults
 	}
-	contents := searchContents{Highlights: true, Text: q.IncludeContent}
-	if q.Mode == "news" || q.Intent == "news" || q.Intent == "status" || q.ForceFresh {
+	if numResults > maxSearchResults {
+		numResults = maxSearchResults
+	}
+	category := ""
+	freshness := q.Mode == "news" || q.Intent == "news" || q.Intent == "status"
+	if freshness {
+		category = "news"
+	}
+	searchType := exaSearchType(q.SearchDepth, freshness, q.ForceFresh)
+	contents := searchContents{Highlights: true}
+	if q.IncludeContent {
+		contents.Text = &textContents{MaxCharacters: searchContentMaxChars}
+	}
+	if searchType != "lite" && (freshness || q.ForceFresh) {
 		var zero int
 		contents.MaxAgeHours = &zero
 	}
-	category := ""
-	if q.Mode == "news" || q.Intent == "news" || q.Intent == "status" {
-		category = "news"
+	startPublishedDate := exaPublishedDate(q.FromDate, false)
+	if startPublishedDate == "" {
+		if relative := exaTimeRangeStart(q.TimeRange, time.Now().UTC()); relative != "" {
+			startPublishedDate = relative
+		}
 	}
 	payload := searchRequest{
 		Query:              q.Query,
 		NumResults:         numResults,
-		Type:               exaSearchType(q.SearchDepth),
+		Type:               searchType,
 		Category:           category,
 		Contents:           contents,
 		IncludeDomains:     q.IncludeDomains,
 		ExcludeDomains:     q.ExcludeDomains,
-		StartPublishedDate: exaPublishedDate(q.FromDate, false),
+		StartPublishedDate: startPublishedDate,
 		EndPublishedDate:   exaPublishedDate(q.ToDate, true),
 		UserLocation:       provider.CountryCode(q.Country),
 	}
@@ -160,6 +179,8 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		MaxAttempts:       searchMaxAttempts,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		KeyQuota:          exaKeyQuota,
+		TerminalCooldown:  exaTerminalCooldown,
 		DefaultCooldown:   time.Second,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/search", bytes.NewReader(body))
@@ -178,9 +199,6 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	citations := make([]provider.Citation, 0, len(resp.Results))
 	for _, item := range resp.Results {
 		snippet := strings.Join(item.Highlights, " ... ")
-		if snippet == "" {
-			snippet = item.Summary
-		}
 		if snippet == "" {
 			snippet = item.Text
 		}
@@ -210,28 +228,73 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		Citations: citations,
 	}
 	if q.IncludeAnswer {
-		output.Answer = p.answer(ctx, q.Query)
+		answer, answerCitations, err := p.answer(ctx, q.Query, provider.CountryCode(q.Country))
+		if err != nil {
+			return provider.SearchOutput{}, err
+		}
+		output.Answer = answer
+		output.Citations = appendUniqueCitations(output.Citations, answerCitations)
 	}
 	return output, nil
 }
 
-func exaSearchType(depth string) string {
+func appendUniqueCitations(existing, extra []provider.Citation) []provider.Citation {
+	seen := make(map[string]struct{}, len(existing)+len(extra))
+	for _, item := range existing {
+		if item.URL != "" {
+			seen[item.URL] = struct{}{}
+		}
+	}
+	for _, item := range extra {
+		if item.URL == "" {
+			continue
+		}
+		if _, ok := seen[item.URL]; ok {
+			continue
+		}
+		seen[item.URL] = struct{}{}
+		existing = append(existing, item)
+	}
+	return existing
+}
+
+func exaSearchType(depth string, freshness, forceFresh bool) string {
+	var searchType string
 	switch strings.ToLower(strings.TrimSpace(depth)) {
-	case "deep":
-		return "deep"
+	case "deep", "deep-reasoning", "reasoning":
+		searchType = "deep"
 	case "deep-lite":
-		return "deep-lite"
-	case "deep-reasoning", "reasoning":
-		return "deep-reasoning"
-	case "fast", "instant":
-		return "fast"
+		searchType = "deep-lite"
+	case "fast":
+		if freshness || forceFresh {
+			searchType = "auto"
+		} else {
+			searchType = "lite"
+		}
+	case "instant":
+		searchType = "lite"
 	case "lite":
-		return "lite"
+		searchType = "lite"
 	case "auto":
-		return "auto"
+		searchType = "auto"
 	default:
 		return ""
 	}
+	if searchType == "lite" && forceFresh {
+		return "auto"
+	}
+	return searchType
+}
+
+func exaKeyQuota(status int, body []byte) bool {
+	return status == http.StatusPaymentRequired && bytes.Contains(body, []byte("API_KEY_BUDGET_EXCEEDED"))
+}
+
+func exaTerminalCooldown(status int, body []byte) (team, key time.Duration) {
+	if exaKeyQuota(status, body) {
+		return 0, keyBudgetCooldown
+	}
+	return 0, 0
 }
 
 func exaPublishedDate(raw string, endOfDay bool) string {
@@ -252,40 +315,109 @@ func exaPublishedDate(raw string, endOfDay bool) string {
 	return t.UTC().Format("2006-01-02T15:04:05.000Z")
 }
 
+func exaTimeRangeStart(timeRange string, now time.Time) string {
+	var start time.Time
+	switch strings.ToLower(strings.TrimSpace(timeRange)) {
+	case "day":
+		start = now.Add(-24 * time.Hour)
+	case "week":
+		start = now.Add(-7 * 24 * time.Hour)
+	case "month":
+		start = exaMonthsAgo(now, 1)
+	case "year":
+		start = exaMonthsAgo(now, 12)
+	default:
+		return ""
+	}
+	return start.UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+// exaMonthsAgo shifts now back by whole months, clamping the day to the
+// target month's last day instead of letting time.AddDate overflow into the
+// following month (Mar 31 - 1 month is Feb 28/29, not Mar 2/3).
+func exaMonthsAgo(now time.Time, months int) time.Time {
+	target := time.Date(now.Year(), now.Month()-time.Month(months), 1,
+		now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location())
+	day := now.Day()
+	if last := target.AddDate(0, 1, -1).Day(); day > last {
+		day = last
+	}
+	return time.Date(target.Year(), target.Month(), day,
+		now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location())
+}
+
 type answerRequest struct {
-	Query string `json:"query"`
+	Query        string `json:"query"`
+	UserLocation string `json:"userLocation,omitempty"`
+}
+
+type answerCitation struct {
+	Title string `json:"title"`
+	URL   string `json:"url"`
 }
 
 type answerResponse struct {
-	Answer string `json:"answer"`
+	Answer    string           `json:"answer"`
+	Citations []answerCitation `json:"citations"`
 }
 
-func (p *Provider) answer(ctx context.Context, query string) string {
-	body, err := json.Marshal(answerRequest{Query: query})
+func (p *Provider) answer(ctx context.Context, query, userLocation string) (string, []provider.Citation, error) {
+	body, err := json.Marshal(answerRequest{Query: query, UserLocation: userLocation})
 	if err != nil {
-		return ""
+		return "", nil, nil
 	}
-	var resp answerResponse
-	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
-		TeamCooldown:      true,
-		MaxAttempts:       searchMaxAttempts,
-		Breaker:           p.breaker,
-		ForbiddenTerminal: true,
-		DefaultCooldown:   time.Second,
-	}, func(ctx context.Context, key string) (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/answer", bytes.NewReader(body))
-		if err != nil {
-			return nil, err
+	_, key, ok := p.keys.Acquire()
+	if !ok {
+		return "", nil, nil
+	}
+	release, err := provider.AcquireSlotForPool(ctx, p.Name(), p.keys)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", nil, ctxErr
 		}
-		req.Header.Set("Authorization", "Bearer "+key)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-		return req, nil
-	}, &resp)
-	if err != nil {
-		return ""
+		return "", nil, err
 	}
-	return resp.Answer
+	defer release()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/answer", bytes.NewReader(body))
+	if err != nil {
+		return "", nil, nil
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", nil, ctxErr
+		}
+		return "", nil, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswerResponseBytes+1))
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", nil, ctxErr
+		}
+		return "", nil, nil
+	}
+	if len(data) > maxAnswerResponseBytes {
+		return "", nil, nil
+	}
+	var out answerResponse
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", nil, nil
+	}
+	citations := make([]provider.Citation, 0, len(out.Citations))
+	for _, item := range out.Citations {
+		if item.URL == "" {
+			continue
+		}
+		citations = append(citations, provider.Citation{Title: item.Title, URL: item.URL})
+	}
+	return out.Answer, citations, nil
 }
 
 type contentsRequest struct {
@@ -294,8 +426,22 @@ type contentsRequest struct {
 	MaxAgeHours *int         `json:"maxAgeHours,omitempty"`
 }
 
+type contentsStatusError struct {
+	Tag            string `json:"tag"`
+	HTTPStatusCode int    `json:"httpStatusCode"`
+}
+
+type contentsStatus struct {
+	ID     string               `json:"id"`
+	Status string               `json:"status"`
+	Source string               `json:"source"`
+	Error  *contentsStatusError `json:"error"`
+}
+
 type contentsResponse struct {
-	Results []contentItem `json:"results"`
+	Results   []contentItem    `json:"results"`
+	Statuses  []contentsStatus `json:"statuses"`
+	RequestID string           `json:"requestId"`
 }
 
 type contentItem struct {
@@ -309,6 +455,9 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	maxChars := q.MaxChars
 	if maxChars <= 0 {
 		maxChars = defaultMaxChars
+	}
+	if maxChars > maxTextCharacters {
+		maxChars = maxTextCharacters
 	}
 	var maxAgeHours *int
 	if q.ForceFresh {
@@ -324,14 +473,18 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		return provider.ExtractResult{}, fmt.Errorf("exa: encode request: %w", err)
 	}
 	var resp contentsResponse
+	var activeKey string
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		TeamCooldown:      true,
 		MaxAttempts:       extractMaxAttempts,
 		StopOnTimeout:     true,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		KeyQuota:          exaKeyQuota,
+		TerminalCooldown:  exaTerminalCooldown,
 		DefaultCooldown:   time.Second,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
+		activeKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/contents", bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -344,17 +497,14 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	if err != nil {
 		return provider.ExtractResult{}, err
 	}
-	if len(resp.Results) == 0 {
-		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "no results"}
-	}
-	chosen := resp.Results[0]
-	for _, item := range resp.Results {
-		if item.URL == q.URL {
-			chosen = item
-			break
+	chosen := selectContentResult(resp.Results, q.URL)
+	if chosen == nil {
+		if statusErr := contentsStatusFailure(p.Name(), resp.Statuses, resp.RequestID, q.URL, activeKey); statusErr != nil {
+			return provider.ExtractResult{}, statusErr
 		}
-	}
-	if strings.TrimSpace(chosen.Text) == "" {
+		if len(resp.Results) == 0 {
+			return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "no results"}
+		}
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}
 	}
 	content, truncated := provider.Truncate(chosen.Text, maxChars)
@@ -369,4 +519,78 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		Truncated: truncated,
 		Provider:  p.Name(),
 	}, nil
+}
+
+func selectContentResult(results []contentItem, requestedURL string) *contentItem {
+	for i := range results {
+		item := &results[i]
+		if item.URL == requestedURL && strings.TrimSpace(item.Text) != "" {
+			return item
+		}
+	}
+	for i := range results {
+		item := &results[i]
+		if strings.TrimSpace(item.Text) != "" {
+			return item
+		}
+	}
+	return nil
+}
+
+func contentsStatusFailure(providerName string, statuses []contentsStatus, requestID, requestedURL, activeKey string) *provider.HTTPError {
+	var chosen *contentsStatus
+	for i := range statuses {
+		status := &statuses[i]
+		if !contentsStatusFailed(*status) {
+			continue
+		}
+		if chosen == nil || (status.ID != "" && status.ID == requestedURL) {
+			chosen = status
+		}
+	}
+	if chosen == nil {
+		return nil
+	}
+	var tag string
+	code := 0
+	if chosen.Error != nil {
+		tag = chosen.Error.Tag
+		code = chosen.Error.HTTPStatusCode
+	}
+	source := chosen.ID
+	if source == "" {
+		source = requestedURL
+	}
+	details := make([]string, 0, 3)
+	if tag != "" {
+		details = append(details, tag)
+	} else if chosen.Status != "" {
+		details = append(details, chosen.Status)
+	}
+	if code > 0 {
+		details = append(details, fmt.Sprintf("HTTP %d", code))
+	}
+	if chosen.Source != "" {
+		details = append(details, "source="+chosen.Source)
+	}
+	body := "no usable content"
+	if source != "" {
+		body += " for " + source
+	}
+	if len(details) > 0 {
+		body += ": " + strings.Join(details, ", ")
+	}
+	return &provider.HTTPError{
+		Provider:     providerName,
+		Body:         provider.RedactKey(body, activeKey),
+		UpstreamCode: provider.RedactKey(tag, activeKey),
+		RequestID:    provider.RedactKey(requestID, activeKey),
+	}
+}
+
+func contentsStatusFailed(status contentsStatus) bool {
+	if status.Error != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(status.Status), "error")
 }

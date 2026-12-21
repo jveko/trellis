@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -17,17 +18,22 @@ import (
 
 const (
 	// DefaultBaseURL is the production You.com API endpoint.
-	DefaultBaseURL     = "https://ydc-index.io"
-	defaultMaxResults  = 10
-	maxResultsLimit    = 100
-	highlightsMaxCount = 50
-	defaultMaxChars    = 8000
-	searchMaxAttempts  = 3
-	extractMaxAttempts = 2
-	maxIncludeDomains  = 500
-	maxExcludeDomains  = 5000
-	snippetContentLen  = 500
-	highlightsTokens   = 8192
+	DefaultBaseURL      = "https://ydc-index.io"
+	defaultMaxResults   = 10
+	maxResultsLimit     = 100
+	highlightsMaxCount  = 50
+	defaultMaxChars     = 8000
+	searchMaxAttempts   = 3
+	extractMaxAttempts  = 2
+	maxIncludeDomains   = 500
+	maxExcludeDomains   = 5000
+	terminalKeyCooldown = 60 * time.Second
+	snippetContentLen   = 500
+	highlightsTokens    = 8192
+	// Open-ended freshness bounds used to synthesize a complete
+	// YYYY-MM-DDtoYYYY-MM-DD range when only one date bound is supplied.
+	youOpenStartDate = "1970-01-01"
+	youOpenEndDate   = "2100-12-31"
 )
 
 // Config configures a You.com provider.
@@ -98,6 +104,13 @@ func youTerminalRateLimit(status int, body []byte) bool {
 	return strings.Contains(strings.ToLower(string(body)), "spend_cap_exceeded")
 }
 
+func youTerminalCooldown(status int, body []byte) (team, key time.Duration) {
+	if youTerminalRateLimit(status, body) {
+		return 0, terminalKeyCooldown
+	}
+	return 0, 0
+}
+
 type fullPageOptions struct {
 	ExtractionFormats []string `json:"extraction_formats"`
 }
@@ -114,14 +127,14 @@ type extractionOptions struct {
 }
 
 type searchRequest struct {
-	Query          string            `json:"query"`
-	Count          int               `json:"count"`
-	Freshness      string            `json:"freshness,omitempty"`
-	Country        string            `json:"country,omitempty"`
-	IncludeDomains []string          `json:"include_domains,omitempty"`
-	ExcludeDomains []string          `json:"exclude_domains,omitempty"`
-	BoostDomains   []string          `json:"boost_domains,omitempty"`
-	Extraction     extractionOptions `json:"extraction"`
+	Query           string            `json:"query"`
+	Count           int               `json:"count"`
+	Freshness       string            `json:"freshness,omitempty"`
+	Country         string            `json:"country,omitempty"`
+	IncludeDomains  []string          `json:"include_domains,omitempty"`
+	ExcludeDomains  []string          `json:"exclude_domains,omitempty"`
+	StrictOperators bool              `json:"strict_operators,omitzero"`
+	Extraction      extractionOptions `json:"extraction"`
 }
 
 type searchResponse struct {
@@ -159,20 +172,28 @@ var youCountries = map[string]struct{}{
 // Search performs a You.com web search.
 func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider.SearchOutput, error) {
 	payload := searchRequest{
-		Query:      q.Query,
-		Count:      youCount(q),
-		Freshness:  youFreshness(q),
-		Country:    youCountry(q.Country),
-		Extraction: youExtraction(q),
+		Query:           q.Query,
+		Count:           youCount(q),
+		Freshness:       youFreshness(q),
+		Country:         youCountry(q.Country),
+		StrictOperators: q.ExactMatch,
+		Extraction:      youExtraction(q),
 	}
+	// You.com rejects include_domains combined with exclude_domains. Trim and
+	// drop blanks/duplicates before choosing, then cap: a blank-only include
+	// list must not suppress a valid exclude list, and when both are supplied
+	// keep include_domains in the request (never downgrade include to boost)
+	// while locally filtering out excluded domains so exclusions are not lost.
+	include := normalizeDomainList(q.IncludeDomains)
+	exclude := normalizeDomainList(q.ExcludeDomains)
+	excludedDomains := normalizeExcludedDomains(capStrings(exclude, maxExcludeDomains))
 	switch {
-	case len(q.IncludeDomains) > 0 && len(q.ExcludeDomains) > 0:
-		payload.ExcludeDomains = capStrings(q.ExcludeDomains, maxExcludeDomains)
-		payload.BoostDomains = capStrings(q.IncludeDomains, maxIncludeDomains)
-	case len(q.IncludeDomains) > 0:
-		payload.IncludeDomains = capStrings(q.IncludeDomains, maxIncludeDomains)
-	case len(q.ExcludeDomains) > 0:
-		payload.ExcludeDomains = capStrings(q.ExcludeDomains, maxExcludeDomains)
+	case len(include) > 0:
+		payload.IncludeDomains = capStrings(include, maxIncludeDomains)
+	default:
+		if len(exclude) > 0 {
+			payload.ExcludeDomains = capStrings(exclude, maxExcludeDomains)
+		}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -183,10 +204,10 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		TeamCooldown:         true,
 		MaxAttempts:          searchMaxAttempts,
 		Breaker:              p.breaker,
-		ForbiddenTerminal:    true,
 		RetryAfterUnixHeader: "X-RateLimit-Reset",
 		DefaultCooldown:      time.Second,
 		RateLimitTerminal:    youTerminalRateLimit,
+		TerminalCooldown:     youTerminalCooldown,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/search", bytes.NewReader(body))
 		if err != nil {
@@ -203,6 +224,9 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	results := make([]provider.SearchResult, 0, len(resp.Results.Web))
 	citations := make([]provider.Citation, 0, len(resp.Results.Web))
 	for _, item := range resp.Results.Web {
+		if excludedURL(item.URL, excludedDomains) {
+			continue
+		}
 		content := ""
 		if q.IncludeContent {
 			content = item.Contents.Markdown
@@ -222,7 +246,7 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 			URL:       item.URL,
 			Snippet:   snippet,
 			Content:   content,
-			Published: item.PageAge,
+			Published: normalizePageAge(item.PageAge),
 			Provider:  p.Name(),
 			Source:    "web",
 		})
@@ -239,6 +263,24 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	}, nil
 }
 
+// normalizePageAge canonicalizes You.com's ISO-8601 page_age timestamp to
+// YYYY-MM-DD, falling back to a leading date and returning "" when unparseable.
+func normalizePageAge(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.Format("2006-01-02")
+	}
+	if len(s) >= 10 {
+		if _, err := time.Parse("2006-01-02", s[:10]); err == nil {
+			return s[:10]
+		}
+	}
+	return ""
+}
+
 func youCount(q provider.SearchQuery) int {
 	count := q.MaxResults
 	if count <= 0 {
@@ -247,7 +289,7 @@ func youCount(q provider.SearchQuery) int {
 	if count > maxResultsLimit {
 		count = maxResultsLimit
 	}
-	if !q.IncludeContent && count > highlightsMaxCount {
+	if !q.IncludeContent && !q.ForceFresh && count > highlightsMaxCount {
 		count = highlightsMaxCount
 	}
 	return count
@@ -260,10 +302,16 @@ func youFreshness(q provider.SearchQuery) string {
 	}
 	from := provider.ValidDate(q.FromDate)
 	to := provider.ValidDate(q.ToDate)
-	if from != "" && to != "" {
-		return from + "to" + to
+	if from == "" && to == "" {
+		return ""
 	}
-	return ""
+	if from == "" {
+		from = youOpenStartDate
+	}
+	if to == "" {
+		to = youOpenEndDate
+	}
+	return from + "to" + to
 }
 
 func youCountry(raw string) string {
@@ -275,10 +323,17 @@ func youCountry(raw string) string {
 }
 
 func youExtraction(q provider.SearchQuery) extractionOptions {
-	if q.IncludeContent {
+	// Highlights cannot select an extraction source, so ForceFresh switches to
+	// full_page with fetch to guarantee live content even when the response
+	// contents are discarded because IncludeContent is false.
+	if q.IncludeContent || q.ForceFresh {
+		source := "blend"
+		if q.ForceFresh {
+			source = "fetch"
+		}
 		return extractionOptions{
 			ExtractionMode:   "full_page",
-			ExtractionSource: "blend",
+			ExtractionSource: source,
 			FullPage: &fullPageOptions{
 				ExtractionFormats: []string{"markdown"},
 			},
@@ -292,11 +347,94 @@ func youExtraction(q provider.SearchQuery) extractionOptions {
 	}
 }
 
+// normalizeDomainList trims entries, removes blanks, and dedupes while
+// preserving input order.
+func normalizeDomainList(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		domain := strings.TrimSpace(raw)
+		if domain == "" {
+			continue
+		}
+		if _, dup := seen[domain]; dup {
+			continue
+		}
+		seen[domain] = struct{}{}
+		out = append(out, domain)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func capStrings(values []string, limit int) []string {
 	if len(values) > limit {
 		return values[:limit]
 	}
 	return values
+}
+
+func normalizeExcludedDomains(values []string) map[string]struct{} {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		domain := strings.ToLower(strings.TrimSpace(raw))
+		if strings.Contains(domain, "://") {
+			if u, err := url.Parse(domain); err == nil {
+				domain = u.Hostname()
+			} else {
+				continue
+			}
+		} else {
+			domain = strings.TrimPrefix(domain, "*.")
+			if i := strings.IndexAny(domain, "/?#"); i >= 0 {
+				domain = domain[:i]
+			}
+			domain = strings.TrimPrefix(strings.TrimSpace(domain), "*.")
+			if u, err := url.Parse("//" + domain); err == nil {
+				domain = u.Hostname()
+			}
+		}
+		domain = strings.TrimPrefix(strings.TrimSpace(domain), "*.")
+		domain = strings.TrimSuffix(domain, ".")
+		if domain == "" {
+			continue
+		}
+		out[domain] = struct{}{}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func excludedURL(rawURL string, excluded map[string]struct{}) bool {
+	if len(excluded) == 0 || strings.TrimSpace(rawURL) == "" {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	for host != "" {
+		if _, ok := excluded[host]; ok {
+			return true
+		}
+		if i := strings.IndexByte(host, '.'); i >= 0 {
+			host = host[i+1:]
+		} else {
+			break
+		}
+	}
+	return false
 }
 
 type extractRequest struct {
@@ -322,10 +460,11 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	if maxChars <= 0 {
 		maxChars = defaultMaxChars
 	}
+	formats := normalizeFormats(q.Formats)
 	payload := extractRequest{
 		URL: q.URL,
 		FullPage: fullPageOptions{
-			ExtractionFormats: normalizeFormats(q.Formats),
+			ExtractionFormats: formats,
 		},
 	}
 	if q.ForceFresh {
@@ -335,17 +474,21 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	if err != nil {
 		return provider.ExtractResult{}, fmt.Errorf("you: encode request: %w", err)
 	}
-	var resp extractResponse
+	var (
+		resp    extractResponse
+		usedKey string
+	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		TeamCooldown:         true,
 		MaxAttempts:          extractMaxAttempts,
 		StopOnTimeout:        true,
 		Breaker:              p.breaker,
-		ForbiddenTerminal:    true,
 		RetryAfterUnixHeader: "X-RateLimit-Reset",
 		DefaultCooldown:      time.Second,
 		RateLimitTerminal:    youTerminalRateLimit,
+		TerminalCooldown:     youTerminalCooldown,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
+		usedKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/extract", bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -359,11 +502,15 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		return provider.ExtractResult{}, err
 	}
 	content := resp.Contents.FullPage.Markdown
-	if strings.TrimSpace(content) == "" {
-		content = resp.Contents.FullPage.HTML
+	fallback := resp.Contents.FullPage.HTML
+	if formats[0] == "html" {
+		content, fallback = fallback, content
 	}
 	if strings.TrimSpace(content) == "" {
-		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}
+		content = fallback
+	}
+	if strings.TrimSpace(content) == "" {
+		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: provider.RedactKey("empty content", usedKey)}
 	}
 	content, truncated := provider.Truncate(content, maxChars)
 	resultURL := resp.URL

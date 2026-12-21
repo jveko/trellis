@@ -8,7 +8,6 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -76,7 +75,7 @@ func (p *Provider) Name() string { return "firecrawl" }
 
 // Capabilities reports the provider's supported product capabilities.
 func (p *Provider) Capabilities() provider.Capabilities {
-	return provider.Capabilities{provider.CapSearch, provider.CapExtract}
+	return provider.Capabilities{provider.CapSearch, provider.CapExtract, provider.CapMap}
 }
 
 // AvailableKeys reports how many API keys are currently ready.
@@ -86,15 +85,17 @@ func (p *Provider) AvailableKeys() int { return p.keys.Available() }
 func (p *Provider) CircuitState() string { return p.breaker.State() }
 
 type scrapeOptions struct {
-	Formats          []string `json:"formats"`
-	OnlyMainContent  bool     `json:"onlyMainContent"`
-	OnlyCleanContent bool     `json:"onlyCleanContent"`
-	MaxAge           int64    `json:"maxAge"`
-	StoreInCache     bool     `json:"storeInCache"`
-	Proxy            string   `json:"proxy"`
+	Formats         []string `json:"formats"`
+	OnlyMainContent bool     `json:"onlyMainContent"`
+	MaxAge          int64    `json:"maxAge"`
+	StoreInCache    bool     `json:"storeInCache"`
+	Proxy           string   `json:"proxy"`
 }
 
 func firecrawlTerminalRateLimit(status int, body []byte) bool {
+	if status == http.StatusPaymentRequired {
+		return true
+	}
 	if status != http.StatusTooManyRequests {
 		return false
 	}
@@ -109,9 +110,17 @@ type searchRequest struct {
 	Categories     []string       `json:"categories,omitempty"`
 	IncludeDomains []string       `json:"includeDomains,omitempty"`
 	ExcludeDomains []string       `json:"excludeDomains,omitempty"`
+	Date           *dateRange     `json:"date,omitempty"`
 	TBS            string         `json:"tbs,omitempty"`
 	Country        string         `json:"country,omitempty"`
 	ScrapeOptions  *scrapeOptions `json:"scrapeOptions,omitempty"`
+}
+
+// dateRange is Firecrawl's structured ISO date filter. It cannot be combined
+// with tbs.
+type dateRange struct {
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
 }
 
 type webResult struct {
@@ -145,19 +154,21 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	if maxResults <= 0 {
 		maxResults = defaultMaxResults
 	}
-	tbs := resolveTBS(q)
+	tbs, date := resolveTimeFilter(q)
 	sources := q.FirecrawlSources
 	if len(sources) == 0 {
 		sources = []string{"web"}
 	}
 	query, _ := provider.Truncate(q.Query, 500)
+	includeDomains, excludeDomains := normalizeDomainFilters(q.IncludeDomains, q.ExcludeDomains)
 	reqBody := searchRequest{
 		Query:          query,
 		Limit:          maxResults,
 		Sources:        sources,
 		Categories:     q.FirecrawlCategories,
-		IncludeDomains: q.IncludeDomains,
-		ExcludeDomains: q.ExcludeDomains,
+		IncludeDomains: includeDomains,
+		ExcludeDomains: excludeDomains,
+		Date:           date,
 		TBS:            tbs,
 		Country:        provider.CountryCode(q.Country),
 	}
@@ -167,19 +178,21 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 			maxAge = 0
 		}
 		reqBody.ScrapeOptions = &scrapeOptions{
-			Formats:          []string{"markdown"},
-			OnlyMainContent:  true,
-			OnlyCleanContent: true,
-			MaxAge:           maxAge,
-			StoreInCache:     !q.ForceFresh,
-			Proxy:            "auto",
+			Formats:         []string{"markdown"},
+			OnlyMainContent: true,
+			MaxAge:          maxAge,
+			StoreInCache:    !q.ForceFresh,
+			Proxy:           "auto",
 		}
 	}
 	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return provider.SearchOutput{}, fmt.Errorf("firecrawl: encode request: %w", err)
 	}
-	var resp searchResponse
+	var (
+		resp    searchResponse
+		usedKey string
+	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		TeamCooldown:      true,
 		MaxAttempts:       3,
@@ -188,6 +201,7 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		DefaultCooldown:   2 * time.Second,
 		RateLimitTerminal: firecrawlTerminalRateLimit,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
+		usedKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v2/search", bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -201,14 +215,19 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		return provider.SearchOutput{}, err
 	}
 	if resp.Error != "" || (resp.Success != nil && !*resp.Success) {
-		return provider.SearchOutput{}, &provider.HTTPError{Provider: p.Name(), Body: firstNonEmpty(resp.Error, "request unsuccessful")}
+		msg := provider.RedactKey(firstNonEmpty(strings.TrimSpace(resp.Error), "request unsuccessful"), usedKey)
+		return provider.SearchOutput{}, &provider.HTTPError{Provider: p.Name(), Body: msg}
 	}
 
 	results := make([]provider.SearchResult, 0, len(resp.Data.Web)+len(resp.Data.News))
 	for _, item := range resp.Data.Web {
+		url := validResultURL(item.URL)
+		if url == "" {
+			continue
+		}
 		result := provider.SearchResult{
 			Title:    item.Title,
-			URL:      item.URL,
+			URL:      url,
 			Snippet:  firstNonEmpty(item.Description, item.Markdown),
 			Provider: p.Name(),
 			Source:   "web",
@@ -219,13 +238,17 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		results = append(results, result)
 	}
 	for _, item := range resp.Data.News {
+		url := validResultURL(item.URL)
+		if url == "" {
+			continue
+		}
 		result := provider.SearchResult{
 			Title:     item.Title,
-			URL:       item.URL,
+			URL:       url,
 			Snippet:   firstNonEmpty(item.Snippet, item.Description, item.Markdown),
 			Published: item.Date,
 			Provider:  p.Name(),
-			Source:    "web",
+			Source:    "news",
 		}
 		if q.IncludeContent {
 			result.Content = item.Markdown
@@ -234,21 +257,47 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	}
 	citations := make([]provider.Citation, 0, len(results))
 	for _, item := range results {
-		if item.URL != "" {
-			citations = append(citations, provider.Citation{Title: item.Title, URL: item.URL})
-		}
+		citations = append(citations, provider.Citation{Title: item.Title, URL: item.URL})
 	}
 	return provider.SearchOutput{Results: results, Citations: citations}, nil
 }
 
 type scrapeRequest struct {
-	URL              string `json:"url"`
-	Formats          []any  `json:"formats"`
-	OnlyMainContent  bool   `json:"onlyMainContent"`
-	OnlyCleanContent bool   `json:"onlyCleanContent"`
-	MaxAge           int64  `json:"maxAge"`
-	StoreInCache     bool   `json:"storeInCache"`
-	Proxy            string `json:"proxy"`
+	URL             string `json:"url"`
+	Formats         []any  `json:"formats"`
+	OnlyMainContent bool   `json:"onlyMainContent"`
+	MaxAge          int64  `json:"maxAge"`
+	StoreInCache    bool   `json:"storeInCache"`
+	Proxy           string `json:"proxy"`
+}
+
+// metadataText accepts a metadata field that is either a JSON string or an
+// array of strings.
+type metadataText string
+
+func (m *metadataText) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		*m = ""
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		*m = metadataText(single)
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		return err
+	}
+	parts := make([]string, 0, len(list))
+	for _, item := range list {
+		if item = strings.TrimSpace(item); item != "" {
+			parts = append(parts, item)
+		}
+	}
+	*m = metadataText(strings.Join(parts, ", "))
+	return nil
 }
 
 type jsonFormat struct {
@@ -260,16 +309,20 @@ type jsonFormat struct {
 type scrapeResponse struct {
 	Success *bool  `json:"success"`
 	Error   string `json:"error"`
+	Warning string `json:"warning"`
 	Data    struct {
 		Markdown string         `json:"markdown"`
 		JSON     jsontext.Value `json:"json"`
 		Extract  jsontext.Value `json:"extract"`
+		Warning  string         `json:"warning"`
 		Metadata struct {
-			Title       string `json:"title"`
-			Description string `json:"description"`
-			Language    string `json:"language"`
-			SourceURL   string `json:"sourceURL"`
-			URL         string `json:"url"`
+			Title       metadataText `json:"title"`
+			Description metadataText `json:"description"`
+			Language    metadataText `json:"language"`
+			SourceURL   string       `json:"sourceURL"`
+			URL         string       `json:"url"`
+			StatusCode  int          `json:"statusCode"`
+			Error       metadataText `json:"error"`
 		} `json:"metadata"`
 	} `json:"data"`
 }
@@ -283,23 +336,61 @@ func hasJSONFormat(formats []string) bool {
 	return false
 }
 
+// firecrawlFormats is the set of documented scrape formats that can be sent as
+// plain strings. Case is significant: Firecrawl accepts "rawHtml",
+// "rawBase64", "phoneNumbers", and "changeTracking" but not their lowercase
+// spellings.
+var firecrawlFormats = map[string]struct{}{
+	"markdown":       {},
+	"summary":        {},
+	"html":           {},
+	"rawHtml":        {},
+	"rawBase64":      {},
+	"links":          {},
+	"images":         {},
+	"emails":         {},
+	"phoneNumbers":   {},
+	"screenshot":     {},
+	"changeTracking": {},
+	"branding":       {},
+	"product":        {},
+	"menu":           {},
+	"audio":          {},
+	"video":          {},
+}
+
+var firecrawlFormatAliases = map[string]string{
+	"markdown": "markdown",
+	"md":       "markdown",
+	"text":     "markdown",
+	"html":     "html",
+}
+
+func canonicalFirecrawlFormat(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if _, ok := firecrawlFormats[trimmed]; ok {
+		return trimmed
+	}
+	return firecrawlFormatAliases[strings.ToLower(trimmed)]
+}
+
 func buildFirecrawlFormats(formats []string, schema jsontext.Value, prompt string) []any {
 	wantJSON := len(schema) > 0 || strings.TrimSpace(prompt) != "" || hasJSONFormat(formats)
 	out := make([]string, 0, len(formats)+1)
 	seen := make(map[string]struct{}, len(formats)+1)
 	add := func(format string) {
-		format = strings.ToLower(strings.TrimSpace(format))
-		if format == "" || format == "json" {
+		canonical := canonicalFirecrawlFormat(format)
+		if canonical == "" {
 			return
 		}
-		if format == "text" || format == "md" {
-			format = "markdown"
-		}
-		if _, dup := seen[format]; dup {
+		if _, dup := seen[canonical]; dup {
 			return
 		}
-		seen[format] = struct{}{}
-		out = append(out, format)
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
 	}
 	for _, format := range formats {
 		add(format)
@@ -333,18 +424,20 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		maxAge = 0
 	}
 	body, err := json.Marshal(scrapeRequest{
-		URL:              q.URL,
-		Formats:          formats,
-		OnlyMainContent:  q.OnlyMainContent,
-		OnlyCleanContent: q.OnlyMainContent,
-		MaxAge:           maxAge,
-		StoreInCache:     !q.ForceFresh,
-		Proxy:            "auto",
+		URL:             q.URL,
+		Formats:         formats,
+		OnlyMainContent: q.OnlyMainContent,
+		MaxAge:          maxAge,
+		StoreInCache:    !q.ForceFresh,
+		Proxy:           "auto",
 	})
 	if err != nil {
 		return provider.ExtractResult{}, fmt.Errorf("firecrawl: encode request: %w", err)
 	}
-	var resp scrapeResponse
+	var (
+		resp    scrapeResponse
+		usedKey string
+	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		TeamCooldown:      true,
 		MaxAttempts:       2,
@@ -352,7 +445,9 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
 		DefaultCooldown:   2 * time.Second,
+		RateLimitTerminal: firecrawlTerminalRateLimit,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
+		usedKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v2/scrape", bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -366,9 +461,9 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		return provider.ExtractResult{}, err
 	}
 	if resp.Error != "" || (resp.Success != nil && !*resp.Success) {
-		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: firstNonEmpty(resp.Error, "request unsuccessful")}
+		msg := provider.RedactKey(firstNonEmpty(strings.TrimSpace(resp.Error), "request unsuccessful"), usedKey)
+		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: msg}
 	}
-
 	var rawJSON jsontext.Value
 	switch {
 	case truthyJSON(resp.Data.JSON):
@@ -385,6 +480,10 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 			contentFromJSON = true
 		}
 	}
+	targetErr := provider.RedactKey(scrapeTargetError(resp.Data.Metadata.StatusCode, string(resp.Data.Metadata.Error)), usedKey)
+	if targetErr != "" && (resp.Data.Metadata.StatusCode >= 400 || strings.TrimSpace(content) == "") {
+		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: targetErr}
+	}
 	if strings.TrimSpace(content) == "" {
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}
 	}
@@ -392,16 +491,21 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	if !contentFromJSON && q.MaxChars > 0 {
 		content, truncated = provider.Truncate(content, q.MaxChars)
 	}
-	resultURL := firstNonEmpty(resp.Data.Metadata.SourceURL, resp.Data.Metadata.URL, q.URL)
+	resultURL := firstNonEmpty(resp.Data.Metadata.URL, resp.Data.Metadata.SourceURL, q.URL)
+	var warnings []string
+	if warning := firstNonEmpty(strings.TrimSpace(resp.Data.Warning), strings.TrimSpace(resp.Warning)); warning != "" {
+		warnings = []string{warning}
+	}
 	return provider.ExtractResult{
 		URL:         resultURL,
-		Title:       resp.Data.Metadata.Title,
-		Description: resp.Data.Metadata.Description,
-		Language:    resp.Data.Metadata.Language,
+		Title:       string(resp.Data.Metadata.Title),
+		Description: string(resp.Data.Metadata.Description),
+		Language:    string(resp.Data.Metadata.Language),
 		Content:     content,
 		JSON:        rawJSON,
 		Truncated:   truncated,
 		Provider:    p.Name(),
+		Warnings:    warnings,
 	}, nil
 }
 
@@ -409,7 +513,7 @@ type mapRequest struct {
 	URL               string `json:"url"`
 	Search            string `json:"search,omitempty"`
 	Limit             int    `json:"limit"`
-	IncludeSubdomains bool   `json:"includeSubdomains,omitzero"`
+	IncludeSubdomains *bool  `json:"includeSubdomains,omitempty"`
 	IgnoreCache       bool   `json:"ignoreCache,omitzero"`
 }
 
@@ -461,18 +565,22 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 	if limit > maxMapResults {
 		limit = maxMapResults
 	}
+	includeSubdomains := q.IncludeSubdomains
 	reqBody := mapRequest{
 		URL:               q.URL,
 		Search:            q.Query,
 		Limit:             limit,
-		IncludeSubdomains: q.IncludeSubdomains,
+		IncludeSubdomains: &includeSubdomains,
 		IgnoreCache:       q.ForceFresh,
 	}
 	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("firecrawl: encode request: %w", err)
 	}
-	var resp mapResponse
+	var (
+		resp    mapResponse
+		usedKey string
+	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		TeamCooldown:      true,
 		MaxAttempts:       3,
@@ -481,6 +589,7 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 		DefaultCooldown:   2 * time.Second,
 		RateLimitTerminal: firecrawlTerminalRateLimit,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
+		usedKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v2/map", bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -494,7 +603,8 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 		return nil, err
 	}
 	if resp.Error != "" || (resp.Success != nil && !*resp.Success) {
-		return nil, &provider.HTTPError{Provider: p.Name(), Body: firstNonEmpty(resp.Error, "request unsuccessful")}
+		msg := provider.RedactKey(firstNonEmpty(strings.TrimSpace(resp.Error), "request unsuccessful"), usedKey)
+		return nil, &provider.HTTPError{Provider: p.Name(), Body: msg}
 	}
 	links, err := decodeFirecrawlMapLinks(resp)
 	if err != nil {
@@ -505,11 +615,12 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 		if len(results) >= limit {
 			break
 		}
-		if strings.TrimSpace(link.URL) == "" {
+		url := validResultURL(link.URL)
+		if url == "" {
 			continue
 		}
 		results = append(results, provider.MapResult{
-			URL:         link.URL,
+			URL:         url,
 			Title:       link.Title,
 			Description: link.Description,
 		})
@@ -517,48 +628,64 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 	return results, nil
 }
 
-func resolveTBS(q provider.SearchQuery) string {
+// resolveTimeFilter returns either a relative tbs range or a structured ISO
+// date filter. Relative TimeRange values map to tbs qdr codes; custom
+// FromDate/ToDate use the structured date field because one-sided custom
+// ranges are not representable in tbs. The two fields cannot be combined.
+func resolveTimeFilter(q provider.SearchQuery) (string, *dateRange) {
 	switch strings.ToLower(strings.TrimSpace(q.TimeRange)) {
 	case "day":
-		return "qdr:d"
+		return "qdr:d", nil
 	case "week":
-		return "qdr:w"
+		return "qdr:w", nil
 	case "month":
-		return "qdr:m"
+		return "qdr:m", nil
 	case "year":
-		return "qdr:y"
+		return "qdr:y", nil
 	}
-	minDate := toTBSDate(q.FromDate)
-	maxDate := toTBSDate(q.ToDate)
-	if minDate == "" && maxDate == "" {
-		return ""
+	minDate, minOK := parseSearchDate(q.FromDate)
+	maxDate, maxOK := parseSearchDate(q.ToDate)
+	if !minOK && !maxOK {
+		return "", nil
 	}
-	parts := make([]string, 0, 3)
-	parts = append(parts, "cdr:1")
-	if minDate != "" {
-		parts = append(parts, "cd_min:"+minDate)
+	if minOK && maxOK && minDate.After(maxDate) {
+		minDate, maxDate = maxDate, minDate
 	}
-	if maxDate != "" {
-		parts = append(parts, "cd_max:"+maxDate)
+	dates := &dateRange{}
+	if minOK {
+		dates.From = minDate.Format("2006-01-02")
 	}
-	return strings.Join(parts, ",")
+	if maxOK {
+		dates.To = maxDate.Format("2006-01-02")
+	}
+	return "", dates
 }
 
-func toTBSDate(iso string) string {
+func parseSearchDate(iso string) (time.Time, bool) {
 	s := strings.TrimSpace(iso)
-	if len(s) < 10 || s[4] != '-' || s[7] != '-' {
-		return ""
+	if len(s) < 10 {
+		return time.Time{}, false
 	}
-	year, monthPart, dayPart := s[:4], s[5:7], s[8:10]
-	if !allDigits(year) || !allDigits(monthPart) || !allDigits(dayPart) {
-		return ""
+	date, err := time.Parse("2006-01-02", s[:10])
+	if err != nil {
+		return time.Time{}, false
 	}
-	month, _ := strconv.Atoi(monthPart)
-	day, _ := strconv.Atoi(dayPart)
-	if month < 1 || month > 12 || day < 1 || day > 31 {
-		return ""
+	if len(s) == 10 {
+		return date, true
 	}
-	return fmt.Sprintf("%d/%d/%s", month, day, year)
+	for _, layout := range []string{
+		"2006-01-02T15:04:05Z07:00",
+		"2006-01-02T15:04:05",
+		"2006-01-02T15:04Z07:00",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04",
+	} {
+		if _, err := time.Parse(layout, s); err == nil {
+			return date, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func allDigits(s string) bool {
@@ -595,4 +722,137 @@ func truthyJSON(v jsontext.Value) bool {
 	default:
 		return false
 	}
+}
+
+// scrapeTargetError returns a failure message when Firecrawl scraped an error
+// page instead of the target document. The target status code is the page
+// Firecrawl fetched, distinct from the API request status.
+func scrapeTargetError(statusCode int, errText string) string {
+	errText = strings.TrimSpace(errText)
+	switch {
+	case statusCode >= 400 && errText != "":
+		return fmt.Sprintf("target returned HTTP %d: %s", statusCode, errText)
+	case statusCode >= 400:
+		return fmt.Sprintf("target returned HTTP %d", statusCode)
+	default:
+		return errText
+	}
+}
+
+func validResultURL(raw string) string {
+	url := strings.TrimSpace(raw)
+	if url == "" {
+		return ""
+	}
+	if _, err := provider.ValidateURL(url); err != nil {
+		return ""
+	}
+	return url
+}
+
+// normalizeDomainFilters converts include/exclude entries to lowercase
+// hostnames per Firecrawl's hostname-only contract. Scheme, port, a bare
+// trailing slash, and a leading "*." wildcard are stripped; entries with
+// paths, queries, credentials, or invalid hostnames are dropped. Firecrawl
+// rejects exact duplicates across the two lists, so overlapping domains are
+// removed from include (exclude wins, matching Firecrawl's precedence).
+func normalizeDomainFilters(include, exclude []string) ([]string, []string) {
+	include = normalizeDomainList(include)
+	exclude = normalizeDomainList(exclude)
+	if len(include) == 0 || len(exclude) == 0 {
+		return include, exclude
+	}
+	excluded := make(map[string]struct{}, len(exclude))
+	for _, domain := range exclude {
+		excluded[domain] = struct{}{}
+	}
+	filtered := include[:0]
+	for _, domain := range include {
+		if _, dup := excluded[domain]; dup {
+			continue
+		}
+		filtered = append(filtered, domain)
+	}
+	if len(filtered) == 0 {
+		return nil, exclude
+	}
+	return filtered, exclude
+}
+
+func normalizeDomainList(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		host := normalizeFirecrawlHostname(raw)
+		if host == "" {
+			continue
+		}
+		if _, dup := seen[host]; dup {
+			continue
+		}
+		seen[host] = struct{}{}
+		out = append(out, host)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeFirecrawlHostname(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "//") {
+		s = s[2:]
+	} else if i := strings.Index(s, "://"); i > 0 {
+		scheme := strings.ToLower(s[:i])
+		if scheme != "http" && scheme != "https" {
+			return ""
+		}
+		s = s[i+3:]
+	}
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		if s[i:] != "/" {
+			return ""
+		}
+		s = s[:i]
+	}
+	if strings.Contains(s, "@") {
+		return ""
+	}
+	if i := strings.LastIndexByte(s, ':'); i >= 0 {
+		if !allDigits(s[i+1:]) {
+			return ""
+		}
+		s = s[:i]
+	}
+	s = strings.TrimPrefix(s, "*.")
+	host := strings.ToLower(strings.TrimSuffix(s, "."))
+	if !validFirecrawlHostname(host) {
+		return ""
+	}
+	return host
+}
+
+func validFirecrawlHostname(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }

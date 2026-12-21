@@ -28,6 +28,11 @@ type scrapeOptionsBody struct {
 	Proxy            string   `json:"proxy"`
 }
 
+type dateRangeBody struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
 type searchRequestBody struct {
 	Query          string             `json:"query"`
 	Limit          int                `json:"limit"`
@@ -35,6 +40,7 @@ type searchRequestBody struct {
 	Categories     []string           `json:"categories"`
 	IncludeDomains []string           `json:"includeDomains"`
 	ExcludeDomains []string           `json:"excludeDomains"`
+	Date           *dateRangeBody     `json:"date"`
 	TBS            string             `json:"tbs"`
 	Country        string             `json:"country"`
 	ScrapeOptions  *scrapeOptionsBody `json:"scrapeOptions"`
@@ -69,13 +75,13 @@ func TestStatusAndCapabilities(t *testing.T) {
 		t.Fatalf("Name() = %q, want firecrawl", p.Name())
 	}
 	caps := p.Capabilities()
-	for _, want := range []provider.Capability{provider.CapSearch, provider.CapExtract} {
+	for _, want := range []provider.Capability{provider.CapSearch, provider.CapExtract, provider.CapMap} {
 		if !caps.Has(want) {
 			t.Fatalf("Capabilities() missing %q: %v", want, caps)
 		}
 	}
-	if caps.Has(provider.CapAnswer) || caps.Has(provider.CapNewsTopic) || caps.Has(provider.CapSocial) {
-		t.Fatalf("Capabilities() = %v, want only search/extract", caps)
+	if caps.Has(provider.CapAnswer) || caps.Has(provider.CapNewsTopic) {
+		t.Fatalf("Capabilities() = %v, want search/extract/map only", caps)
 	}
 	if got := p.AvailableKeys(); got != 2 {
 		t.Fatalf("AvailableKeys() = %d, want 2", got)
@@ -112,7 +118,8 @@ func TestSearchRequestAndMapping(t *testing.T) {
 				`"web":[`+
 				`{"title":"W1","url":"https://w1.test","description":"desc1","markdown":"md1"},`+
 				`{"title":"W2","url":"https://w2.test","description":"","markdown":"md2"},`+
-				`{"title":"NoURL","url":"","description":"x"}],`+
+				`{"title":"NoURL","url":"","description":"x"},`+
+				`{"title":"BadURL","url":"javascript:alert(1)","description":"bad"}],`+
 				`"news":[`+
 				`{"title":"N1","url":"https://n1.test","description":"descN1","snippet":"","date":"2026-01-02","markdown":"mdN1"},`+
 				`{"title":"N2","url":"https://n2.test","snippet":"snipN2","description":"descN2","date":"2026-01-03","markdown":"mdN2"}]}}`)
@@ -151,9 +158,8 @@ func TestSearchRequestAndMapping(t *testing.T) {
 		want := []provider.SearchResult{
 			{Title: "W1", URL: "https://w1.test", Snippet: "desc1", Provider: "firecrawl", Source: "web"},
 			{Title: "W2", URL: "https://w2.test", Snippet: "md2", Provider: "firecrawl", Source: "web"},
-			{Title: "NoURL", URL: "", Snippet: "x", Provider: "firecrawl", Source: "web"},
-			{Title: "N1", URL: "https://n1.test", Snippet: "descN1", Published: "2026-01-02", Provider: "firecrawl", Source: "web"},
-			{Title: "N2", URL: "https://n2.test", Snippet: "snipN2", Published: "2026-01-03", Provider: "firecrawl", Source: "web"},
+			{Title: "N1", URL: "https://n1.test", Snippet: "descN1", Published: "2026-01-02", Provider: "firecrawl", Source: "news"},
+			{Title: "N2", URL: "https://n2.test", Snippet: "snipN2", Published: "2026-01-03", Provider: "firecrawl", Source: "news"},
 		}
 		if !reflect.DeepEqual(out.Results, want) {
 			t.Fatalf("Results = %+v, want %+v", out.Results, want)
@@ -212,12 +218,11 @@ func TestSearchRequestAndMapping(t *testing.T) {
 			t.Fatalf("request body = %+v", gotBody)
 		}
 		wantOpts := &scrapeOptionsBody{
-			Formats:          []string{"markdown"},
-			OnlyMainContent:  true,
-			OnlyCleanContent: true,
-			MaxAge:           0,
-			StoreInCache:     false,
-			Proxy:            "auto",
+			Formats:         []string{"markdown"},
+			OnlyMainContent: true,
+			MaxAge:          0,
+			StoreInCache:    false,
+			Proxy:           "auto",
 		}
 		if !reflect.DeepEqual(gotBody.ScrapeOptions, wantOpts) {
 			t.Fatalf("scrapeOptions = %+v, want %+v", gotBody.ScrapeOptions, wantOpts)
@@ -260,12 +265,11 @@ func TestSearchRequestAndMapping(t *testing.T) {
 			t.Fatalf("Limit = %d, want default 10", gotBody.Limit)
 		}
 		wantOpts := &scrapeOptionsBody{
-			Formats:          []string{"markdown"},
-			OnlyMainContent:  true,
-			OnlyCleanContent: true,
-			MaxAge:           172_800_000,
-			StoreInCache:     true,
-			Proxy:            "auto",
+			Formats:         []string{"markdown"},
+			OnlyMainContent: true,
+			MaxAge:          172_800_000,
+			StoreInCache:    true,
+			Proxy:           "auto",
 		}
 		if !reflect.DeepEqual(gotBody.ScrapeOptions, wantOpts) {
 			t.Fatalf("scrapeOptions = %+v, want %+v", gotBody.ScrapeOptions, wantOpts)
@@ -273,37 +277,72 @@ func TestSearchRequestAndMapping(t *testing.T) {
 	})
 }
 
-func TestSearchTBSResolution(t *testing.T) {
+func TestSearchTimeFilterResolution(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name string
-		q    provider.SearchQuery
-		want string
+		name     string
+		q        provider.SearchQuery
+		wantTBS  string
+		wantFrom string
+		wantTo   string
 	}{
-		{name: "day", q: provider.SearchQuery{TimeRange: "day"}, want: "qdr:d"},
-		{name: "week", q: provider.SearchQuery{TimeRange: "week"}, want: "qdr:w"},
-		{name: "month", q: provider.SearchQuery{TimeRange: "month"}, want: "qdr:m"},
-		{name: "year", q: provider.SearchQuery{TimeRange: "year"}, want: "qdr:y"},
-		{name: "from date", q: provider.SearchQuery{FromDate: "2026-01-05"}, want: "cdr:1,cd_min:1/5/2026"},
-		{name: "to date", q: provider.SearchQuery{ToDate: "2026-12-31"}, want: "cdr:1,cd_max:12/31/2026"},
+		{name: "day", q: provider.SearchQuery{TimeRange: "day"}, wantTBS: "qdr:d"},
+		{name: "week", q: provider.SearchQuery{TimeRange: "week"}, wantTBS: "qdr:w"},
+		{name: "month", q: provider.SearchQuery{TimeRange: "month"}, wantTBS: "qdr:m"},
+		{name: "year", q: provider.SearchQuery{TimeRange: "year"}, wantTBS: "qdr:y"},
+		{name: "from date", q: provider.SearchQuery{FromDate: "2026-01-05"}, wantFrom: "2026-01-05"},
+		{name: "to date", q: provider.SearchQuery{ToDate: "2026-12-31"}, wantTo: "2026-12-31"},
 		{
-			name: "date range",
-			q:    provider.SearchQuery{FromDate: "2026-01-05", ToDate: "2026-12-31"},
-			want: "cdr:1,cd_min:1/5/2026,cd_max:12/31/2026",
+			name:     "date range",
+			q:        provider.SearchQuery{FromDate: "2026-01-05", ToDate: "2026-12-31"},
+			wantFrom: "2026-01-05",
+			wantTo:   "2026-12-31",
 		},
-		{name: "invalid date ignored", q: provider.SearchQuery{FromDate: "not-a-date"}, want: ""},
-		{name: "time range wins over dates", q: provider.SearchQuery{TimeRange: "week", FromDate: "2026-01-05"}, want: "qdr:w"},
+		{name: "invalid date ignored", q: provider.SearchQuery{FromDate: "not-a-date"}},
+		{name: "impossible date ignored", q: provider.SearchQuery{FromDate: "2026-02-31"}},
+		{name: "trailing garbage ignored", q: provider.SearchQuery{FromDate: "2026-01-05garbage"}},
+		{
+			name:   "invalid from date keeps valid to date",
+			q:      provider.SearchQuery{FromDate: "2026-02-31", ToDate: "2026-03-01"},
+			wantTo: "2026-03-01",
+		},
+		{
+			name:     "RFC3339 tail keeps date",
+			q:        provider.SearchQuery{FromDate: "2026-01-05T12:30:00Z"},
+			wantFrom: "2026-01-05",
+		},
+		{
+			name:     "empty seconds timestamp keeps date",
+			q:        provider.SearchQuery{FromDate: "2026-01-05T12:30Z"},
+			wantFrom: "2026-01-05",
+		},
+		{
+			name:     "inverted dates are swapped",
+			q:        provider.SearchQuery{FromDate: "2026-12-31", ToDate: "2026-01-05"},
+			wantFrom: "2026-01-05",
+			wantTo:   "2026-12-31",
+		},
+		{
+			name:    "time range wins over dates",
+			q:       provider.SearchQuery{TimeRange: "week", FromDate: "2026-01-05"},
+			wantTBS: "qdr:w",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var (
 				gotBody searchRequestBody
+				rawBody string
 				done    = make(chan struct{})
 			)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)
-				decodeRequest(t, r, &gotBody)
+				data, _ := io.ReadAll(r.Body)
+				rawBody = string(data)
+				if err := json.Unmarshal(data, &gotBody); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, `{"data":{"web":[],"news":[]}}`)
 			}))
@@ -320,8 +359,22 @@ func TestSearchTBSResolution(t *testing.T) {
 				t.Fatalf("Search() error = %v", err)
 			}
 			<-done
-			if gotBody.TBS != tc.want {
-				t.Fatalf("tbs = %q, want %q", gotBody.TBS, tc.want)
+			if gotBody.TBS != tc.wantTBS {
+				t.Fatalf("tbs = %q, want %q", gotBody.TBS, tc.wantTBS)
+			}
+			gotFrom, gotTo := "", ""
+			if gotBody.Date != nil {
+				gotFrom, gotTo = gotBody.Date.From, gotBody.Date.To
+			}
+			if gotFrom != tc.wantFrom || gotTo != tc.wantTo {
+				t.Fatalf("date = {%q,%q}, want {%q,%q} (body=%s)",
+					gotFrom, gotTo, tc.wantFrom, tc.wantTo, rawBody)
+			}
+			if tc.wantTBS == "" && strings.Contains(rawBody, `"tbs"`) {
+				t.Fatalf("raw body = %s, must not combine tbs with custom dates", rawBody)
+			}
+			if tc.wantFrom == "" && tc.wantTo == "" && strings.Contains(rawBody, `"date"`) {
+				t.Fatalf("raw body = %s, must omit empty date filter", rawBody)
 			}
 		})
 	}
@@ -408,6 +461,70 @@ func TestSearchDomainFiltersSingleRequest(t *testing.T) {
 		}
 		if !reflect.DeepEqual(out.Results, want) {
 			t.Fatalf("Results = %+v, want %+v", out.Results, want)
+		}
+	})
+
+	t.Run("normalizes hostnames drops invalid paths and resolves overlap", func(t *testing.T) {
+		t.Parallel()
+		var (
+			gotBody searchRequestBody
+			rawBody []byte
+			done    = make(chan struct{})
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+			} else if err := json.Unmarshal(data, &gotBody); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			rawBody = append([]byte(nil), data...)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":{"web":[]}}`)
+		}))
+		defer srv.Close()
+
+		p := firecrawl.New(firecrawl.Config{
+			APIKeys: []string{"fc-key"},
+			BaseURL: srv.URL,
+			Client:  srv.Client(),
+		})
+		if _, err := p.Search(context.Background(), provider.SearchQuery{
+			Query: "q",
+			IncludeDomains: []string{
+				" HTTPS://Example.COM ",
+				"example.com",
+				"www.Example.com/",
+				"https://Path.Test/docs",
+				"bad domain",
+				"",
+				"docs.example.com",
+				"*.Wild.Test",
+			},
+			ExcludeDomains: []string{
+				"Example.com",
+				"https://SPAM.TEST:443",
+				"spam.test",
+				"https://bad.test/page",
+				"www.example.com/path",
+			},
+		}); err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		<-done
+		// Exclude wins for exact duplicates, so example.com is dropped from
+		// include. The leading "*." wildcard is stripped from plain hostnames.
+		wantInclude := []string{"www.example.com", "docs.example.com", "wild.test"}
+		wantExclude := []string{"example.com", "spam.test"}
+		if !reflect.DeepEqual(gotBody.IncludeDomains, wantInclude) ||
+			!reflect.DeepEqual(gotBody.ExcludeDomains, wantExclude) {
+			t.Fatalf("domains include=%v exclude=%v, want %v/%v",
+				gotBody.IncludeDomains, gotBody.ExcludeDomains, wantInclude, wantExclude)
+		}
+		if strings.Contains(string(rawBody), "path.test") || strings.Contains(string(rawBody), "bad domain") ||
+			strings.Contains(string(rawBody), "bad.test") {
+			t.Fatalf("raw body = %s, must not include invalid or path-bearing domains", rawBody)
 		}
 	})
 
@@ -650,19 +767,18 @@ func TestExtractRequestAndMapping(t *testing.T) {
 			t.Fatalf("headers Authorization=%q Content-Type=%q Accept=%q", gotAuth, gotCT, gotAcc)
 		}
 		wantBody := scrapeRequestBody{
-			URL:              targetURL,
-			Formats:          []string{"markdown"},
-			OnlyMainContent:  true,
-			OnlyCleanContent: true,
-			MaxAge:           172_800_000,
-			StoreInCache:     true,
-			Proxy:            "auto",
+			URL:             targetURL,
+			Formats:         []string{"markdown"},
+			OnlyMainContent: true,
+			MaxAge:          172_800_000,
+			StoreInCache:    true,
+			Proxy:           "auto",
 		}
 		if !reflect.DeepEqual(gotBody, wantBody) {
 			t.Fatalf("request body = %+v, want %+v", gotBody, wantBody)
 		}
 		want := provider.ExtractResult{
-			URL:         "https://source.test/page",
+			URL:         "https://url.test/page",
 			Title:       "Page Title",
 			Description: "Desc",
 			Language:    "en",
@@ -671,6 +787,70 @@ func TestExtractRequestAndMapping(t *testing.T) {
 		}
 		if !reflect.DeepEqual(res, want) {
 			t.Fatalf("Extract() = %+v, want %+v", res, want)
+		}
+	})
+
+	t.Run("metadata string array and mixed fields", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name      string
+			metadata  string
+			wantTitle string
+			wantDesc  string
+			wantLang  string
+		}{
+			{
+				name:      "string fields",
+				metadata:  `{"title":"Page Title","description":"Desc","language":"en"}`,
+				wantTitle: "Page Title",
+				wantDesc:  "Desc",
+				wantLang:  "en",
+			},
+			{
+				name:      "array fields join non-empty values",
+				metadata:  `{"title":["Page","Docs"],"description":["First",""," Second "],"language":["en","fr"]}`,
+				wantTitle: "Page, Docs",
+				wantDesc:  "First, Second",
+				wantLang:  "en, fr",
+			},
+			{
+				name:      "mixed string and array fields",
+				metadata:  `{"title":"Page Title","description":["Desc One","Desc Two"],"language":"en"}`,
+				wantTitle: "Page Title",
+				wantDesc:  "Desc One, Desc Two",
+				wantLang:  "en",
+			},
+			{
+				name:      "empty array fields become empty",
+				metadata:  `{"title":[],"description":[""," "],"language":""}`,
+				wantTitle: "",
+				wantDesc:  "",
+				wantLang:  "",
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				response := `{"data":{"markdown":"body","metadata":` + tc.metadata + `}}`
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, response)
+				}))
+				defer srv.Close()
+				p := firecrawl.New(firecrawl.Config{
+					APIKeys: []string{"fc-key"},
+					BaseURL: srv.URL,
+					Client:  srv.Client(),
+				})
+				res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: targetURL})
+				if err != nil {
+					t.Fatalf("Extract() error = %v", err)
+				}
+				if res.Title != tc.wantTitle || res.Description != tc.wantDesc || res.Language != tc.wantLang {
+					t.Fatalf("Extract() title=%q description=%q language=%q, want %q/%q/%q",
+						res.Title, res.Description, res.Language, tc.wantTitle, tc.wantDesc, tc.wantLang)
+				}
+			})
 		}
 	})
 
@@ -728,8 +908,8 @@ func TestExtractRequestAndMapping(t *testing.T) {
 			metadata string
 			wantURL  string
 		}{
-			{name: "sourceURL preferred", metadata: `{"sourceURL":"https://source.test/page","url":"https://url.test/page"}`, wantURL: "https://source.test/page"},
-			{name: "url fallback", metadata: `{"url":"https://url.test/page"}`, wantURL: "https://url.test/page"},
+			{name: "url preferred", metadata: `{"sourceURL":"https://source.test/page","url":"https://url.test/page"}`, wantURL: "https://url.test/page"},
+			{name: "sourceURL fallback", metadata: `{"sourceURL":"https://source.test/page"}`, wantURL: "https://source.test/page"},
 			{name: "query URL fallback", metadata: `{}`, wantURL: targetURL},
 		}
 		for _, tc := range tests {
@@ -873,6 +1053,130 @@ func TestExtractMarkdownJSONFallback(t *testing.T) {
 			}
 			if res.Provider != "firecrawl" {
 				t.Fatalf("Provider = %q, want firecrawl", res.Provider)
+			}
+		})
+	}
+}
+
+func TestExtractWarningPlumbing(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		response string
+		want     []string
+	}{
+		{
+			name:     "data warning plumbed",
+			response: `{"success":true,"data":{"markdown":"body","warning":"Some formats timed out","metadata":{}}}`,
+			want:     []string{"Some formats timed out"},
+		},
+		{
+			name:     "top level warning fallback",
+			response: `{"success":true,"warning":"Upstream notice","data":{"markdown":"body","metadata":{}}}`,
+			want:     []string{"Upstream notice"},
+		},
+		{
+			name:     "blank data warning falls back to top level warning",
+			response: `{"success":true,"warning":"Upstream notice","data":{"markdown":"body","warning":"   ","metadata":{}}}`,
+			want:     []string{"Upstream notice"},
+		},
+		{
+			name:     "blank warning omitted",
+			response: `{"success":true,"data":{"markdown":"body","warning":"   ","metadata":{}}}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.response)
+			}))
+			defer srv.Close()
+			p := firecrawl.New(firecrawl.Config{
+				APIKeys: []string{"fc-key"},
+				BaseURL: srv.URL,
+				Client:  srv.Client(),
+			})
+			res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+			if err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			if !reflect.DeepEqual(res.Warnings, tc.want) {
+				t.Fatalf("Warnings = %v, want %v", res.Warnings, tc.want)
+			}
+		})
+	}
+}
+
+func TestPost200ErrorsRedactActiveKey(t *testing.T) {
+	t.Parallel()
+	const secret = "fc-secret-123"
+	tests := []struct {
+		name      string
+		response  string
+		call      func(*firecrawl.Provider) error
+		wantPlain string
+	}{
+		{
+			name:     "search envelope error",
+			response: `{"success":false,"error":"rejected key ` + secret + `"}`,
+			call: func(p *firecrawl.Provider) error {
+				_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+				return err
+			},
+			wantPlain: "rejected key [redacted]",
+		},
+		{
+			name:     "extract envelope error",
+			response: `{"success":false,"error":"rejected key ` + secret + `"}`,
+			call: func(p *firecrawl.Provider) error {
+				_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+				return err
+			},
+			wantPlain: "rejected key [redacted]",
+		},
+		{
+			name:     "extract metadata error",
+			response: `{"success":true,"data":{"markdown":"","metadata":{"statusCode":500,"error":"target rejected key ` + secret + `"}}}`,
+			call: func(p *firecrawl.Provider) error {
+				_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+				return err
+			},
+			wantPlain: "target returned HTTP 500: target rejected key [redacted]",
+		},
+		{
+			name:     "map envelope error",
+			response: `{"success":false,"error":"rejected key ` + secret + `"}`,
+			call: func(p *firecrawl.Provider) error {
+				_, err := p.Map(context.Background(), provider.MapQuery{URL: "https://example.com/page"})
+				return err
+			},
+			wantPlain: "rejected key [redacted]",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.response)
+			}))
+			defer srv.Close()
+			p := firecrawl.New(firecrawl.Config{APIKeys: []string{secret}, BaseURL: srv.URL, Client: srv.Client()})
+			err := tc.call(p)
+			if err == nil {
+				t.Fatal("call error = nil, want error")
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaked API key: %v", err)
+			}
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("error = %v, want *provider.HTTPError", err)
+			}
+			if httpErr.Body != tc.wantPlain {
+				t.Fatalf("HTTPError.Body = %q, want %q", httpErr.Body, tc.wantPlain)
 			}
 		})
 	}
@@ -1040,12 +1344,13 @@ func TestSearch429RetryAfterAndTerminal(t *testing.T) {
 func TestSearchMultiKeyFailoverOn401And500(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name   string
-		status int
-		body   string
+		name          string
+		status        int
+		body          string
+		wantAvailable int
 	}{
-		{name: "401 unauthorized rotates keys", status: http.StatusUnauthorized, body: "unauthorized"},
-		{name: "500 server error rotates keys", status: http.StatusInternalServerError, body: "upstream down"},
+		{name: "401 unauthorized rotates keys", status: http.StatusUnauthorized, body: "unauthorized", wantAvailable: 1},
+		{name: "500 server error rotates keys without key penalty", status: http.StatusInternalServerError, body: "upstream down", wantAvailable: 2},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1088,80 +1393,96 @@ func TestSearchMultiKeyFailoverOn401And500(t *testing.T) {
 			if !reflect.DeepEqual(gotAuths, want) {
 				t.Fatalf("Authorization sequence = %v, want %v", gotAuths, want)
 			}
-			if got := p.AvailableKeys(); got != 1 {
-				t.Fatalf("AvailableKeys() = %d, want 1 after first key rotation", got)
+			if got := p.AvailableKeys(); got != tc.wantAvailable {
+				t.Fatalf("AvailableKeys() = %d, want %d after status %d rotation", got, tc.wantAvailable, tc.status)
 			}
 		})
 	}
 }
 
-func TestSearch402TriggersTeamCooldown(t *testing.T) {
+func Test402TerminalNoRetry(t *testing.T) {
 	t.Parallel()
-	var (
-		mu    sync.Mutex
-		auths []string
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		auths = append(auths, r.Header.Get("Authorization"))
-		n := len(auths)
-		mu.Unlock()
-		if n == 1 {
-			w.WriteHeader(http.StatusPaymentRequired)
-			_, _ = io.WriteString(w, "no credits")
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"data":{"web":[{"title":"T","url":"https://t.test","description":"ok"}]}}`)
-	}))
-	defer srv.Close()
+	tests := []struct {
+		name string
+		call func(*firecrawl.Provider) error
+	}{
+		{
+			name: "search",
+			call: func(p *firecrawl.Provider) error {
+				_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+				return err
+			},
+		},
+		{
+			name: "extract",
+			call: func(p *firecrawl.Provider) error {
+				_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+				return err
+			},
+		},
+		{
+			name: "map",
+			call: func(p *firecrawl.Provider) error {
+				_, err := p.Map(context.Background(), provider.MapQuery{URL: "https://example.com/page"})
+				return err
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu    sync.Mutex
+				auths []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				auths = append(auths, r.Header.Get("Authorization"))
+				mu.Unlock()
+				w.WriteHeader(http.StatusPaymentRequired)
+				_, _ = io.WriteString(w, "no credits")
+			}))
+			defer srv.Close()
 
-	p := firecrawl.New(firecrawl.Config{
-		APIKeys: []string{"fc-first", "fc-second"},
-		BaseURL: srv.URL,
-		Client:  srv.Client(),
-	})
-	_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-	var httpErr *provider.HTTPError
-	if !errors.As(err, &httpErr) {
-		t.Fatalf("Search() error = %v, want *provider.HTTPError", err)
-	}
-	if httpErr.Provider != "firecrawl" || httpErr.Status != http.StatusPaymentRequired ||
-		httpErr.Body != "no credits" || !httpErr.Retryable || httpErr.RetryAfter != 60*time.Second {
-		t.Fatalf("HTTPError = %+v, want retryable firecrawl 402 with 60s cooldown", *httpErr)
-	}
-	if !errors.Is(err, provider.ErrQuotaExhausted) {
-		t.Fatalf("errors.Is(err, ErrQuotaExhausted) = false for %v", err)
-	}
-	if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeQuotaExceeded {
-		t.Fatalf("classified error = %+v, want quota_exceeded", info)
-	}
-	mu.Lock()
-	gotAuths := append([]string(nil), auths...)
-	mu.Unlock()
-	if want := []string{"Bearer fc-first"}; !reflect.DeepEqual(gotAuths, want) {
-		t.Fatalf("Authorization sequence = %v, want %v (team cooldown must stop key rotation)", gotAuths, want)
-	}
-	if got := p.AvailableKeys(); got != 1 {
-		t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
-	}
-
-	_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-	if !errors.As(err, &httpErr) {
-		t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
-	}
-	if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-		!strings.Contains(httpErr.Body, "provider team cooldown active") || httpErr.RetryAfter <= 0 {
-		t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter", *httpErr)
-	}
-	if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
-		t.Fatalf("follow-up classified error = %+v, want rate_limited", info)
-	}
-	mu.Lock()
-	gotAuths = append([]string(nil), auths...)
-	mu.Unlock()
-	if len(gotAuths) != 1 {
-		t.Fatalf("follow-up Authorization sequence = %v, want no additional upstream request", gotAuths)
+			pool := keypool.New([]string{"fc-first", "fc-second"})
+			p := firecrawl.New(firecrawl.Config{
+				Keys:    pool,
+				BaseURL: srv.URL,
+				Client:  srv.Client(),
+			})
+			for attempt := range 2 {
+				err := tc.call(p)
+				var httpErr *provider.HTTPError
+				if !errors.As(err, &httpErr) {
+					t.Fatalf("call %d error = %v, want *provider.HTTPError", attempt, err)
+				}
+				if httpErr.Provider != "firecrawl" || httpErr.Status != http.StatusPaymentRequired ||
+					httpErr.Body != "no credits" || httpErr.Retryable || httpErr.RetryAfter != 0 {
+					t.Fatalf("call %d HTTPError = %+v, want non-retryable firecrawl 402", attempt, *httpErr)
+				}
+				if !errors.Is(err, provider.ErrQuotaExhausted) {
+					t.Fatalf("call %d errors.Is(err, ErrQuotaExhausted) = false for %v", attempt, err)
+				}
+				if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeQuotaExceeded {
+					t.Fatalf("call %d classified error = %+v, want quota_exceeded", attempt, info)
+				}
+			}
+			mu.Lock()
+			gotAuths := append([]string(nil), auths...)
+			mu.Unlock()
+			if len(gotAuths) != 2 {
+				t.Fatalf("request count = %d, want 2 (one per call, no retry or team cooldown)", len(gotAuths))
+			}
+			if got := pool.Failures(0); got != 0 {
+				t.Fatalf("Failures(0) = %d, want 0 for terminal 402", got)
+			}
+			if got := pool.Failures(1); got != 0 {
+				t.Fatalf("Failures(1) = %d, want 0 for terminal 402", got)
+			}
+			if got := p.AvailableKeys(); got != 2 {
+				t.Fatalf("AvailableKeys() = %d, want 2 for terminal 402", got)
+			}
+		})
 	}
 }
 
@@ -1180,7 +1501,14 @@ func TestExtractFormatNormalization(t *testing.T) {
 		{name: "html appends markdown", formats: []string{"html"}, want: []string{"html", "markdown"}},
 		{name: "trims lowercases and appends markdown", formats: []string{" HTML "}, want: []string{"html", "markdown"}},
 		{name: "dedupes collapsed formats and keeps markdown once", formats: []string{"markdown", "md", "text", "html", "HTML"}, want: []string{"markdown", "html"}},
-		{name: "unknown preserved with markdown appended", formats: []string{"pdf"}, want: []string{"pdf", "markdown"}},
+		{name: "unknown dropped and markdown defaults", formats: []string{"pdf"}, want: []string{"markdown"}},
+		{name: "documented case-sensitive formats preserved", formats: []string{"rawHtml"}, want: []string{"rawHtml", "markdown"}},
+		{
+			name:    "mixed documented formats keep case order and drop unsupported",
+			formats: []string{"rawHtml", "HTML", "MD", "text", "phoneNumbers", "changeTracking", "rawBase64", "pdf", "markdown", "rawhtml"},
+			want:    []string{"rawHtml", "html", "markdown", "phoneNumbers", "changeTracking", "rawBase64"},
+		},
+		{name: "lowercase rawhtml is not accepted as canonical rawHtml", formats: []string{"rawhtml", "pdf"}, want: []string{"markdown"}},
 		{name: "blank entries ignored", formats: []string{"", "  ", "text"}, want: []string{"markdown"}},
 	}
 	for _, tc := range tests {
@@ -1332,8 +1660,42 @@ func TestExtract200FailureResponses(t *testing.T) {
 			wantBody: "error body",
 		},
 		{
+			name:     "metadata status code 404 fails despite markdown",
+			response: `{"success":true,"data":{"markdown":"Not Found","metadata":{"statusCode":404}}}`,
+			wantErr:  true,
+			wantBody: "target returned HTTP 404",
+		},
+		{
+			name:     "metadata status code 403 with error message",
+			response: `{"success":true,"data":{"markdown":"Forbidden","metadata":{"statusCode":403,"error":"Access denied"}}}`,
+			wantErr:  true,
+			wantBody: "target returned HTTP 403: Access denied",
+		},
+		{
+			name:     "metadata status code 500 fails despite markdown",
+			response: `{"success":true,"data":{"markdown":"Server Error","metadata":{"statusCode":500}}}`,
+			wantErr:  true,
+			wantBody: "target returned HTTP 500",
+		},
+		{
+			name:       "metadata error with success status and content is ignored",
+			response:   `{"success":true,"data":{"markdown":"cached","metadata":{"statusCode":200,"error":"scan failed"}}}`,
+			wantResult: "cached",
+		},
+		{
+			name:     "metadata error with success status and empty content fails",
+			response: `{"success":true,"data":{"markdown":"","metadata":{"statusCode":200,"error":"scan failed"}}}`,
+			wantErr:  true,
+			wantBody: "scan failed",
+		},
+		{
 			name:       "success true returns content",
 			response:   `{"success":true,"data":{"markdown":"ok"}}`,
+			wantResult: "ok",
+		},
+		{
+			name:       "metadata 200 and null error remains success",
+			response:   `{"success":true,"data":{"markdown":"ok","metadata":{"statusCode":200,"error":null}}}`,
 			wantResult: "ok",
 		},
 	}
@@ -1443,7 +1805,7 @@ func TestExtractJSONSchemaFormatsAndResponse(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Extract() error = %v", err)
 		}
-		if got.URL != targetURL || !got.OnlyMainContent || !got.OnlyCleanContent || got.MaxAge != 172_800_000 {
+		if got.URL != targetURL || !got.OnlyMainContent || got.OnlyCleanContent || got.MaxAge != 172_800_000 {
 			t.Fatalf("request body = %+v", got)
 		}
 		if len(got.Formats) != 1 {
@@ -1595,15 +1957,46 @@ func TestMapRequestResponseFallbackAndErrors(t *testing.T) {
 			gotBody.IncludeSubdomains || gotBody.IgnoreCache {
 			t.Fatalf("request body = %+v, want default map request", gotBody)
 		}
-		for _, omitted := range []string{"search", "includeSubdomains", "ignoreCache"} {
+		for _, omitted := range []string{"search", "ignoreCache"} {
 			if strings.Contains(string(rawBody), `"`+omitted+`"`) {
 				t.Fatalf("raw body = %s, must omit %s", rawBody, omitted)
 			}
+		}
+		if !strings.Contains(string(rawBody), `"includeSubdomains":false`) {
+			t.Fatalf("raw body = %s, must send explicit includeSubdomains false", rawBody)
 		}
 		want := []provider.MapResult{
 			{URL: "https://example.com/a", Title: "A", Description: "first"},
 			{URL: "https://example.com/b", Title: "B"},
 			{URL: "https://example.com/c", Title: "C"},
+		}
+		if !reflect.DeepEqual(results, want) {
+			t.Fatalf("results = %+v, want %+v", results, want)
+		}
+	})
+
+	t.Run("validates URLs before consuming limit slots", func(t *testing.T) {
+		t.Parallel()
+		response := `{"success":true,"data":{"links":[` +
+			`{"url":"javascript:alert(1)","title":"bad"},` +
+			`{"url":"https://user:pass@example.com/cred","title":"cred"},` +
+			`{"url":"  https://example.com/a  ","title":"A"},` +
+			`{"url":"","title":"skip"},` +
+			`{"url":"https://example.com/b","title":"B"},` +
+			`{"url":"https://example.com/c","title":"C"}]}}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, response)
+		}))
+		defer srv.Close()
+		p := firecrawl.New(firecrawl.Config{APIKeys: []string{"fc-key"}, BaseURL: srv.URL, Client: srv.Client()})
+		results, err := p.Map(context.Background(), provider.MapQuery{URL: targetURL, MaxResults: 2})
+		if err != nil {
+			t.Fatalf("Map() error = %v", err)
+		}
+		want := []provider.MapResult{
+			{URL: "https://example.com/a", Title: "A"},
+			{URL: "https://example.com/b", Title: "B"},
 		}
 		if !reflect.DeepEqual(results, want) {
 			t.Fatalf("results = %+v, want %+v", results, want)

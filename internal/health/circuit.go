@@ -95,12 +95,14 @@ func (b *CircuitBreaker) RecordFailure() {
 	b.state = breakerClosed
 }
 
-// RecordOutcome updates the breaker for one HTTP attempt. Failures are 429 and
-// 5xx except 503; 2xx successes reset the breaker; other responses release a
-// half-open probe without counting either way.
+// RecordOutcome updates the breaker for one HTTP attempt. Only provider-side
+// faults count: transport failures and 5xx responses other than 503. Rate
+// limits (429), account/quota errors (402/403), and client errors are neutral
+// and release a half-open probe without counting either way; 2xx successes
+// close the breaker and reset its failure count.
 func (b *CircuitBreaker) RecordOutcome(status int, transportErr bool) {
 	switch {
-	case transportErr || status == 429 || (status >= 500 && status != 503):
+	case transportErr || (status >= 500 && status != 503):
 		b.RecordFailure()
 	case status >= 200 && status < 300:
 		b.RecordSuccess()

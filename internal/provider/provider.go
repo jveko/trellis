@@ -50,10 +50,16 @@ func (e *HTTPError) Unwrap() error {
 		if isTerminalQuotaBody(lower) {
 			return ErrQuotaExhausted
 		}
-		return ErrRateLimited
+		if e.Retryable {
+			return ErrRateLimited
+		}
+		return nil
 	case e.Status == 434:
-		return ErrRateLimited
-	case e.Status >= 500:
+		if e.Retryable {
+			return ErrRateLimited
+		}
+		return nil
+	case e.Status >= 500 && e.Retryable:
 		return ErrUpstreamUnavailable
 	default:
 		return nil
@@ -75,12 +81,10 @@ func (e *HTTPError) Error() string {
 // rate limiting for the named provider (mysearch EXHAUSTED_STATUS table).
 func IsExhaustedStatus(providerName string, status int) bool {
 	switch providerName {
-	case "firecrawl", "exa", "epochal", "brave", "parallel", "perplexity", "you":
+	case "firecrawl", "exa", "epochal", "parallel", "you":
 		return status == http.StatusPaymentRequired || status == http.StatusTooManyRequests
 	case "tavily":
 		return status == http.StatusTooManyRequests || status == 432 || status == 433
-	case "xai":
-		return status == http.StatusTooManyRequests
 	default:
 		return status == http.StatusPaymentRequired || status == http.StatusTooManyRequests
 	}
@@ -110,28 +114,17 @@ type pacingPolicy struct {
 var defaultPacingPolicy = pacingPolicy{ratePerSec: 20, burst: 20, concurrency: 16}
 
 var defaultPacingPolicies = map[string]pacingPolicy{
-	"firecrawl":        {ratePerSec: 10.0 / 60.0, burst: 10, concurrency: 2},
-	"exa":              {ratePerSec: 10, burst: 10, concurrency: 8},
-	"epochal":          {ratePerSec: 10, burst: 10, concurrency: 8},
-	"tavily":           {ratePerSec: 100.0 / 60.0, burst: 100, concurrency: 8},
-	"you":              {ratePerSec: 10, burst: 10, concurrency: 8},
-	"parallel":         {ratePerSec: 600.0 / 60.0, burst: 600, concurrency: 16},
-	"brave":            {ratePerSec: 50, burst: 50, concurrency: 16},
-	"perplexity":       {ratePerSec: 50, burst: 50, concurrency: 16},
-	"xai":              {ratePerSec: 10, burst: 50, concurrency: 8},
-	"linkup":           {ratePerSec: 10, burst: 10, concurrency: 8},
-	"kagi":             {ratePerSec: 10, burst: 20, concurrency: 8},
-	"serper":           {ratePerSec: 50, burst: 50, concurrency: 16},
-	"serpapi":          {ratePerSec: 50.0 / 3600.0, burst: 50, concurrency: 4},
-	"jina":             {ratePerSec: 500.0 / 60.0, burst: 500, concurrency: 4},
-	"nimble":           {ratePerSec: 20, burst: 40, concurrency: 4},
-	"brightdata":       {ratePerSec: 10, burst: 10, concurrency: 8},
-	"apify":            {ratePerSec: 10, burst: 20, concurrency: 8},
-	"newapi":           {ratePerSec: 1, burst: 120, concurrency: 8},
-	"semantic_scholar": {ratePerSec: 1, burst: 3, concurrency: 2},
-	"pubmed":           {ratePerSec: 10, burst: 20, concurrency: 4},
-	"arxiv":            {ratePerSec: 1.0 / 3.0, burst: 3, concurrency: 1},
-	"searxng":          {ratePerSec: 50, burst: 50, concurrency: 8},
+	"firecrawl": {ratePerSec: 10.0 / 60.0, burst: 10, concurrency: 2},
+	"exa":       {ratePerSec: 10, burst: 10, concurrency: 8},
+	"epochal":   {ratePerSec: 10, burst: 10, concurrency: 8},
+	"tavily":    {ratePerSec: 100.0 / 60.0, burst: 100, concurrency: 8},
+	"you":       {ratePerSec: 10, burst: 10, concurrency: 8},
+	"parallel":  {ratePerSec: 600.0 / 60.0, burst: 600, concurrency: 16},
+	"jina":      {ratePerSec: 500.0 / 60.0, burst: 500, concurrency: 4},
+	// Keyless Jina shares a 20 RPM window with no extra burst: starting the
+	// bucket at 1 spaces requests so a batch cannot exhaust the window at once.
+	"jina-keyless": {ratePerSec: 20.0 / 60.0, burst: 1, concurrency: 2},
+	"native":       {ratePerSec: 5, burst: 5, concurrency: 8},
 }
 
 type teamCooldownKey struct {
@@ -316,24 +309,29 @@ func acquireSemaphore(ctx context.Context, name string, concurrency int) (func()
 }
 
 func acquireRequestSlot(ctx context.Context, name string, pool *keypool.Pool) (func(), error) {
-	policy := providerPacingPolicy(name)
-	if err := takePacingToken(ctx, name, pool, policy); err != nil {
-		return nil, err
-	}
-	return acquireSemaphore(ctx, name, policy.concurrency)
+	return AcquireSlotForPool(ctx, name, pool)
 }
 
 // AcquireSlot reserves one paced concurrency slot for a keyless provider call
-// (for providers such as native or searxng that do not use a keypool.Pool).
-// Keyless pacing uses a process-wide bucket per provider name, separate from
-// per-pool buckets used by DoWithKeysOpts. The returned release func must be
-// called when the request finishes.
+// (for providers such as keyless Jina or native that do not use a
+// keypool.Pool). Keyless pacing uses a process-wide bucket per provider name,
+// separate from per-pool buckets used by DoWithKeysOpts. The returned release
+// func must be called when the request finishes.
 func AcquireSlot(ctx context.Context, providerName string) (func(), error) {
+	return AcquireSlotForPool(ctx, providerName, nil)
+}
+
+// AcquireSlotForPool reserves one paced concurrency slot sharing the per-pool
+// pacing bucket and per-provider concurrency semaphore used by DoWithKeysOpts
+// for pool. It is intended for providers that manage key acquisition
+// themselves while still honoring the same pacing as pooled calls. The
+// returned release func must be called when the request finishes.
+func AcquireSlotForPool(ctx context.Context, providerName string, pool *keypool.Pool) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	policy := providerPacingPolicy(providerName)
-	if err := takePacingToken(ctx, providerName, nil, policy); err != nil {
+	if err := takePacingToken(ctx, providerName, pool, policy); err != nil {
 		return nil, err
 	}
 	return acquireSemaphore(ctx, providerName, policy.concurrency)
@@ -432,7 +430,20 @@ func backoffDelay(attempt int, opts DoOptions) time.Duration {
 
 // sleepBackoff waits before the next attempt; false means the context ended.
 func sleepBackoff(ctx context.Context, attempt int, opts DoOptions) bool {
+	return sleepBackoffAfter(ctx, attempt, opts, 0)
+}
+
+// sleepBackoffAfter waits the exponential backoff delay or retryAfter when the
+// server supplied a longer Retry-After hint. DisableBackoff skips the wait
+// entirely. False means the context ended.
+func sleepBackoffAfter(ctx context.Context, attempt int, opts DoOptions, retryAfter time.Duration) bool {
+	if opts.DisableBackoff {
+		return ctx.Err() == nil
+	}
 	delay := backoffDelay(attempt, opts)
+	if retryAfter > delay {
+		delay = retryAfter
+	}
 	if delay <= 0 {
 		return ctx.Err() == nil
 	}
@@ -491,6 +502,21 @@ func redactMetadata(value, secret string) string {
 	return sanitizeMetadataValue(value)
 }
 
+// RedactKey removes every occurrence of key from text and truncates the result
+// to the shared error-body limit using rune-safe body snippet semantics.
+// Adapters use it to sanitize provider-supplied messages surfaced from 2xx
+// response envelopes before returning them as errors.
+func RedactKey(text, key string) string {
+	text = strings.TrimSpace(text)
+	if key != "" {
+		text = strings.ReplaceAll(text, key, "[redacted]")
+	}
+	if truncated, cut := Truncate(text, maxErrorBodyLen); cut {
+		text = truncated + "..."
+	}
+	return text
+}
+
 // NewHTTPClient returns the shared client used for provider API requests. It
 // keeps a large idle connection pool and prefers HTTP/2 so fan-out reuses
 // connections instead of reconnecting per request.
@@ -515,8 +541,8 @@ func NewHTTPClient() *http.Client {
 type DoOptions struct {
 	// MaxAttempts caps how many keys are tried (default 3).
 	MaxAttempts int
-	// StopOnTimeout makes a 408 return immediately instead of trying another
-	// key (extract fails over to the next provider instead).
+	// StopOnTimeout makes a 408 or 504 return immediately instead of trying
+	// another key (extract fails over to the next provider instead).
 	StopOnTimeout bool
 	// Breaker is an optional per-provider circuit breaker.
 	Breaker *health.CircuitBreaker
@@ -536,6 +562,16 @@ type DoOptions struct {
 	// RateLimitTerminal classifies a 429 response as a terminal quota/plan
 	// stop that must not be retried or cooled.
 	RateLimitTerminal func(status int, body []byte) bool
+	// KeyQuota reports whether an exhausted/quota status (402/429/432/433)
+	// applies only to the current key. Returning true exhausts the current key
+	// and continues key rotation without recording a team cooldown.
+	KeyQuota func(status int, body []byte) bool
+	// TerminalCooldown reports cooldowns for terminal responses intercepted by
+	// RateLimitTerminal or ForbiddenTerminal before returning the terminal
+	// error. A positive team duration records a provider-pool cooldown when a
+	// pool exists; a positive key duration exhausts the current key without a
+	// strike. No key strike is recorded and the hook is never double-applied.
+	TerminalCooldown func(status int, body []byte) (team, key time.Duration)
 	// AuthFailure optionally classifies provider-specific auth failures
 	// (for example Brave 422 SUBSCRIPTION_TOKEN_INVALID or xAI 400 bad key).
 	AuthFailure func(status int, body []byte) bool
@@ -549,6 +585,11 @@ type DoOptions struct {
 	BackoffBase time.Duration
 	// DisableBackoff turns off inter-attempt 5xx/transport/read backoff.
 	DisableBackoff bool
+	// ResponseError optionally inspects a decoded 2xx response before success
+	// accounting (for providers that report failures inside HTTP-200
+	// envelopes). Returning non-nil skips key/breaker success and applies the
+	// returned HTTPError's effective status through the normal error path.
+	ResponseError func() *HTTPError
 }
 
 // DoWithKeys sends a provider request using pooled API keys with default
@@ -567,13 +608,15 @@ func DoWithKeys[T any](
 // DoWithKeysOpts sends a provider request using pooled API keys. It rotates to
 // the next key on rate limits, credit exhaustion, auth failures, timeouts, and
 // 5xx/transport errors. Requests are paced by a per-provider token bucket keyed
-// by pool and a process-wide per-provider concurrency semaphore. 429 and
-// exhausted statuses cool a key for 60s (or Retry-After); other failures
-// increment the key's failure count (2^fails seconds, disabled for the
-// re-enable window after three strikes) and 5xx/transport/read failures back off
-// exponentially with jitter between attempts. Success resets failure count and
-// cooldown. With TeamCooldown a provider-wide cooldown blocks further attempts
-// and subsequent calls until it expires.
+// by pool and a process-wide per-provider concurrency semaphore. Only
+// credential/auth faults strike a key's failure count (2^fails seconds,
+// disabled for the re-enable window after three strikes); 429 and exhausted
+// statuses cool a key for 60s (or Retry-After) without a strike, while 5xx,
+// transport, read, and timeout failures rotate keys and back off (5xx,
+// transport, and read errors exponentially with jitter) without penalizing the
+// key. Success resets failure count and cooldown. With TeamCooldown a
+// provider-wide cooldown blocks further attempts and subsequent calls until it
+// expires.
 func DoWithKeysOpts[T any](
 	ctx context.Context,
 	name string,
@@ -671,101 +714,174 @@ func DoWithKeysOpts[T any](
 				if breaker != nil {
 					breaker.RecordOutcome(0, true)
 				}
-				keys.Fail(idx)
 				lastErr = fmt.Errorf("%s: request failed: %w", name, err)
 				if attempt+1 < attempts && !sleepBackoff(ctx, attempt, opts) {
 					return lastErr
 				}
 				continue
 			}
-			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 			_ = resp.Body.Close()
 			release()
 			if readErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					if breaker != nil {
+						breaker.ReleaseProbe()
+					}
+					return fmt.Errorf("%s: %w", name, ctxErr)
+				}
 				if breaker != nil {
 					breaker.RecordOutcome(0, true)
 				}
-				keys.Fail(idx)
 				lastErr = fmt.Errorf("%s: read response: %w", name, readErr)
 				if attempt+1 < attempts && !sleepBackoff(ctx, attempt, opts) {
 					return lastErr
 				}
 				continue
 			}
-			if breaker != nil {
-				breaker.RecordOutcome(resp.StatusCode, false)
+			if len(body) > maxResponseBytes {
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					if breaker != nil {
+						breaker.ReleaseProbe()
+					}
+					return fmt.Errorf("%s: response body exceeds %d bytes", name, maxResponseBytes)
+				}
+				body = body[:maxResponseBytes]
 			}
-			switch {
-			case resp.StatusCode >= 200 && resp.StatusCode < 300:
+			effectiveStatus := resp.StatusCode
+			var responseErr *HTTPError
+			if effectiveStatus >= 200 && effectiveStatus < 300 {
 				if err := json.Unmarshal(body, out); err != nil {
+					if breaker != nil {
+						breaker.ReleaseProbe()
+					}
 					return fmt.Errorf("%s: decode response: %w", name, err)
 				}
+				if opts.ResponseError != nil {
+					if envelopeErr := opts.ResponseError(); envelopeErr != nil {
+						responseErr = envelopeErr
+						effectiveStatus = envelopeErr.Status
+					}
+				}
+			}
+			if breaker != nil {
+				if responseErr != nil {
+					if effectiveStatus >= 500 && effectiveStatus != http.StatusServiceUnavailable {
+						breaker.RecordOutcome(effectiveStatus, false)
+					} else {
+						breaker.ReleaseProbe()
+					}
+				} else {
+					breaker.RecordOutcome(effectiveStatus, false)
+				}
+			}
+			errorFor := func(status int, retryable bool, retryAfter time.Duration) *HTTPError {
+				if responseErr != nil {
+					e := *responseErr
+					e.Provider = name
+					if status != 0 {
+						e.Status = status
+					}
+					e.Retryable = retryable
+					if retryAfter > 0 {
+						e.RetryAfter = retryAfter
+					}
+					e.Body = RedactKey(e.Body, key)
+					e.UpstreamCode = redactMetadata(e.UpstreamCode, key)
+					e.RequestID = redactMetadata(e.RequestID, key)
+					e.Param = redactMetadata(e.Param, key)
+					return &e
+				}
+				return newHTTPError(name, status, body, key, resp.Header, retryable, retryAfter)
+			}
+			if responseErr == nil && effectiveStatus >= 200 && effectiveStatus < 300 {
 				keys.Success(idx)
 				return nil
-			case opts.AuthFailure != nil && opts.AuthFailure(resp.StatusCode, body):
+			}
+			applyTerminalCooldown := func() {
+				if opts.TerminalCooldown == nil {
+					return
+				}
+				teamCooldown, keyCooldown := opts.TerminalCooldown(effectiveStatus, body)
+				if teamCooldown > 0 {
+					recordTeamCooldown(name, keys, teamCooldown)
+				}
+				if keyCooldown > 0 {
+					keys.Exhaust(idx, keyCooldown)
+				}
+			}
+			keyQuota := opts.KeyQuota != nil &&
+				IsExhaustedStatus(name, effectiveStatus) &&
+				opts.KeyQuota(effectiveStatus, body)
+			switch {
+			case opts.AuthFailure != nil && opts.AuthFailure(effectiveStatus, body):
 				keys.Fail(idx)
-				lastErr = newHTTPError(name, resp.StatusCode, body, key, resp.Header, true, 0)
-			case opts.RateLimitTerminal != nil && opts.RateLimitTerminal(resp.StatusCode, body):
-				return newHTTPError(name, resp.StatusCode, body, key, resp.Header, false, 0)
-			case resp.StatusCode == http.StatusTooManyRequests:
-				cooldown := parseRetryAfter(resp.Header.Get("Retry-After"), 0)
-				if cooldown <= 0 && opts.RetryAfterHeader != "" {
-					cooldown = parseRateLimitReset(resp.Header.Get(opts.RetryAfterHeader))
-				}
-				if cooldown <= 0 && opts.RetryAfterUnixHeader != "" {
-					cooldown = parseRateLimitResetUnix(resp.Header.Get(opts.RetryAfterUnixHeader))
-				}
-				if cooldown <= 0 {
-					cooldown = opts.DefaultCooldown
-				}
-				if cooldown <= 0 {
-					cooldown = defaultRateLimitCooldown
+				lastErr = errorFor(effectiveStatus, true, 0)
+			case keyQuota:
+				cooldown := exhaustedCooldown
+				if effectiveStatus == http.StatusTooManyRequests {
+					cooldown = rateLimitCooldown(opts, resp.Header, responseErr)
+				} else if opts.TerminalCooldown != nil {
+					if _, keyCooldown := opts.TerminalCooldown(effectiveStatus, body); keyCooldown > 0 {
+						cooldown = keyCooldown
+					}
 				}
 				keys.Exhaust(idx, cooldown)
-				lastErr = newHTTPError(name, resp.StatusCode, body, key, resp.Header, true, cooldown)
+				lastErr = errorFor(effectiveStatus, true, cooldown)
+			case opts.RateLimitTerminal != nil && opts.RateLimitTerminal(effectiveStatus, body):
+				applyTerminalCooldown()
+				return errorFor(effectiveStatus, false, 0)
+			case effectiveStatus == http.StatusTooManyRequests:
+				cooldown := rateLimitCooldown(opts, resp.Header, responseErr)
+				keys.Exhaust(idx, cooldown)
+				lastErr = errorFor(effectiveStatus, true, cooldown)
 				if opts.TeamCooldown {
 					recordTeamCooldown(name, keys, cooldown)
 					return lastErr
 				}
-			case name == "tavily" && resp.StatusCode == 434:
+			case name == "tavily" && effectiveStatus == 434:
 				cooldown := 5 * time.Second
 				keys.Exhaust(idx, cooldown)
-				lastErr = newHTTPError(name, resp.StatusCode, body, key, resp.Header, true, cooldown)
+				lastErr = errorFor(effectiveStatus, true, cooldown)
 				if opts.TeamCooldown {
 					recordTeamCooldown(name, keys, cooldown)
 					return lastErr
 				}
-			case IsExhaustedStatus(name, resp.StatusCode):
+			case IsExhaustedStatus(name, effectiveStatus):
 				keys.Exhaust(idx, exhaustedCooldown)
-				lastErr = newHTTPError(name, resp.StatusCode, body, key, resp.Header, true, exhaustedCooldown)
+				lastErr = errorFor(effectiveStatus, true, exhaustedCooldown)
 				if opts.TeamCooldown {
 					recordTeamCooldown(name, keys, exhaustedCooldown)
 					return lastErr
 				}
-			case resp.StatusCode == http.StatusRequestTimeout:
-				keys.Fail(idx)
-				err := newHTTPError(name, resp.StatusCode, body, key, resp.Header, !opts.StopOnTimeout, 0)
+			case effectiveStatus == http.StatusRequestTimeout || effectiveStatus == http.StatusGatewayTimeout:
+				retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), 0)
+				err := errorFor(effectiveStatus, !opts.StopOnTimeout, retryAfter)
 				if opts.StopOnTimeout {
 					return err
 				}
 				lastErr = err
-			case resp.StatusCode == http.StatusUnauthorized:
+				if attempt+1 < attempts && !sleepBackoffAfter(ctx, attempt, opts, retryAfter) {
+					return lastErr
+				}
+			case effectiveStatus == http.StatusUnauthorized:
 				keys.Fail(idx)
-				lastErr = newHTTPError(name, resp.StatusCode, body, key, resp.Header, true, 0)
-			case resp.StatusCode == http.StatusForbidden:
+				lastErr = errorFor(effectiveStatus, true, 0)
+			case effectiveStatus == http.StatusForbidden:
 				if opts.ForbiddenTerminal {
-					return newHTTPError(name, resp.StatusCode, body, key, resp.Header, false, 0)
+					applyTerminalCooldown()
+					return errorFor(effectiveStatus, false, 0)
 				}
 				keys.Fail(idx)
-				lastErr = newHTTPError(name, resp.StatusCode, body, key, resp.Header, true, 0)
-			case resp.StatusCode >= 500:
-				keys.Fail(idx)
-				lastErr = newHTTPError(name, resp.StatusCode, body, key, resp.Header, true, 0)
-				if attempt+1 < attempts && !sleepBackoff(ctx, attempt, opts) {
+				lastErr = errorFor(effectiveStatus, true, 0)
+			case effectiveStatus >= 500:
+				retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), 0)
+				lastErr = errorFor(effectiveStatus, true, retryAfter)
+				if attempt+1 < attempts && !sleepBackoffAfter(ctx, attempt, opts, retryAfter) {
 					return lastErr
 				}
 			default:
-				return newHTTPError(name, resp.StatusCode, body, key, resp.Header, false, 0)
+				return errorFor(effectiveStatus, false, 0)
 			}
 		}
 		if lastErr == nil {
@@ -776,6 +892,10 @@ func DoWithKeysOpts[T any](
 			(httpErr.Status == http.StatusTooManyRequests || (name == "tavily" && httpErr.Status == 434))
 		if !isRateLimited || rateLimitRetries >= maxRateLimitRetries {
 			return lastErr
+		}
+		if keys.Available() > 0 {
+			rateLimitRetries++
+			continue
 		}
 		wait := keys.RetryAfter()
 		if wait <= 0 && httpErr.RetryAfter > 0 {
@@ -809,21 +929,49 @@ func waitForRetry(ctx context.Context, wait time.Duration) bool {
 	}
 }
 
+// rateLimitCooldown resolves the per-key cooldown for a 429 response from the
+// standard Retry-After header, optional alternate headers, response envelope
+// RetryAfter, DefaultCooldown, or the 60s fallback.
+func rateLimitCooldown(opts DoOptions, header http.Header, responseErr *HTTPError) time.Duration {
+	cooldown := parseRetryAfter(header.Get("Retry-After"), 0)
+	if cooldown <= 0 && opts.RetryAfterHeader != "" {
+		cooldown = parseRateLimitReset(header.Get(opts.RetryAfterHeader))
+	}
+	if cooldown <= 0 && opts.RetryAfterUnixHeader != "" {
+		cooldown = parseRateLimitResetUnix(header.Get(opts.RetryAfterUnixHeader))
+	}
+	if cooldown <= 0 && responseErr != nil && responseErr.RetryAfter > 0 {
+		cooldown = min(responseErr.RetryAfter, maxCooldown)
+	}
+	if cooldown <= 0 {
+		cooldown = opts.DefaultCooldown
+	}
+	if cooldown <= 0 {
+		cooldown = defaultRateLimitCooldown
+	}
+	return cooldown
+}
+
 func parseRateLimitReset(value string) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
 	}
 	first := strings.TrimSpace(strings.SplitN(value, ",", 2)[0])
-	seconds, err := strconv.Atoi(first)
-	if err != nil || seconds <= 0 {
+	seconds, err := strconv.ParseInt(first, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(first, "-") {
+			return maxCooldown
+		}
 		return 0
 	}
-	d := time.Duration(seconds) * time.Second
-	if d > maxCooldown {
+	if seconds <= 0 {
+		return 0
+	}
+	if seconds >= int64(maxCooldown/time.Second) {
 		return maxCooldown
 	}
-	return d
+	return time.Duration(seconds) * time.Second
 }
 
 func parseRateLimitResetUnix(value string) time.Duration {
@@ -833,12 +981,23 @@ func parseRateLimitResetUnix(value string) time.Duration {
 	}
 	first := strings.TrimSpace(strings.SplitN(value, ",", 2)[0])
 	raw, err := strconv.ParseInt(first, 10, 64)
-	if err != nil || raw <= 0 {
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(first, "-") {
+			return maxCooldown
+		}
+		return 0
+	}
+	if raw <= 0 {
 		return 0
 	}
 	var d time.Duration
 	if raw >= 1_000_000_000 {
+		if raw > time.Now().Unix()+int64(maxCooldown/time.Second) {
+			return maxCooldown
+		}
 		d = time.Until(time.Unix(raw, 0))
+	} else if raw >= int64(maxCooldown/time.Second) {
+		return maxCooldown
 	} else {
 		d = time.Duration(raw) * time.Second
 	}
@@ -856,11 +1015,16 @@ func parseRetryAfter(value string, fallback time.Duration) time.Duration {
 	if value == "" {
 		return fallback
 	}
-	if seconds, err := strconv.Atoi(value); err == nil {
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
 		if seconds <= 0 {
 			return fallback
 		}
-		return min(time.Duration(seconds)*time.Second, maxCooldown)
+		if seconds >= int64(maxCooldown/time.Second) {
+			return maxCooldown
+		}
+		return time.Duration(seconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(value, "-") {
+		return maxCooldown
 	}
 	if t, err := http.ParseTime(value); err == nil {
 		d := time.Until(t)
@@ -874,11 +1038,14 @@ func parseRetryAfter(value string, fallback time.Duration) time.Duration {
 
 func bodySnippet(body []byte, secret string) string {
 	s := strings.TrimSpace(string(body))
+	if text := extractErrorText(s); text != "" {
+		s = text
+	}
 	if secret != "" {
 		s = strings.ReplaceAll(s, secret, "[redacted]")
 	}
-	if len(s) > maxErrorBodyLen {
-		s = s[:maxErrorBodyLen] + "..."
+	if truncated, cut := Truncate(s, maxErrorBodyLen); cut {
+		s = truncated + "..."
 	}
 	return s
 }

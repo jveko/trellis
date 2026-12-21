@@ -317,7 +317,5 @@ func isTrackingKey(key string) bool {
 		strings.EqualFold(key, "mc_cid") ||
 		strings.EqualFold(key, "mc_eid") ||
 		strings.EqualFold(key, "igshid") ||
-		strings.EqualFold(key, "ref") ||
-		strings.EqualFold(key, "ref_src") ||
-		strings.EqualFold(key, "ref_url")
+		strings.EqualFold(key, "ref_src")
 }

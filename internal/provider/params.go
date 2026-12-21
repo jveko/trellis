@@ -76,40 +76,26 @@ var countryCodesByName = func() map[string]string {
 	return out
 }()
 
-// CountryCode returns the uppercase ISO 3166-1 alpha-2 code for a country
-// code or common country name, or "" when unknown.
+// CountryCode returns the uppercase ASCII two-letter code for a country code
+// or common country name, or "" when unknown. Any two ASCII letters are
+// accepted and uppercased; the "UK" alias maps to "GB".
 func CountryCode(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if len(s) == 2 {
+	if len(s) == 2 && isASCIILetter(s[0]) && isASCIILetter(s[1]) {
 		code := strings.ToUpper(s)
 		if code == "UK" {
 			code = "GB"
 		}
-		if _, ok := isoCountryNames[code]; ok {
-			return code
-		}
-		return ""
+		return code
 	}
 	return countryCodesByName[strings.ToLower(s)]
 }
 
-// CountryName returns the lowercase full country name accepted by providers
-// such as Tavily, or "" when unknown.
-func CountryName(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if code := CountryCode(s); code != "" {
-		return isoCountryNames[code]
-	}
-	if len(s) > 2 {
-		return strings.ToLower(s)
-	}
-	return ""
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 // ValidDate returns raw when it is a valid YYYY-MM-DD date, else "".

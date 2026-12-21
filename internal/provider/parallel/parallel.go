@@ -23,11 +23,16 @@ const (
 	defaultMaxChars     = 8000
 	excerptMaxChars     = 2000
 	maxQueryChars       = 200
+	maxQueryWords       = 6
 	maxObjectiveChars   = 5000
 	includeContentChars = 50000
 	maxDomainEntries    = 200
+	minFetchMaxAgeSecs  = 600
 	searchMaxAttempts   = 3
 	extractMaxAttempts  = 2
+	// defaultMode avoids Parallel's expensive upstream default ("advanced")
+	// when no SearchDepth is provided, favoring latency and cost balance.
+	defaultMode = "fast"
 )
 
 // Config configures a Parallel provider.
@@ -95,6 +100,7 @@ type searchAdvancedSettings struct {
 	MaxResults   int                 `json:"max_results"`
 	Location     string              `json:"location,omitempty"`
 	SourcePolicy *searchSourcePolicy `json:"source_policy,omitempty"`
+	FetchPolicy  *fetchPolicy        `json:"fetch_policy,omitempty"`
 }
 
 type searchSourcePolicy struct {
@@ -130,15 +136,26 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	} else if maxResults > maxSearchResults {
 		maxResults = maxSearchResults
 	}
+	compactQuery := compactSearchQuery(q.Query)
+	policy := buildSourcePolicy(q)
+	mode := mapMode(q.SearchDepth)
+	// Parallel's turbo mode does not support path-prefix domain filters.
+	// Downgrade to fast so the configured include/exclude paths are honored.
+	if mode == "turbo" && sourcePolicyHasPathPrefixes(policy) {
+		mode = "fast"
+	}
 	payload := searchRequest{
-		SearchQueries: []string{truncateRunes(q.Query, maxQueryChars)},
-		Objective:     truncateRunes(q.Query, maxObjectiveChars),
-		Mode:          mapMode(q.SearchDepth),
+		SearchQueries: []string{compactQuery},
+		Objective:     searchObjective(q.Query, compactQuery),
+		Mode:          mode,
 		AdvancedSettings: searchAdvancedSettings{
 			MaxResults:   maxResults,
-			Location:     strings.ToLower(provider.CountryCode(q.Country)),
-			SourcePolicy: buildSourcePolicy(q),
+			Location:     parallelLocation(q.Country),
+			SourcePolicy: policy,
 		},
+	}
+	if q.ForceFresh {
+		payload.AdvancedSettings.FetchPolicy = forceFreshFetchPolicy()
 	}
 	if q.IncludeContent {
 		payload.MaxCharsTotal = includeContentChars
@@ -152,6 +169,7 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		MaxAttempts:       searchMaxAttempts,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		RateLimitTerminal: parallelTerminal,
 		DefaultCooldown:   time.Second,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/search", bytes.NewReader(body))
@@ -197,23 +215,13 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 }
 
 func buildSourcePolicy(q provider.SearchQuery) *searchSourcePolicy {
-	var include, exclude []string
-	remaining := maxDomainEntries
-	if len(q.IncludeDomains) > 0 && remaining > 0 {
-		take := len(q.IncludeDomains)
-		if take > remaining {
-			take = remaining
-		}
-		include = append([]string(nil), q.IncludeDomains[:take]...)
-		remaining -= take
+	include := normalizeDomains(q.IncludeDomains)
+	exclude := normalizeDomains(q.ExcludeDomains)
+	if len(exclude) > maxDomainEntries {
+		exclude = exclude[:maxDomainEntries]
 	}
-	if len(q.ExcludeDomains) > 0 && remaining > 0 {
-		take := len(q.ExcludeDomains)
-		if take > remaining {
-			take = remaining
-		}
-		exclude = append([]string(nil), q.ExcludeDomains[:take]...)
-	}
+	include = removeOverlappingDomains(include, exclude)
+	include, exclude = capSourceDomains(include, exclude, maxDomainEntries)
 	afterDate := provider.ValidDate(q.FromDate)
 	if len(include) == 0 && len(exclude) == 0 && afterDate == "" {
 		return nil
@@ -225,6 +233,312 @@ func buildSourcePolicy(q provider.SearchQuery) *searchSourcePolicy {
 	}
 }
 
+func sourcePolicyHasPathPrefixes(policy *searchSourcePolicy) bool {
+	if policy == nil {
+		return false
+	}
+	for _, domain := range policy.IncludeDomains {
+		if strings.ContainsRune(domain, '/') {
+			return true
+		}
+	}
+	for _, domain := range policy.ExcludeDomains {
+		if strings.ContainsRune(domain, '/') {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeDomains trims entries, strips http(s) schemes, lowercases the host,
+// and removes duplicates while preserving input order and documented
+// domain/path prefix and wildcard syntax.
+func normalizeDomains(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		domain := normalizeDomain(raw)
+		if domain == "" {
+			continue
+		}
+		if _, dup := seen[domain]; dup {
+			continue
+		}
+		seen[domain] = struct{}{}
+		out = append(out, domain)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// normalizeDomain normalizes scheme, host case, a host port, surrounding
+// whitespace, query/fragment suffixes, trailing slashes, and dot path
+// segments. Path prefixes and their case (case-sensitive upstream), subdomain
+// wildcards (*.example.com), and leading-dot domain extensions are preserved
+// for Parallel's source policy matcher.
+func normalizeDomain(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "//") {
+		s = s[2:]
+	} else if i := strings.Index(s, "://"); i > 0 {
+		scheme := s[:i]
+		if strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https") {
+			s = s[i+3:]
+		}
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	host, path := s, ""
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		host, path = s[:i], s[i:]
+	}
+	host = trimDomainPort(host)
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if !validParallelDomain(host) {
+		return ""
+	}
+	return host + normalizeParallelPath(path)
+}
+
+// normalizeParallelPath canonicalizes a path prefix without touching its
+// case: empty and "." segments are dropped, ".." segments are resolved, and
+// trailing slashes are removed. Wildcard pattern segments (for example "/*"
+// or "/docs/*") are preserved verbatim.
+func normalizeParallelPath(path string) string {
+	if path == "" || path == "/" {
+		return ""
+	}
+	out := make([]string, 0, strings.Count(path, "/"))
+	for _, segment := range strings.Split(path, "/") {
+		switch segment {
+		case "", ".":
+			continue
+		case "..":
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+		default:
+			out = append(out, segment)
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return "/" + strings.Join(out, "/")
+}
+
+func trimDomainPort(host string) string {
+	i := strings.LastIndexByte(host, ':')
+	if i < 0 {
+		return host
+	}
+	port := host[i+1:]
+	if port == "" {
+		return host
+	}
+	for j := range len(port) {
+		if port[j] < '0' || port[j] > '9' {
+			return host
+		}
+	}
+	return host[:i]
+}
+
+func validParallelDomain(host string) bool {
+	switch {
+	case host == "" || len(host) > 253:
+		return false
+	case strings.HasPrefix(host, "*."):
+		host = host[2:]
+	case strings.HasPrefix(host, "."):
+		host = host[1:]
+	}
+	if host == "" {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// removeOverlappingDomains drops normalized include domains that also appear
+// in the exclude list so exclude-wins semantics reach Parallel explicitly and
+// overlapping entries never consume cap capacity.
+func removeOverlappingDomains(include, exclude []string) []string {
+	if len(include) == 0 || len(exclude) == 0 {
+		return include
+	}
+	blocked := make(map[string]struct{}, len(exclude))
+	for _, domain := range exclude {
+		blocked[domain] = struct{}{}
+	}
+	out := include[:0]
+	for _, domain := range include {
+		if _, skip := blocked[domain]; !skip {
+			out = append(out, domain)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// capSourceDomains keeps the combined include+exclude count within limit,
+// giving excludes priority so a long exclude list is never silently reduced to
+// make room for includes. Excludes keep input order; includes fill the
+// remaining capacity in input order.
+func capSourceDomains(include, exclude []string, limit int) ([]string, []string) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	if len(include)+len(exclude) <= limit {
+		return include, exclude
+	}
+	if len(exclude) >= limit {
+		return nil, exclude[:limit]
+	}
+	excTake := len(exclude)
+	incTake := min(len(include), limit-excTake)
+	var incOut, excOut []string
+	if incTake > 0 {
+		incOut = include[:incTake]
+	}
+	if excTake > 0 {
+		excOut = exclude[:excTake]
+	}
+	return incOut, excOut
+}
+
+// parallelLocations is Parallel's documented 37-country set for
+// advanced_settings.location.
+var parallelLocations = map[string]struct{}{
+	"ar": {}, "au": {}, "at": {}, "be": {}, "br": {}, "ca": {}, "cl": {}, "cn": {},
+	"dk": {}, "fi": {}, "fr": {}, "de": {}, "gr": {}, "hk": {}, "in": {}, "id": {},
+	"it": {}, "jp": {}, "my": {}, "mx": {}, "nl": {}, "nz": {}, "no": {}, "ph": {},
+	"pl": {}, "pt": {}, "ru": {}, "sa": {}, "za": {}, "kr": {}, "es": {}, "se": {},
+	"ch": {}, "tw": {}, "tr": {}, "gb": {}, "us": {},
+}
+
+func parallelLocation(raw string) string {
+	code := strings.ToLower(provider.CountryCode(raw))
+	if _, ok := parallelLocations[code]; !ok {
+		return ""
+	}
+	return code
+}
+
+var compactStopWords = map[string]struct{}{
+	"a": {}, "an": {}, "and": {}, "are": {}, "as": {}, "at": {}, "be": {}, "been": {},
+	"but": {}, "by": {}, "can": {}, "could": {}, "did": {}, "do": {}, "does": {}, "for": {},
+	"from": {}, "had": {}, "has": {}, "have": {}, "how": {}, "if": {}, "in": {}, "into": {},
+	"is": {}, "it": {}, "may": {}, "might": {}, "must": {}, "no": {}, "not": {}, "of": {},
+	"on": {}, "or": {}, "over": {}, "per": {}, "shall": {}, "should": {}, "so": {}, "than": {},
+	"that": {}, "the": {}, "then": {}, "these": {}, "this": {}, "those": {}, "to": {}, "under": {},
+	"via": {}, "was": {}, "were": {}, "what": {}, "when": {}, "where": {}, "which": {}, "who": {},
+	"whom": {}, "why": {}, "will": {}, "with": {}, "would": {},
+}
+
+// compactSearchQuery turns a full natural-language request into the short
+// keyword query Parallel expects in search_queries (<=200 runes, up to
+// maxQueryWords words). Short keyword inputs pass through unchanged.
+func compactSearchQuery(raw string) string {
+	text := strings.Join(strings.Fields(raw), " ")
+	if text == "" {
+		return ""
+	}
+	words := strings.Fields(text)
+	if len(words) <= maxQueryWords && !exceedsRunes(text, maxQueryChars) {
+		return text
+	}
+	picked := make([]string, 0, maxQueryWords)
+	for _, word := range words {
+		cleaned := cleanQueryWord(word)
+		if cleaned == "" {
+			continue
+		}
+		if _, stop := compactStopWords[strings.ToLower(cleaned)]; stop {
+			continue
+		}
+		picked = append(picked, cleaned)
+		if len(picked) == maxQueryWords {
+			break
+		}
+	}
+	if len(picked) == 0 {
+		fallback := make([]string, 0, maxQueryWords)
+		for _, word := range words {
+			cleaned := cleanQueryWord(word)
+			if cleaned == "" {
+				continue
+			}
+			fallback = append(fallback, cleaned)
+			if len(fallback) == maxQueryWords {
+				break
+			}
+		}
+		if len(fallback) > 0 {
+			return truncateRunes(strings.Join(fallback, " "), maxQueryChars)
+		}
+		return truncateRunes(text, maxQueryChars)
+	}
+	return truncateRunes(strings.Join(picked, " "), maxQueryChars)
+}
+
+func cleanQueryWord(word string) string {
+	return strings.Trim(word, ".,;:!?\"'()[]{}")
+}
+
+// searchObjective returns a goal-style objective distinct from the compact
+// keyword query. When the trimmed original is already the same short keyword
+// query (ignoring whitespace differences), it is omitted so the API never
+// receives duplicate strings.
+func searchObjective(raw, compact string) string {
+	objective := truncateRunes(strings.TrimSpace(raw), maxObjectiveChars)
+	if objective == "" {
+		return ""
+	}
+	if normalized := strings.Join(strings.Fields(objective), " "); normalized == compact {
+		return ""
+	}
+	return objective
+}
+
+func exceedsRunes(s string, maxChars int) bool {
+	if maxChars <= 0 {
+		return s != ""
+	}
+	count := 0
+	for range s {
+		if count == maxChars {
+			return true
+		}
+		count++
+	}
+	return false
+}
+
+// mapMode maps Trellis search depths to Parallel modes. Empty and unrecognized
+// depths default to "fast" because an omitted mode makes Parallel use its
+// expensive "advanced" default.
 func mapMode(depth string) string {
 	switch d := strings.ToLower(strings.TrimSpace(depth)); {
 	case d == "turbo":
@@ -233,11 +547,17 @@ func mapMode(depth string) string {
 		return "fast"
 	case d == "basic":
 		return "basic"
-	case d == "advanced" || strings.HasPrefix(d, "deep-"):
+	case d == "advanced" || d == "deep" || strings.HasPrefix(d, "deep-"):
 		return "advanced"
 	default:
-		return ""
+		return defaultMode
 	}
+}
+
+// parallelTerminal treats 402 as terminal account credit exhaustion instead of
+// rotating or cooling down API keys.
+func parallelTerminal(status int, _ []byte) bool {
+	return status == http.StatusPaymentRequired
 }
 
 func truncateRunes(s string, maxChars int) string {
@@ -267,6 +587,15 @@ type fetchPolicy struct {
 	DisableCacheFallback bool `json:"disable_cache_fallback"`
 }
 
+// forceFreshFetchPolicy requests live page fetching at Parallel's minimum
+// cached-content age (600s) without falling back to stale cached content.
+func forceFreshFetchPolicy() *fetchPolicy {
+	return &fetchPolicy{
+		MaxAgeSeconds:        minFetchMaxAgeSecs,
+		DisableCacheFallback: true,
+	}
+}
+
 type extractAdvancedSettings struct {
 	ExcerptSettings excerptSettings     `json:"excerpt_settings"`
 	FullContent     fullContentSettings `json:"full_content"`
@@ -275,6 +604,7 @@ type extractAdvancedSettings struct {
 
 type extractRequest struct {
 	URLs             []string                `json:"urls"`
+	Objective        string                  `json:"objective,omitempty"`
 	AdvancedSettings extractAdvancedSettings `json:"advanced_settings"`
 }
 
@@ -291,6 +621,7 @@ type extractResponse struct {
 
 type extractResultItem struct {
 	URL         string   `json:"url"`
+	FinalURL    string   `json:"final_url"`
 	Title       string   `json:"title"`
 	PublishDate string   `json:"publish_date"`
 	Excerpts    []string `json:"excerpts"`
@@ -304,7 +635,9 @@ type extractError struct {
 	Content        string `json:"content"`
 }
 
-// Extract fetches readable content for one URL from Parallel.
+// Extract fetches readable content for one URL from Parallel. Parallel returns
+// its own full_content/excerpts without a caller-selectable format; the
+// registry advertises markdown only and Extract intentionally ignores Formats.
 func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
 	maxChars := q.MaxChars
 	if maxChars <= 0 {
@@ -315,26 +648,32 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		FullContent:     fullContentSettings{MaxCharsPerResult: maxChars},
 	}
 	if q.ForceFresh {
-		advanced.FetchPolicy = &fetchPolicy{
-			MaxAgeSeconds:        600,
-			DisableCacheFallback: true,
-		}
+		advanced.FetchPolicy = forceFreshFetchPolicy()
 	}
-	body, err := json.Marshal(extractRequest{
+	payload := extractRequest{
 		URLs:             []string{q.URL},
 		AdvancedSettings: advanced,
-	})
+	}
+	if objective := truncateRunes(strings.TrimSpace(q.Query), maxObjectiveChars); objective != "" {
+		payload.Objective = objective
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return provider.ExtractResult{}, fmt.Errorf("parallel: encode request: %w", err)
 	}
-	var resp extractResponse
+	var (
+		resp    extractResponse
+		usedKey string
+	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		MaxAttempts:       extractMaxAttempts,
 		StopOnTimeout:     true,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		RateLimitTerminal: parallelTerminal,
 		DefaultCooldown:   time.Second,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
+		usedKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/extract", bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -373,7 +712,7 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 			if msg == "" {
 				msg = "empty content"
 			}
-			return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: msg}
+			return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: provider.RedactKey(msg, usedKey)}
 		}
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}
 	}
@@ -381,7 +720,9 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	resultURL := q.URL
 	title := ""
 	if chosen != nil {
-		if chosen.URL != "" {
+		if finalURL := strings.TrimSpace(chosen.FinalURL); finalURL != "" {
+			resultURL = finalURL
+		} else if chosen.URL != "" {
 			resultURL = chosen.URL
 		}
 		title = chosen.Title
@@ -395,7 +736,7 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		}
 	}
 	for _, terr := range resp.Errors {
-		if chosen != nil && terr.URL == resultURL {
+		if chosen != nil && (terr.URL == resultURL || terr.URL == chosen.URL) {
 			continue
 		}
 		msg := strings.TrimSpace(terr.Content)

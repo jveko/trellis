@@ -1,26 +1,49 @@
 package jina_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jveko/trellis/internal/health"
 	"github.com/jveko/trellis/internal/keypool"
 	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/provider/jina"
 )
 
+const maxTestResponseBytes = 8 << 20
+
+type jinaRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f jinaRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type jinaCancelBody struct{ cancel context.CancelFunc }
+
+func (b jinaCancelBody) Read([]byte) (int, error) {
+	b.cancel()
+	return 0, context.Canceled
+}
+func (b jinaCancelBody) Close() error { return nil }
+
+func TestMain(m *testing.M) {
+	provider.DisablePacing()
+	code := m.Run()
+	provider.EnablePacing()
+	os.Exit(code)
+}
+
 type extractRequestBody struct {
-	URL         string `json:"url"`
-	RespondWith string `json:"respondWith"`
+	URL string `json:"url"`
 }
 
 type capturedRequest struct {
@@ -29,6 +52,7 @@ type capturedRequest struct {
 	requestURI string
 	header     http.Header
 	body       extractRequestBody
+	rawBody    string
 }
 
 type requestLog struct {
@@ -85,6 +109,7 @@ func newCaptureServer(t *testing.T, response string) (*httptest.Server, func() c
 			requestURI: r.RequestURI,
 			header:     r.Header.Clone(),
 			body:       body,
+			rawBody:    string(data),
 		}
 		has = true
 		mu.Unlock()
@@ -198,8 +223,11 @@ func TestExtractRequestShape(t *testing.T) {
 		if got.path != "/" || got.requestURI != "/" {
 			t.Fatalf("path = %q request URI = %q, want / (no double slash)", got.path, got.requestURI)
 		}
-		if got.body.URL != "https://example.com/page" || got.body.RespondWith != "content" {
-			t.Fatalf("body = %+v, want url and respondWith content", got.body)
+		if got.body.URL != "https://example.com/page" {
+			t.Fatalf("body = %+v, want url https://example.com/page", got.body)
+		}
+		if strings.Contains(got.rawBody, "respondWith") {
+			t.Fatalf("body = %q, want no redundant respondWith copy", got.rawBody)
 		}
 		if auth := got.header.Get("Authorization"); auth != "Bearer jina-key" {
 			t.Fatalf("Authorization = %q, want Bearer jina-key", auth)
@@ -228,9 +256,9 @@ func TestExtractRequestShape(t *testing.T) {
 			{name: "nil defaults to content", formats: nil, want: "content"},
 			{name: "empty defaults to content", formats: []string{}, want: "content"},
 			{name: "content", formats: []string{"content"}, want: "content"},
-			{name: "markdown", formats: []string{"markdown"}, want: "markdown"},
-			{name: "md alias", formats: []string{"md"}, want: "markdown"},
-			{name: "md alias normalized", formats: []string{" MD "}, want: "markdown"},
+			{name: "markdown maps to readability content", formats: []string{"markdown"}, want: "content"},
+			{name: "md alias maps to content", formats: []string{"md"}, want: "content"},
+			{name: "md alias normalized maps to content", formats: []string{" MD "}, want: "content"},
 			{name: "html", formats: []string{"html"}, want: "html"},
 			{name: "html normalized", formats: []string{" HTML "}, want: "html"},
 			{name: "text", formats: []string{"text"}, want: "text"},
@@ -247,8 +275,8 @@ func TestExtractRequestShape(t *testing.T) {
 					t.Fatalf("Extract() error = %v", err)
 				}
 				got := captured()
-				if got.body.RespondWith != tc.want {
-					t.Fatalf("body respondWith = %q, want %q", got.body.RespondWith, tc.want)
+				if strings.Contains(got.rawBody, "respondWith") {
+					t.Fatalf("body = %q, want no redundant respondWith copy", got.rawBody)
 				}
 				if got.header.Get("X-Respond-With") != tc.want {
 					t.Fatalf("X-Respond-With = %q, want %q", got.header.Get("X-Respond-With"), tc.want)
@@ -453,6 +481,36 @@ func TestExtractResponseMapping(t *testing.T) {
 				name:    "explicit content format does not fall back to text",
 				formats: []string{"content"},
 				data:    `{"content":"","text":"plain body"}`,
+				wantErr: true,
+			},
+			{
+				name:    "html mode uses data.html when content empty",
+				formats: []string{"html"},
+				data:    `{"content":"","html":"<p>markup</p>"}`,
+				want:    "<p>markup</p>",
+			},
+			{
+				name:    "html mode uses data.html when content whitespace",
+				formats: []string{"html"},
+				data:    `{"content":"  \n","html":"<div>markup</div>"}`,
+				want:    "<div>markup</div>",
+			},
+			{
+				name:    "html mode prefers content when present",
+				formats: []string{"html"},
+				data:    `{"content":"rich body","html":"<p>markup</p>"}`,
+				want:    "rich body",
+			},
+			{
+				name:    "content mode does not fall back to html",
+				formats: nil,
+				data:    `{"content":"","html":"<p>markup</p>"}`,
+				wantErr: true,
+			},
+			{
+				name:    "text mode does not fall back to html",
+				formats: []string{"text"},
+				data:    `{"content":"","text":"","html":"<p>markup</p>"}`,
 				wantErr: true,
 			},
 		}
@@ -873,8 +931,8 @@ func TestExtractHTTPErrorHandling(t *testing.T) {
 				if got := log.count(); got != 2 {
 					t.Fatalf("requests = %d, want 2", got)
 				}
-				if got := p.AvailableKeys(); got != 0 {
-					t.Fatalf("AvailableKeys() = %d, want 0 after both keys fail", got)
+				if got := p.AvailableKeys(); got != 2 {
+					t.Fatalf("AvailableKeys() = %d, want 2 (5xx does not strike keys)", got)
 				}
 			})
 		}
@@ -987,6 +1045,17 @@ func TestKeylessRateLimitRetryAfter(t *testing.T) {
 			wantRetryAfter: time.Second,
 		},
 		{
+			name:           "huge Retry-After header clamps",
+			retryAfter:     "99999999999999999999999999",
+			body:           "slow down",
+			wantRetryAfter: 10 * time.Minute,
+		},
+		{
+			name:           "huge JSON retryAfter clamps",
+			body:           `{"retryAfter":1e300}`,
+			wantRetryAfter: 10 * time.Minute,
+		},
+		{
 			name:           "Retry-After header wins over body",
 			retryAfter:     "1",
 			body:           `{"retryAfter":9}`,
@@ -1038,6 +1107,122 @@ func TestKeylessRateLimitRetryAfter(t *testing.T) {
 	}
 }
 
+func TestKeyless429CooldownDoesNotOpenBreaker(t *testing.T) {
+	t.Parallel()
+	var log requestLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "slow down")
+	}))
+	defer srv.Close()
+	p := jina.New(jina.Config{Keyless: true, BaseURL: srv.URL, Client: srv.Client()})
+	for i := range 6 {
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("call %d error = %v, want *provider.HTTPError", i+1, err)
+		}
+		if httpErr.Provider != "jina" || httpErr.Status != http.StatusTooManyRequests ||
+			!httpErr.Retryable || httpErr.RetryAfter <= 0 || httpErr.RetryAfter > time.Second {
+			t.Fatalf("call %d HTTPError = %+v, want retryable jina 429 with RetryAfter in (0, 1s]", i+1, *httpErr)
+		}
+		if !errors.Is(err, provider.ErrRateLimited) {
+			t.Fatalf("call %d errors.Is(ErrRateLimited) = false", i+1)
+		}
+		if got := p.CircuitState(); got != "closed" {
+			t.Fatalf("call %d CircuitState() = %q, want closed", i+1, got)
+		}
+	}
+	if got := log.count(); got != 1 {
+		t.Fatalf("requests = %d, want 1 (subsequent calls must honor keyless cooldown)", got)
+	}
+}
+
+func TestKeylessRetryAfterDateFormats(t *testing.T) {
+	t.Parallel()
+
+	t.Run("RFC3339 retryAfterDate in body", func(t *testing.T) {
+		t.Parallel()
+		var log requestLog
+		date := time.Now().Add(2 * time.Second).UTC().Format(time.RFC3339Nano)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			log.add(r)
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"retryAfterDate":"`+date+`"}`)
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{Keyless: true, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if !httpErr.Retryable || httpErr.RetryAfter <= 0 || httpErr.RetryAfter > 2*time.Second {
+			t.Fatalf("HTTPError = %+v, want RetryAfter in (0, 2s] from retryAfterDate", *httpErr)
+		}
+	})
+
+	t.Run("nested RFC3339 retryAfterDate in data", func(t *testing.T) {
+		t.Parallel()
+		date := time.Now().Add(3 * time.Second).UTC().Format(time.RFC3339Nano)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"data":{"retryAfterDate":"`+date+`"}}`)
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{Keyless: true, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if !httpErr.Retryable || httpErr.RetryAfter <= time.Second || httpErr.RetryAfter > 3*time.Second {
+			t.Fatalf("HTTPError = %+v, want RetryAfter in (1s, 3s] from nested retryAfterDate", *httpErr)
+		}
+	})
+
+	t.Run("HTTP Retry-After date header", func(t *testing.T) {
+		t.Parallel()
+		date := time.Now().Add(5 * time.Second).UTC().Format(http.TimeFormat)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", date)
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, "slow down")
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{Keyless: true, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if !httpErr.Retryable || httpErr.RetryAfter <= 3*time.Second || httpErr.RetryAfter > 5*time.Second {
+			t.Fatalf("HTTPError = %+v, want RetryAfter in (3s, 5s] from HTTP date header", *httpErr)
+		}
+	})
+
+	t.Run("past retryAfterDate falls back to 5s", func(t *testing.T) {
+		t.Parallel()
+		date := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"retryAfterDate":"`+date+`"}`)
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{Keyless: true, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.RetryAfter != 5*time.Second {
+			t.Fatalf("RetryAfter = %v, want 5s fallback", httpErr.RetryAfter)
+		}
+	})
+}
+
 func TestKeylessCircuitOpensAfterRepeatedFailures(t *testing.T) {
 	t.Parallel()
 	var log requestLog
@@ -1068,4 +1253,459 @@ func TestKeylessCircuitOpensAfterRepeatedFailures(t *testing.T) {
 	if got := log.count(); got != requestsBefore {
 		t.Fatalf("requests after open circuit = %d, want %d", got, requestsBefore)
 	}
+}
+
+func TestHTTP200EnvelopeErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("keyed envelope 429 rotates to second key", func(t *testing.T) {
+		t.Parallel()
+		var log requestLog
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if log.add(r) == 1 {
+				writeJSON(w, `{"code":429,"message":"slow down","retryAfter":2}`)
+				return
+			}
+			writeJSON(w, `{"code":200,"status":20000,"data":{"content":"recovered"}}`)
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{APIKeys: []string{"first", "second"}, BaseURL: srv.URL, Client: srv.Client()})
+		out, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if out.Content != "recovered" {
+			t.Fatalf("Content = %q, want recovered", out.Content)
+		}
+		want := []string{"Bearer first", "Bearer second"}
+		if got := log.authorizations(); !slices.Equal(got, want) {
+			t.Fatalf("Authorization sequence = %v, want %v", got, want)
+		}
+		if got := p.AvailableKeys(); got != 1 {
+			t.Fatalf("AvailableKeys() = %d, want 1 (first key exhausted by envelope 429)", got)
+		}
+		if got := p.CircuitState(); got != "closed" {
+			t.Fatalf("CircuitState() = %q, want closed (429 is neutral for breaker)", got)
+		}
+	})
+
+	t.Run("keyed envelope 429 parses retryAfter hint and sets cooldown", func(t *testing.T) {
+		t.Parallel()
+		var log requestLog
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			log.add(r)
+			writeJSON(w, `{"code":429,"message":"slow down","retryAfter":7}`)
+		}))
+		defer srv.Close()
+		pool := keypool.New([]string{"only"})
+		p := jina.New(jina.Config{Keys: pool, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable || httpErr.RetryAfter != 7*time.Second {
+			t.Fatalf("HTTPError = %+v, want retryable 429 with RetryAfter 7s", *httpErr)
+		}
+		if got := log.count(); got != 1 {
+			t.Fatalf("requests = %d, want 1", got)
+		}
+		if got := pool.Failures(0); got != 0 {
+			t.Fatalf("Failures(0) = %d, want 0 (429 must not strike key)", got)
+		}
+		if wait := pool.RetryAfter(); wait <= 0 || wait > 7*time.Second {
+			t.Fatalf("RetryAfter() = %v, want in (0, 7s]", wait)
+		}
+	})
+
+	t.Run("keyed envelope 500 rotates to second key", func(t *testing.T) {
+		t.Parallel()
+		var log requestLog
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if log.add(r) == 1 {
+				writeJSON(w, `{"code":500,"message":"boom"}`)
+				return
+			}
+			writeJSON(w, `{"code":200,"status":20000,"data":{"content":"recovered"}}`)
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{APIKeys: []string{"first", "second"}, BaseURL: srv.URL, Client: srv.Client()})
+		out, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if out.Content != "recovered" {
+			t.Fatalf("Content = %q, want recovered", out.Content)
+		}
+		if got := log.authorizations(); !slices.Equal(got, []string{"Bearer first", "Bearer second"}) {
+			t.Fatalf("Authorization sequence = %v, want [Bearer first Bearer second]", got)
+		}
+		if got := p.AvailableKeys(); got != 2 {
+			t.Fatalf("AvailableKeys() = %d, want 2 (500 must not strike keys)", got)
+		}
+	})
+
+	t.Run("keyed envelope 500 counts on breaker and does not strike keys", func(t *testing.T) {
+		t.Parallel()
+		var requests int
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			requests++
+			mu.Unlock()
+			writeJSON(w, `{"code":500,"message":"boom"}`)
+		}))
+		defer srv.Close()
+		pool := keypool.New([]string{"only"})
+		p := jina.New(jina.Config{Keys: pool, BaseURL: srv.URL, Client: srv.Client()})
+		for i := range 5 {
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.Status != http.StatusInternalServerError || !httpErr.Retryable {
+				t.Fatalf("call %d error = %v, want retryable jina envelope 500", i+1, err)
+			}
+		}
+		if got := p.CircuitState(); got != "open" {
+			t.Fatalf("CircuitState() = %q, want open after 5 envelope 500 failures", got)
+		}
+		if got := pool.Failures(0); got != 0 {
+			t.Fatalf("Failures(0) = %d, want 0 (5xx must not strike keys)", got)
+		}
+		mu.Lock()
+		before := requests
+		mu.Unlock()
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.Status != http.StatusServiceUnavailable || !httpErr.Retryable {
+			t.Fatalf("open-circuit error = %v, want retryable jina 503", err)
+		}
+		mu.Lock()
+		after := requests
+		mu.Unlock()
+		if after != before {
+			t.Fatalf("requests after open circuit = %d, want %d", after, before)
+		}
+	})
+
+	t.Run("keyless envelope 429 sets cooldown and parses retry hint", func(t *testing.T) {
+		t.Parallel()
+		var log requestLog
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			log.add(r)
+			writeJSON(w, `{"code":429,"message":"slow down","retryAfter":2}`)
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{Keyless: true, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable || httpErr.RetryAfter != 2*time.Second {
+			t.Fatalf("HTTPError = %+v, want retryable keyless 429 with RetryAfter 2s", *httpErr)
+		}
+		if got := log.count(); got != 1 {
+			t.Fatalf("requests = %d, want 1", got)
+		}
+		start := time.Now()
+		_, err = p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		if errors.As(err, &httpErr) == false {
+			t.Fatalf("second error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable || httpErr.RetryAfter <= 0 {
+			t.Fatalf("second HTTPError = %+v, want keyless cooldown 429 with RetryAfter", *httpErr)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("second call took %v, want immediate cooldown error", elapsed)
+		}
+		if got := log.count(); got != 1 {
+			t.Fatalf("requests after cooldown = %d, want 1 (cooldown blocks request)", got)
+		}
+		if got := p.CircuitState(); got != "closed" {
+			t.Fatalf("CircuitState() = %q, want closed (429 is neutral)", got)
+		}
+	})
+
+	t.Run("keyless envelope 500 records breaker failures", func(t *testing.T) {
+		t.Parallel()
+		var log requestLog
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			log.add(r)
+			writeJSON(w, `{"code":500,"message":"boom"}`)
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{Keyless: true, BaseURL: srv.URL, Client: srv.Client()})
+		for i := range 5 {
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.Status != http.StatusInternalServerError || !httpErr.Retryable {
+				t.Fatalf("call %d error = %v, want retryable keyless envelope 500", i+1, err)
+			}
+		}
+		if got := p.CircuitState(); got != "open" {
+			t.Fatalf("CircuitState() = %q, want open after 5 envelope 500 failures", got)
+		}
+		if got := log.count(); got != 5 {
+			t.Fatalf("requests = %d, want 5", got)
+		}
+	})
+
+	t.Run("keyless envelope 429 uses retryAfterDate and clamps huge retryAfter", func(t *testing.T) {
+		t.Parallel()
+		date := time.Now().Add(2 * time.Second).UTC().Format(time.RFC3339)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, `{"code":429,"message":"slow down","retryAfterDate":"`+date+`"}`)
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{Keyless: true, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.Status != http.StatusTooManyRequests {
+			t.Fatalf("error = %v, want keyless envelope 429", err)
+		}
+		if httpErr.RetryAfter <= time.Second || httpErr.RetryAfter > 3*time.Second {
+			t.Fatalf("RetryAfter = %v, want in (1s, 3s] from retryAfterDate", httpErr.RetryAfter)
+		}
+
+		hugeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, `{"code":429,"message":"slow down","retryAfter":1e300}`)
+		}))
+		defer hugeSrv.Close()
+		huge := jina.New(jina.Config{Keyless: true, BaseURL: hugeSrv.URL, Client: hugeSrv.Client()})
+		_, err = huge.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		if !errors.As(err, &httpErr) || httpErr.Status != http.StatusTooManyRequests {
+			t.Fatalf("error = %v, want keyless envelope 429", err)
+		}
+		if httpErr.RetryAfter != 10*time.Minute {
+			t.Fatalf("RetryAfter = %v, want clamp to 10m", httpErr.RetryAfter)
+		}
+	})
+}
+
+func TestKeylessCooldownRecheckedAfterPacingWait(t *testing.T) {
+	provider.EnablePacing()
+	provider.SetProviderPacingForTest("jina-keyless", 5, 1, 2)
+	t.Cleanup(func() {
+		provider.ResetProviderPacingForTest()
+		provider.DisablePacing()
+	})
+
+	var (
+		mu       sync.Mutex
+		requests int
+	)
+	firstArrived := make(chan struct{})
+	allowFirstResponse := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		n := requests
+		mu.Unlock()
+		if n == 1 {
+			close(firstArrived)
+			<-allowFirstResponse
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, "slow down")
+			return
+		}
+		writeJSON(w, `{"code":200,"status":20000,"data":{"content":"second request"}}`)
+	}))
+	defer srv.Close()
+
+	p := jina.New(jina.Config{Keyless: true, BaseURL: srv.URL, Client: srv.Client()})
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		firstErr <- err
+	}()
+	<-firstArrived
+
+	secondResult := make(chan error, 1)
+	go func() {
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		secondResult <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(allowFirstResponse)
+
+	if err := <-firstErr; err == nil {
+		t.Fatal("first Extract() error = nil, want rate limit")
+	}
+	err := <-secondResult
+	var httpErr *provider.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable {
+		t.Fatalf("second Extract() error = %v, want keyless cooldown 429", err)
+	}
+	mu.Lock()
+	gotRequests := requests
+	mu.Unlock()
+	if gotRequests != 1 {
+		t.Fatalf("server requests = %d, want 1 (queued waiter must observe keyless cooldown)", gotRequests)
+	}
+}
+
+func TestKeylessResponseSizeAndReadCancellation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("oversized 2xx releases half-open probe", func(t *testing.T) {
+		t.Parallel()
+		payload := make([]byte, maxTestResponseBytes+1)
+		client := &http.Client{Transport: jinaRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(bytes.NewReader(payload)),
+				Request:    req,
+			}, nil
+		})}
+		breaker := health.NewCircuitBreaker()
+		breaker.Restore(health.BreakerSnapshot{
+			State:               "open",
+			ConsecutiveFailures: 5,
+			OpenedAt:            time.Now().Add(-11 * time.Second),
+		})
+		p := jina.New(jina.Config{
+			Keyless: true,
+			BaseURL: "https://example.invalid",
+			Client:  client,
+			Breaker: breaker,
+		})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		if err == nil || err.Error() != "jina: response body exceeds 8388608 bytes" {
+			t.Fatalf("Extract() error = %v, want response body exceeds max bytes", err)
+		}
+		if got := p.CircuitState(); got != "half-open" {
+			t.Fatalf("CircuitState() = %q, want half-open (probe released, not recorded as success)", got)
+		}
+		if ok, _ := breaker.Allow(); !ok {
+			t.Fatal("Allow() after oversized response = false, want released half-open probe")
+		}
+	})
+
+	t.Run("oversized non-2xx is truncated instead of rejected", func(t *testing.T) {
+		t.Parallel()
+		payload := bytes.Repeat([]byte("x"), maxTestResponseBytes+1)
+		client := &http.Client{Transport: jinaRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(bytes.NewReader(payload)),
+				Request:    req,
+			}, nil
+		})}
+		p := jina.New(jina.Config{
+			Keyless: true,
+			BaseURL: "https://example.invalid",
+			Client:  client,
+		})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Status != http.StatusInternalServerError {
+			t.Fatalf("HTTPError = %+v, want status 500", *httpErr)
+		}
+		if strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("Extract() error = %q, want truncated non-2xx body not size rejection", err)
+		}
+		if len(httpErr.Body) != 243 || !strings.HasSuffix(httpErr.Body, "...") {
+			t.Fatalf("HTTPError body length = %d, want truncated snippet", len(httpErr.Body))
+		}
+	})
+
+	t.Run("canceled body read releases half-open probe", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		client := &http.Client{Transport: jinaRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       jinaCancelBody{cancel: cancel},
+				Request:    req,
+			}, nil
+		})}
+		breaker := health.NewCircuitBreaker()
+		breaker.Restore(health.BreakerSnapshot{
+			State:               "open",
+			ConsecutiveFailures: 5,
+			OpenedAt:            time.Now().Add(-11 * time.Second),
+		})
+		p := jina.New(jina.Config{
+			Keyless: true,
+			BaseURL: "https://example.invalid",
+			Client:  client,
+			Breaker: breaker,
+		})
+		_, err := p.Extract(ctx, provider.ExtractQuery{URL: "https://example.com/page"})
+		if !errors.Is(err, context.Canceled) || err.Error() != "jina: context canceled" {
+			t.Fatalf("Extract() error = %v, want wrapped context.Canceled", err)
+		}
+		if got := p.CircuitState(); got != "half-open" {
+			t.Fatalf("CircuitState() = %q, want half-open (probe released without failure)", got)
+		}
+		if ok, _ := breaker.Allow(); !ok {
+			t.Fatal("Allow() after canceled read = false, want released half-open probe")
+		}
+	})
+}
+
+func TestKeyedErrorsRedactActiveKey(t *testing.T) {
+	t.Parallel()
+	const key = "sk-jina-secret-key-123"
+
+	t.Run("envelope error body", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, `{"code":422,"readableMessage":"upstream echoed `+key+`","message":"ignored"}`)
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{
+			APIKeys: []string{key},
+			BaseURL: srv.URL,
+			Client:  srv.Client(),
+		})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Status != http.StatusUnprocessableEntity {
+			t.Fatalf("HTTPError = %+v, want status 422", *httpErr)
+		}
+		if strings.Contains(httpErr.Body, key) {
+			t.Fatalf("HTTPError body = %q, must not echo active key", httpErr.Body)
+		}
+		if httpErr.Body != "upstream echoed [redacted]" {
+			t.Fatalf("HTTPError body = %q, want redacted message", httpErr.Body)
+		}
+	})
+
+	t.Run("HTTP error body and request id metadata", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Request-ID", "req-"+key)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, "invalid credential "+key)
+		}))
+		defer srv.Close()
+		p := jina.New(jina.Config{
+			APIKeys: []string{key},
+			BaseURL: srv.URL,
+			Client:  srv.Client(),
+		})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+		}
+		if strings.Contains(httpErr.Body, key) || !strings.Contains(httpErr.Body, "[redacted]") {
+			t.Fatalf("HTTPError body = %q, want redacted key", httpErr.Body)
+		}
+		if strings.Contains(httpErr.RequestID, key) || !strings.Contains(httpErr.RequestID, "[redacted]") {
+			t.Fatalf("HTTPError request id = %q, want redacted key", httpErr.RequestID)
+		}
+	})
 }

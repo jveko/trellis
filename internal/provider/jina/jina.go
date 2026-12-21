@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jveko/trellis/internal/health"
@@ -48,6 +50,9 @@ type Provider struct {
 	keys    *keypool.Pool
 	breaker *health.CircuitBreaker
 	keyless bool
+
+	keylessCooldownMu    sync.Mutex
+	keylessCooldownUntil time.Time
 }
 
 // New builds a Jina Reader provider from cfg.
@@ -93,21 +98,22 @@ func (p *Provider) AvailableKeys() int { return p.keys.Available() }
 func (p *Provider) CircuitState() string { return p.breaker.State() }
 
 type extractRequest struct {
-	URL         string `json:"url"`
-	RespondWith string `json:"respondWith"`
+	URL string `json:"url"`
 }
 
 type extractData struct {
-	Title          string `json:"title"`
-	Description    string `json:"description"`
-	URL            string `json:"url"`
-	FinalURL       string `json:"finalUrl"`
-	Content        string `json:"content"`
-	Text           string `json:"text"`
-	HTML           string `json:"html"`
-	Warning        string `json:"warning"`
-	HTTPStatus     int    `json:"httpStatus"`
-	HTTPStatusText string `json:"httpStatusText"`
+	Title          string  `json:"title"`
+	Description    string  `json:"description"`
+	URL            string  `json:"url"`
+	FinalURL       string  `json:"finalUrl"`
+	Content        string  `json:"content"`
+	Text           string  `json:"text"`
+	HTML           string  `json:"html"`
+	Warning        string  `json:"warning"`
+	HTTPStatus     int     `json:"httpStatus"`
+	HTTPStatusText string  `json:"httpStatusText"`
+	RetryAfter     float64 `json:"retryAfter"`
+	RetryAfterDate string  `json:"retryAfterDate"`
 	Metadata       struct {
 		Lang string `json:"lang"`
 	} `json:"metadata"`
@@ -120,11 +126,14 @@ type extractResponse struct {
 	Name            string       `json:"name"`
 	Message         string       `json:"message"`
 	ReadableMessage string       `json:"readableMessage"`
+	RetryAfter      float64      `json:"retryAfter"`
+	RetryAfterDate  string       `json:"retryAfterDate"`
 }
 
 // resolveRespondWith maps requested output formats to the Jina Reader mode.
-// Markdown and md ask for raw markdown, html and text map directly, and the
-// default content mode returns readability-extracted markdown.
+// Jina's default "content" mode returns readability-extracted markdown, so
+// markdown/md requests map to content instead of the full-page markdown mode.
+// html and text map directly.
 func resolveRespondWith(formats []string) string {
 	for _, raw := range formats {
 		switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -132,8 +141,8 @@ func resolveRespondWith(formats []string) string {
 			return "html"
 		case "text":
 			return "text"
-		case "markdown", "md":
-			return "markdown"
+		case "markdown", "md", "content":
+			return "content"
 		}
 	}
 	return "content"
@@ -142,11 +151,14 @@ func resolveRespondWith(formats []string) string {
 // Extract fetches readable content for one URL with Jina Reader.
 func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
 	respondWith := resolveRespondWith(q.Formats)
-	payload, err := json.Marshal(extractRequest{URL: q.URL, RespondWith: respondWith})
+	payload, err := json.Marshal(extractRequest{URL: q.URL})
 	if err != nil {
 		return provider.ExtractResult{}, fmt.Errorf("jina: encode request: %w", err)
 	}
-	var resp extractResponse
+	var (
+		resp      extractResponse
+		activeKey string
+	)
 	switch {
 	case p.keys.Len() > 0:
 		err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
@@ -154,9 +166,12 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 			StopOnTimeout:     true,
 			Breaker:           p.breaker,
 			ForbiddenTerminal: true,
-			RetryAfterHeader:  "Retry-After",
 			DefaultCooldown:   defaultCooldown,
+			ResponseError: func() *provider.HTTPError {
+				return p.envelopeHTTPError(resp, activeKey)
+			},
 		}, func(ctx context.Context, key string) (*http.Request, error) {
+			activeKey = key
 			return p.newRequest(ctx, key, payload, respondWith, q.ForceFresh)
 		}, &resp)
 		if err != nil {
@@ -195,9 +210,48 @@ func (p *Provider) newRequest(
 	return req, nil
 }
 
-// doKeyless sends one unauthenticated request and accounts for its outcome
-// directly with the circuit breaker. Rate limits are reported as retryable
-// HTTP errors rather than retried here.
+func (p *Provider) keylessCooldown() time.Duration {
+	p.keylessCooldownMu.Lock()
+	defer p.keylessCooldownMu.Unlock()
+	if p.keylessCooldownUntil.IsZero() {
+		return 0
+	}
+	remaining := time.Until(p.keylessCooldownUntil)
+	if remaining <= 0 {
+		p.keylessCooldownUntil = time.Time{}
+		return 0
+	}
+	return remaining
+}
+
+func (p *Provider) setKeylessCooldown(cooldown time.Duration) {
+	if cooldown <= 0 {
+		return
+	}
+	until := time.Now().Add(cooldown)
+	p.keylessCooldownMu.Lock()
+	if until.After(p.keylessCooldownUntil) {
+		p.keylessCooldownUntil = until
+	}
+	p.keylessCooldownMu.Unlock()
+}
+
+func keylessCooldownError(wait time.Duration) *provider.HTTPError {
+	if wait < time.Millisecond {
+		wait = time.Millisecond
+	}
+	return &provider.HTTPError{
+		Provider:   "jina",
+		Status:     http.StatusTooManyRequests,
+		Body:       fmt.Sprintf("keyless cooldown active; retry after %ds", int(math.Ceil(wait.Seconds()))),
+		Retryable:  true,
+		RetryAfter: wait,
+	}
+}
+
+// doKeyless sends one unauthenticated request. Provider-local keyless rate
+// limits use a cooldown instead of the circuit breaker so target/keyless
+// throttling never opens the process-wide breaker or shortens RetryAfter.
 func (p *Provider) doKeyless(
 	ctx context.Context,
 	payload []byte,
@@ -205,11 +259,9 @@ func (p *Provider) doKeyless(
 	forceFresh bool,
 	out *extractResponse,
 ) error {
-	release, slotErr := provider.AcquireSlot(ctx, p.Name())
-	if slotErr != nil {
-		return fmt.Errorf("jina: %w", slotErr)
+	if wait := p.keylessCooldown(); wait > 0 {
+		return keylessCooldownError(wait)
 	}
-	defer release()
 	if ok, retryAfter := p.breaker.Allow(); !ok {
 		return &provider.HTTPError{
 			Provider:   p.Name(),
@@ -218,6 +270,16 @@ func (p *Provider) doKeyless(
 			Retryable:  true,
 			RetryAfter: retryAfter,
 		}
+	}
+	release, slotErr := provider.AcquireSlot(ctx, "jina-keyless")
+	if slotErr != nil {
+		p.breaker.ReleaseProbe()
+		return fmt.Errorf("jina: %w", slotErr)
+	}
+	defer release()
+	if wait := p.keylessCooldown(); wait > 0 {
+		p.breaker.ReleaseProbe()
+		return keylessCooldownError(wait)
 	}
 	req, err := p.newRequest(ctx, "", payload, respondWith, forceFresh)
 	if err != nil {
@@ -233,18 +295,57 @@ func (p *Provider) doKeyless(
 		p.breaker.RecordOutcome(0, true)
 		return fmt.Errorf("jina: request failed: %w", err)
 	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	_ = resp.Body.Close()
 	if readErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			p.breaker.ReleaseProbe()
+			return fmt.Errorf("jina: %w", ctxErr)
+		}
 		p.breaker.RecordOutcome(0, true)
 		return fmt.Errorf("jina: read response: %w", readErr)
 	}
-	p.breaker.RecordOutcome(resp.StatusCode, false)
+	if len(body) > maxResponseBytes {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			p.breaker.ReleaseProbe()
+			return fmt.Errorf("jina: response body exceeds %d bytes", maxResponseBytes)
+		}
+		body = body[:maxResponseBytes]
+	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if err := json.Unmarshal(body, out); err != nil {
+			p.breaker.ReleaseProbe()
 			return fmt.Errorf("jina: decode response: %w", err)
 		}
+		if envErr := p.envelopeHTTPError(*out, ""); envErr != nil {
+			if envErr.Status == http.StatusTooManyRequests {
+				cooldown := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+				if cooldown <= 0 {
+					cooldown = envErr.RetryAfter
+				}
+				if cooldown <= 0 {
+					cooldown = parseRetryAfterBody(body)
+				}
+				if cooldown <= 0 {
+					cooldown = defaultCooldown
+				}
+				p.setKeylessCooldown(cooldown)
+				p.breaker.RecordOutcome(http.StatusTooManyRequests, false)
+				envErr.RetryAfter = cooldown
+				return envErr
+			}
+			p.breaker.RecordOutcome(envErr.Status, false)
+			return envErr
+		}
+		p.breaker.RecordOutcome(resp.StatusCode, false)
 		return nil
+	}
+	if resp.StatusCode >= 500 {
+		p.breaker.RecordOutcome(resp.StatusCode, false)
+	} else {
+		// 429/402 and target-specific 4xx responses are not provider health
+		// failures; never let them open the process-wide breaker.
+		p.breaker.ReleaseProbe()
 	}
 	httpErr := &provider.HTTPError{
 		Provider: p.Name(),
@@ -260,6 +361,7 @@ func (p *Provider) doKeyless(
 		if cooldown <= 0 {
 			cooldown = defaultCooldown
 		}
+		p.setKeylessCooldown(cooldown)
 		httpErr.Retryable = true
 		httpErr.RetryAfter = cooldown
 	case resp.StatusCode >= 500:
@@ -268,26 +370,57 @@ func (p *Provider) doKeyless(
 	return httpErr
 }
 
+func (p *Provider) envelopeHTTPError(resp extractResponse, key string) *provider.HTTPError {
+	if resp.Code < 400 {
+		return nil
+	}
+	body := firstNonEmpty(resp.ReadableMessage, resp.Message, resp.Name, "request failed")
+	if key != "" {
+		body = provider.RedactKey(body, key)
+	}
+	return &provider.HTTPError{
+		Provider:   p.Name(),
+		Status:     resp.Code,
+		Body:       body,
+		Retryable:  resp.Code == http.StatusTooManyRequests || resp.Code >= 500,
+		RetryAfter: envelopeRetryAfter(resp),
+	}
+}
+
+func envelopeRetryAfter(resp extractResponse) time.Duration {
+	seconds := resp.RetryAfter
+	date := resp.RetryAfterDate
+	if resp.Data != nil {
+		if seconds <= 0 {
+			seconds = resp.Data.RetryAfter
+		}
+		if date == "" {
+			date = resp.Data.RetryAfterDate
+		}
+	}
+	return retryAfterHints(seconds, date)
+}
+
 func (p *Provider) mapResponse(
 	resp extractResponse,
 	q provider.ExtractQuery,
 	respondWith string,
 ) (provider.ExtractResult, error) {
-	if resp.Code >= 400 {
-		return provider.ExtractResult{}, &provider.HTTPError{
-			Provider:  p.Name(),
-			Status:    resp.Code,
-			Body:      firstNonEmpty(resp.ReadableMessage, resp.Message, resp.Name, "request failed"),
-			Retryable: resp.Code == http.StatusTooManyRequests || resp.Code >= 500,
-		}
+	if envErr := p.envelopeHTTPError(resp, ""); envErr != nil {
+		return provider.ExtractResult{}, envErr
 	}
 	if resp.Data == nil {
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}
 	}
 	data := resp.Data
 	content := data.Content
-	if strings.TrimSpace(content) == "" && respondWith == "text" {
-		content = data.Text
+	if strings.TrimSpace(content) == "" {
+		switch respondWith {
+		case "text":
+			content = data.Text
+		case "html":
+			content = data.HTML
+		}
 	}
 	if strings.TrimSpace(content) == "" {
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}
@@ -318,11 +451,16 @@ func parseRetryAfterHeader(value string) time.Duration {
 	if value == "" {
 		return 0
 	}
-	if seconds, err := strconv.Atoi(value); err == nil {
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
 		if seconds <= 0 {
 			return 0
 		}
-		return min(time.Duration(seconds)*time.Second, maxCooldown)
+		if seconds >= int64(maxCooldown/time.Second) {
+			return maxCooldown
+		}
+		return time.Duration(seconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(value, "-") {
+		return maxCooldown
 	}
 	if t, err := http.ParseTime(value); err == nil {
 		d := time.Until(t)
@@ -335,9 +473,11 @@ func parseRetryAfterHeader(value string) time.Duration {
 }
 
 type retryAfterBody struct {
-	RetryAfter float64 `json:"retryAfter"`
-	Data       *struct {
-		RetryAfter float64 `json:"retryAfter"`
+	RetryAfter     float64 `json:"retryAfter"`
+	RetryAfterDate string  `json:"retryAfterDate"`
+	Data           *struct {
+		RetryAfter     float64 `json:"retryAfter"`
+		RetryAfterDate string  `json:"retryAfterDate"`
 	} `json:"data"`
 }
 
@@ -347,25 +487,46 @@ func parseRetryAfterBody(body []byte) time.Duration {
 		return 0
 	}
 	seconds := env.RetryAfter
-	if seconds <= 0 && env.Data != nil {
-		seconds = env.Data.RetryAfter
+	date := env.RetryAfterDate
+	if env.Data != nil {
+		if seconds <= 0 {
+			seconds = env.Data.RetryAfter
+		}
+		if date == "" {
+			date = env.Data.RetryAfterDate
+		}
 	}
-	if seconds <= 0 {
-		return 0
+	return retryAfterHints(seconds, date)
+}
+
+func retryAfterHints(seconds float64, date string) time.Duration {
+	if seconds > 0 {
+		if seconds >= maxCooldown.Seconds() {
+			return maxCooldown
+		}
+		d := time.Duration(seconds * float64(time.Second))
+		if d > maxCooldown {
+			return maxCooldown
+		}
+		return d
 	}
-	d := time.Duration(seconds * float64(time.Second))
-	if d > maxCooldown {
-		d = maxCooldown
+	if date = strings.TrimSpace(date); date != "" {
+		if t, err := time.Parse(time.RFC3339, date); err == nil {
+			if d := time.Until(t); d > 0 {
+				return min(d, maxCooldown)
+			}
+		}
 	}
-	return d
+	return 0
 }
 
 func bodySnippet(body []byte) string {
 	s := strings.TrimSpace(string(body))
-	if len(s) > maxErrorBodyLen {
-		s = s[:maxErrorBodyLen] + "..."
+	truncated, cut := provider.Truncate(s, maxErrorBodyLen)
+	if cut {
+		return truncated + "..."
 	}
-	return s
+	return truncated
 }
 
 func firstNonEmpty(values ...string) string {

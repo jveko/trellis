@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -146,11 +147,12 @@ func TestMapRequestResponseAndErrors(t *testing.T) {
 	t.Parallel()
 	const targetURL = "https://example.com"
 	type mapRequestBody struct {
-		URL          string `json:"url"`
-		Instructions string `json:"instructions"`
-		MaxDepth     int    `json:"max_depth"`
-		MaxBreadth   int    `json:"max_breadth"`
-		Limit        int    `json:"limit"`
+		URL           string `json:"url"`
+		Instructions  string `json:"instructions"`
+		MaxDepth      int    `json:"max_depth"`
+		MaxBreadth    int    `json:"max_breadth"`
+		Limit         int    `json:"limit"`
+		AllowExternal bool   `json:"allow_external"`
 	}
 
 	t.Run("default request and flexible result decoding", func(t *testing.T) {
@@ -194,11 +196,14 @@ func TestMapRequestResponseAndErrors(t *testing.T) {
 			t.Fatalf("headers auth=%q ct=%q accept=%q", auth, ct, accept)
 		}
 		if gotBody.URL != targetURL || gotBody.Instructions != "" || gotBody.Limit != 50 ||
-			gotBody.MaxDepth != 1 || gotBody.MaxBreadth != 20 {
-			t.Fatalf("request body = %+v, want default map payload", gotBody)
+			gotBody.MaxDepth != 1 || gotBody.MaxBreadth != 50 || gotBody.AllowExternal {
+			t.Fatalf("request body = %+v, want default map payload with max_breadth scaled from limit and allow_external=false", gotBody)
 		}
 		if strings.Contains(string(rawBody), `"instructions"`) {
 			t.Fatalf("raw body = %s, must omit instructions", rawBody)
+		}
+		if !strings.Contains(string(rawBody), `"allow_external":false`) {
+			t.Fatalf("raw body = %s, want allow_external false", rawBody)
 		}
 		want := []provider.MapResult{
 			{URL: "https://example.com/a"},
@@ -210,33 +215,44 @@ func TestMapRequestResponseAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("instructions limit clamp and slicing", func(t *testing.T) {
+	t.Run("instructions limit breadth scaling and slicing", func(t *testing.T) {
 		t.Parallel()
 		tests := []struct {
 			name             string
 			query            provider.MapQuery
 			wantInstructions string
 			wantLimit        int
+			wantBreadth      int
 			wantURLs         []string
 		}{
 			{
-				name:             "trims instructions and clamps max results",
+				name:             "trims instructions and honors limit above 100",
 				query:            provider.MapQuery{URL: targetURL, Query: " find pricing ", MaxResults: 500},
 				wantInstructions: "find pricing",
-				wantLimit:        100,
+				wantLimit:        500,
+				wantBreadth:      500,
 				wantURLs:         []string{"https://e.test/1", "https://e.test/2", "https://e.test/3"},
 			},
 			{
-				name:      "explicit limit slices after skipping empties",
-				query:     provider.MapQuery{URL: targetURL, MaxResults: 2},
-				wantLimit: 2,
-				wantURLs:  []string{"https://e.test/1", "https://e.test/2"},
+				name:        "breadth clamps at 500 for very large limit",
+				query:       provider.MapQuery{URL: targetURL, MaxResults: 1200},
+				wantLimit:   1200,
+				wantBreadth: 500,
+				wantURLs:    []string{"https://e.test/1", "https://e.test/2", "https://e.test/3"},
 			},
 			{
-				name:      "negative limit defaults to 50",
-				query:     provider.MapQuery{URL: targetURL, MaxResults: -1},
-				wantLimit: 50,
-				wantURLs:  []string{"https://e.test/1", "https://e.test/2", "https://e.test/3"},
+				name:        "explicit small limit slices and keeps minimum breadth 20",
+				query:       provider.MapQuery{URL: targetURL, MaxResults: 2},
+				wantLimit:   2,
+				wantBreadth: 20,
+				wantURLs:    []string{"https://e.test/1", "https://e.test/2"},
+			},
+			{
+				name:        "negative limit defaults to 50 and scales breadth",
+				query:       provider.MapQuery{URL: targetURL, MaxResults: -1},
+				wantLimit:   50,
+				wantBreadth: 50,
+				wantURLs:    []string{"https://e.test/1", "https://e.test/2", "https://e.test/3"},
 			},
 		}
 		for _, tc := range tests {
@@ -256,8 +272,9 @@ func TestMapRequestResponseAndErrors(t *testing.T) {
 					t.Fatalf("Map() error = %v", err)
 				}
 				if gotBody.URL != targetURL || gotBody.Instructions != tc.wantInstructions ||
-					gotBody.Limit != tc.wantLimit || gotBody.MaxDepth != 1 || gotBody.MaxBreadth != 20 {
-					t.Fatalf("request body = %+v", gotBody)
+					gotBody.Limit != tc.wantLimit || gotBody.MaxDepth != 1 ||
+					gotBody.MaxBreadth != tc.wantBreadth || gotBody.AllowExternal {
+					t.Fatalf("request body = %+v, want limit=%d breadth=%d", gotBody, tc.wantLimit, tc.wantBreadth)
 				}
 				gotURLs := make([]string, 0, len(results))
 				for _, result := range results {
@@ -270,11 +287,42 @@ func TestMapRequestResponseAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("error envelope returns HTTPError", func(t *testing.T) {
+	t.Run("include subdomains never enables external domains", func(t *testing.T) {
+		t.Parallel()
+		var (
+			gotBody mapRequestBody
+			rawBody []byte
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+			} else if err := json.Unmarshal(data, &gotBody); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			rawBody = data
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":["https://example.com/a"]}`)
+		}))
+		defer srv.Close()
+		p := tavily.New(tavily.Config{APIKeys: []string{"tok-1"}, BaseURL: srv.URL, Client: srv.Client()})
+		if _, err := p.Map(context.Background(), provider.MapQuery{URL: targetURL, IncludeSubdomains: true}); err != nil {
+			t.Fatalf("Map() error = %v", err)
+		}
+		if gotBody.AllowExternal {
+			t.Fatalf("allow_external = true, must remain false when IncludeSubdomains is set")
+		}
+		if !strings.Contains(string(rawBody), `"allow_external":false`) {
+			t.Fatalf("raw body = %s, want explicit allow_external false", rawBody)
+		}
+	})
+
+	t.Run("400 FastAPI detail envelope returns HTTPError", func(t *testing.T) {
 		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"error":"bad map request"}`)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"detail":{"error":"[400] No starting url provided"}}`)
 		}))
 		defer srv.Close()
 		p := tavily.New(tavily.Config{APIKeys: []string{"tok-1"}, BaseURL: srv.URL, Client: srv.Client()})
@@ -283,8 +331,12 @@ func TestMapRequestResponseAndErrors(t *testing.T) {
 		if !errors.As(err, &httpErr) {
 			t.Fatalf("error = %v, want *provider.HTTPError", err)
 		}
-		if httpErr.Provider != "tavily" || httpErr.Status != 0 || httpErr.Retryable || httpErr.Body != "bad map request" {
-			t.Fatalf("HTTPError = %+v, want tavily status 0 body bad map request", *httpErr)
+		if httpErr.Provider != "tavily" || httpErr.Status != http.StatusBadRequest || httpErr.Retryable ||
+			httpErr.Body != "[400] No starting url provided" {
+			t.Fatalf("HTTPError = %+v, want tavily 400 body from FastAPI detail envelope", *httpErr)
+		}
+		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeInvalidRequest || info.Retryable {
+			t.Fatalf("classified error = %+v, want non-retryable invalid_request", info)
 		}
 	})
 
@@ -397,14 +449,11 @@ func TestStatusAndCapabilities(t *testing.T) {
 	}
 	caps := p.Capabilities()
 	for _, want := range []provider.Capability{
-		provider.CapSearch, provider.CapExtract, provider.CapAnswer, provider.CapNewsTopic,
+		provider.CapSearch, provider.CapExtract, provider.CapMap, provider.CapAnswer, provider.CapNewsTopic,
 	} {
 		if !caps.Has(want) {
 			t.Fatalf("Capabilities() missing %q: %v", want, caps)
 		}
-	}
-	if caps.Has(provider.CapSocial) {
-		t.Fatalf("Capabilities() unexpectedly has social: %v", caps)
 	}
 	if got := p.AvailableKeys(); got != 2 {
 		t.Fatalf("AvailableKeys() = %d, want 2", got)
@@ -568,6 +617,57 @@ func TestSearchRequestAndMapping(t *testing.T) {
 	})
 }
 
+func TestSearchDepthTopicAndMaxResultsValidation(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		depth      string
+		topic      string
+		maxResults int
+		wantDepth  string
+		wantTopic  string
+		wantMax    int
+	}{
+		{name: "defaults", wantDepth: "basic", wantTopic: "general", wantMax: 10},
+		{name: "trims and lowercases valid depth", depth: " ADVANCED ", topic: " News ", wantDepth: "advanced", wantTopic: "news", wantMax: 10},
+		{name: "fast depth", depth: "Fast", wantDepth: "fast", wantTopic: "general", wantMax: 10},
+		{name: "ultra-fast depth", depth: "ULTRA-FAST", wantDepth: "ultra-fast", wantTopic: "general", wantMax: 10},
+		{name: "invalid depth falls back to basic", depth: "deep", wantDepth: "basic", wantTopic: "general", wantMax: 10},
+		{name: "invalid topic falls back to general", topic: "sports", wantDepth: "basic", wantTopic: "general", wantMax: 10},
+		{name: "finance topic normalized", topic: "FINANCE", wantDepth: "basic", wantTopic: "finance", wantMax: 10},
+		{name: "negative max defaults", maxResults: -5, wantDepth: "basic", wantTopic: "general", wantMax: 10},
+		{name: "within max preserved", maxResults: 7, wantDepth: "basic", wantTopic: "general", wantMax: 7},
+		{name: "at max preserved", maxResults: 20, wantDepth: "basic", wantTopic: "general", wantMax: 20},
+		{name: "above max clamped", maxResults: 100, wantDepth: "basic", wantTopic: "general", wantMax: 20},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var gotBody searchRequestBody
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				decodeRequest(t, r, &gotBody)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[]}`)
+			}))
+			defer srv.Close()
+			p := tavily.New(tavily.Config{APIKeys: []string{"tok-1"}, BaseURL: srv.URL, Client: srv.Client()})
+			if _, err := p.Search(context.Background(), provider.SearchQuery{
+				Query:       "q",
+				SearchDepth: tc.depth,
+				TavilyTopic: tc.topic,
+				MaxResults:  tc.maxResults,
+			}); err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			if gotBody.SearchDepth != tc.wantDepth || gotBody.Topic != tc.wantTopic || gotBody.MaxResults != tc.wantMax {
+				t.Fatalf("depth=%q topic=%q max_results=%d, want %q/%q/%d",
+					gotBody.SearchDepth, gotBody.Topic, gotBody.MaxResults,
+					tc.wantDepth, tc.wantTopic, tc.wantMax)
+			}
+		})
+	}
+}
+
 func TestSearchMultiKeyFailoverAndNoKeyLeak(t *testing.T) {
 	t.Parallel()
 
@@ -643,12 +743,13 @@ func TestSearchMultiKeyFailoverAndNoKeyLeak(t *testing.T) {
 	t.Run("401 and 500 still fail over to next key", func(t *testing.T) {
 		t.Parallel()
 		tests := []struct {
-			name   string
-			status int
-			body   string
+			name          string
+			status        int
+			body          string
+			wantAvailable int
 		}{
-			{name: "401 unauthorized", status: http.StatusUnauthorized, body: "unauthorized"},
-			{name: "500 server error", status: http.StatusInternalServerError, body: "upstream down"},
+			{name: "401 unauthorized", status: http.StatusUnauthorized, body: "unauthorized", wantAvailable: 1},
+			{name: "500 server error", status: http.StatusInternalServerError, body: "upstream down", wantAvailable: 2},
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
@@ -690,8 +791,8 @@ func TestSearchMultiKeyFailoverAndNoKeyLeak(t *testing.T) {
 				if want := []string{"Bearer tok-first", "Bearer tok-second"}; !reflect.DeepEqual(gotKeys, want) {
 					t.Fatalf("Authorization sequence = %v, want %v", gotKeys, want)
 				}
-				if got := p.AvailableKeys(); got != 1 {
-					t.Fatalf("AvailableKeys() = %d, want 1 after first key rotation", got)
+				if got := p.AvailableKeys(); got != tc.wantAvailable {
+					t.Fatalf("AvailableKeys() = %d, want %d after first key rotation", got, tc.wantAvailable)
 				}
 			})
 		}
@@ -738,7 +839,7 @@ func TestExtractFormats(t *testing.T) {
 		{name: "markdown", formats: []string{"markdown"}, want: "markdown"},
 		{name: "md alias trims and lowercases", formats: []string{" MD "}, want: "markdown"},
 		{name: "text", formats: []string{"text"}, want: "text"},
-		{name: "html maps to text", formats: []string{"html"}, want: "text"},
+		{name: "unsupported html falls back to markdown", formats: []string{"html"}, want: "markdown"},
 		{name: "unknown falls back to markdown", formats: []string{"pdf"}, want: "markdown"},
 	}
 	for _, tc := range tests {
@@ -819,9 +920,9 @@ func TestExtractMappingAndTruncation(t *testing.T) {
 			wantContent: "# My", wantTruncated: true,
 		},
 		{
-			name:     "content field fallback and URL fallback",
+			name:     "raw content and URL fallback",
 			maxChars: 100,
-			response: `{"results":[{"url":"","content":"plain content"}]}`,
+			response: `{"results":[{"url":"","raw_content":"plain content"}]}`,
 			wantURL:  rawURL, wantTitle: "", wantContent: "plain content", wantTruncated: false,
 		},
 		{
@@ -992,8 +1093,8 @@ func TestExtractMultiKeyFailoverOn500(t *testing.T) {
 	if !reflect.DeepEqual(gotKeys, []string{"Bearer tok-first", "Bearer tok-second"}) {
 		t.Fatalf("Authorization sequence = %v, want [Bearer tok-first Bearer tok-second]", gotKeys)
 	}
-	if got := p.AvailableKeys(); got != 1 {
-		t.Fatalf("AvailableKeys() = %d, want 1 after first key rotation", got)
+	if got := p.AvailableKeys(); got != 2 {
+		t.Fatalf("AvailableKeys() = %d, want 2 (5xx does not strike keys)", got)
 	}
 }
 
@@ -1005,12 +1106,14 @@ func TestExtractErrorsAndRedaction(t *testing.T) {
 		response  string
 		wantBody  string
 		wantNotIn string
+		wantCode  provider.ErrorCode
 	}{
 		{
-			name:      "failed results redacts key",
+			name:      "failed results redacts key and is no content",
 			response:  `{"results":[],"failed_results":[{"url":"https://x.test","error":"rejected key tok-secret-123"}]}`,
-			wantBody:  "rejected key [redacted]",
+			wantBody:  "no usable content: rejected key [redacted]",
 			wantNotIn: secret,
+			wantCode:  provider.ErrorCodeNoContent,
 		},
 		{
 			name:     "no results and no failures",
@@ -1026,6 +1129,13 @@ func TestExtractErrorsAndRedaction(t *testing.T) {
 			name:     "failed result with blank error falls back",
 			response: `{"results":[],"failed_results":[{"url":"https://x.test","error":"   "}]}`,
 			wantBody: "no results",
+		},
+		{
+			name:      "failed result skips blank error and redacts next",
+			response:  `{"results":[],"failed_results":[{"url":"https://x.test","error":"   "},{"url":"https://y.test","error":"rejected key tok-secret-123"}]}`,
+			wantBody:  "no usable content: rejected key [redacted]",
+			wantNotIn: secret,
+			wantCode:  provider.ErrorCodeNoContent,
 		},
 	}
 	for _, tc := range tests {
@@ -1056,6 +1166,11 @@ func TestExtractErrorsAndRedaction(t *testing.T) {
 			if tc.wantNotIn != "" && strings.Contains(err.Error(), tc.wantNotIn) {
 				t.Fatalf("error leaked API key: %v", err)
 			}
+			if tc.wantCode != "" {
+				if info := provider.ClassifyError(err); info.Code != tc.wantCode || info.Retryable {
+					t.Fatalf("classified error = %+v, want non-retryable %q", info, tc.wantCode)
+				}
+			}
 		})
 	}
 }
@@ -1072,9 +1187,31 @@ func TestSearchCountryNormalization(t *testing.T) {
 		{name: "full name for general topic", topic: "general", country: "united states", want: "united states"},
 		{name: "default topic general normalizes code", country: "US", want: "united states"},
 		{name: "trims and lowercases code", topic: "general", country: "  us  ", want: "united states"},
+		{name: "UK maps to united kingdom", topic: "general", country: "UK", want: "united kingdom"},
+		{name: "CZ code maps to czech republic", topic: "general", country: "CZ", want: "czech republic"},
+		{name: "czechia name maps to czech republic", topic: "general", country: "czechia", want: "czech republic"},
+		{name: "czech republic name accepted", topic: "general", country: "Czech Republic", want: "czech republic"},
+		{name: "Serbia code maps to serbia", topic: "general", country: "RS", want: "serbia"},
+		{name: "Serbia name maps to serbia", topic: "general", country: "Serbia", want: "serbia"},
+		{name: "Morocco code maps to morocco", topic: "general", country: "MA", want: "morocco"},
+		{name: "Morocco name maps to morocco", topic: "general", country: "Morocco", want: "morocco"},
+		{name: "Algeria name maps to algeria", topic: "general", country: "Algeria", want: "algeria"},
+		{name: "Oman code maps to oman", topic: "general", country: "OM", want: "oman"},
+		{name: "Afghanistan name maps to afghanistan", topic: "general", country: "Afghanistan", want: "afghanistan"},
+		{name: "multi-word name maps", topic: "general", country: "  Bosnia   and Herzegovina ", want: "bosnia and herzegovina"},
+		{name: "Cape Verde code maps to cape verde", topic: "general", country: "CV", want: "cape verde"},
+		{name: "South Sudan code maps to south sudan", topic: "general", country: "SS", want: "south sudan"},
+		{name: "HK code omitted", topic: "general", country: "HK", want: ""},
+		{name: "hong kong name omitted", topic: "general", country: "hong kong", want: ""},
+		{name: "ISO country absent from Tavily enum omitted", topic: "general", country: "AG", want: ""},
+		{name: "ISO name absent from Tavily enum omitted", topic: "general", country: "Antigua and Barbuda", want: ""},
+		{name: "Vatican City omitted", topic: "general", country: "Vatican City", want: ""},
 		{name: "news topic omits country", topic: "news", country: "US", want: ""},
 		{name: "finance topic omits country", topic: "finance", country: "US", want: ""},
+		{name: "normalized general topic keeps country", topic: " General ", country: "US", want: "united states"},
+		{name: "normalized news topic omits country", topic: " News ", country: "US", want: ""},
 		{name: "unknown code omitted", topic: "general", country: "ZZ", want: ""},
+		{name: "unknown multi-char name omitted", topic: "general", country: "Atlantis", want: ""},
 		{name: "empty country omitted", topic: "general", country: "", want: ""},
 	}
 	for _, tc := range tests {
@@ -1380,6 +1517,336 @@ func TestSearch434CapacityFailover(t *testing.T) {
 		wait := pool.RetryAfter()
 		if wait <= 0 || wait > 5*time.Second {
 			t.Fatalf("RetryAfter() = %v, want in (0, 5s]", wait)
+		}
+	})
+}
+
+func TestSearchTimeRangeNormalization(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "day", input: "day", want: "day"},
+		{name: "d alias", input: "d", want: "day"},
+		{name: "D alias trims and lowercases", input: " D ", want: "day"},
+		{name: "week", input: " WEEK ", want: "week"},
+		{name: "w alias", input: "w", want: "week"},
+		{name: "month", input: "Month", want: "month"},
+		{name: "m alias", input: "m", want: "month"},
+		{name: "year", input: "year", want: "year"},
+		{name: "y alias", input: "y", want: "year"},
+		{name: "invalid dropped", input: "decade", want: ""},
+		{name: "empty dropped", input: "  ", want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				gotBody searchRequestBody
+				rawBody []byte
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read body: %v", err)
+				} else if err := json.Unmarshal(data, &gotBody); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
+				rawBody = append([]byte(nil), data...)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[]}`)
+			}))
+			defer srv.Close()
+			p := tavily.New(tavily.Config{APIKeys: []string{"tok-1"}, BaseURL: srv.URL, Client: srv.Client()})
+			if _, err := p.Search(context.Background(), provider.SearchQuery{
+				Query:     "q",
+				TimeRange: tc.input,
+			}); err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			if gotBody.TimeRange != tc.want {
+				t.Fatalf("time_range = %q, want %q", gotBody.TimeRange, tc.want)
+			}
+			if tc.want == "" {
+				if strings.Contains(string(rawBody), `"time_range"`) {
+					t.Fatalf("raw body = %s, must omit time_range", rawBody)
+				}
+			} else if !strings.Contains(string(rawBody), `"time_range":"`+tc.want+`"`) {
+				t.Fatalf("raw body = %s, want time_range %q", rawBody, tc.want)
+			}
+		})
+	}
+}
+
+func TestSearchDomainNormalizationAndLimits(t *testing.T) {
+	t.Parallel()
+
+	t.Run("normalizes dedupes and removes overlaps", func(t *testing.T) {
+		t.Parallel()
+		var gotBody searchRequestBody
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeRequest(t, r, &gotBody)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[]}`)
+		}))
+		defer srv.Close()
+		p := tavily.New(tavily.Config{APIKeys: []string{"tok-1"}, BaseURL: srv.URL, Client: srv.Client()})
+		if _, err := p.Search(context.Background(), provider.SearchQuery{
+			Query: "q",
+			IncludeDomains: []string{
+				" Example.COM ", "https://go.dev/path?q=1", "example.com",
+				"*.Sub.Example.org.", "keep.test", "drop.test", "",
+			},
+			ExcludeDomains: []string{
+				"DROP.test.", "drop.test", "exclude.test", "https://exclude2.test/path",
+			},
+		}); err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		wantInclude := []string{"example.com", "go.dev", "sub.example.org", "keep.test"}
+		wantExclude := []string{"drop.test", "exclude.test", "exclude2.test"}
+		if !reflect.DeepEqual(gotBody.IncludeDomains, wantInclude) {
+			t.Fatalf("include_domains = %v, want %v", gotBody.IncludeDomains, wantInclude)
+		}
+		if !reflect.DeepEqual(gotBody.ExcludeDomains, wantExclude) {
+			t.Fatalf("exclude_domains = %v, want %v", gotBody.ExcludeDomains, wantExclude)
+		}
+	})
+
+	t.Run("clamps include and exclude counts", func(t *testing.T) {
+		t.Parallel()
+		var gotBody searchRequestBody
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeRequest(t, r, &gotBody)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[]}`)
+		}))
+		defer srv.Close()
+		include := make([]string, 350)
+		for i := range include {
+			include[i] = fmt.Sprintf("inc%d.test", i)
+		}
+		exclude := make([]string, 200)
+		for i := range exclude {
+			exclude[i] = fmt.Sprintf("exc%d.test", i)
+		}
+		p := tavily.New(tavily.Config{APIKeys: []string{"tok-1"}, BaseURL: srv.URL, Client: srv.Client()})
+		if _, err := p.Search(context.Background(), provider.SearchQuery{
+			Query:          "q",
+			IncludeDomains: include,
+			ExcludeDomains: exclude,
+		}); err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if len(gotBody.IncludeDomains) != 300 || gotBody.IncludeDomains[0] != "inc0.test" ||
+			gotBody.IncludeDomains[299] != "inc299.test" {
+			t.Fatalf("include_domains len=%d first=%q last=%q, want 300 preserving order",
+				len(gotBody.IncludeDomains), firstOrEmpty(gotBody.IncludeDomains), lastOrEmpty(gotBody.IncludeDomains))
+		}
+		if len(gotBody.ExcludeDomains) != 150 || gotBody.ExcludeDomains[0] != "exc0.test" ||
+			gotBody.ExcludeDomains[149] != "exc149.test" {
+			t.Fatalf("exclude_domains len=%d first=%q last=%q, want 150 preserving order",
+				len(gotBody.ExcludeDomains), firstOrEmpty(gotBody.ExcludeDomains), lastOrEmpty(gotBody.ExcludeDomains))
+		}
+	})
+}
+
+func firstOrEmpty(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	return values[0]
+}
+
+func lastOrEmpty(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	return values[len(values)-1]
+}
+
+func TestSearchPublishedDateNormalization(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[`+
+			`{"url":"https://a.test","published_date":"Fri, 02 Jan 2026 15:04:05 GMT"},`+
+			`{"url":"https://b.test","published_date":"Sat, 03 Jan 2026 15:04:05 +0000"},`+
+			`{"url":"https://c.test","published_date":"4 Jan 2026 15:04:05 GMT"},`+
+			`{"url":"https://d.test","published_date":"2026-01-05"},`+
+			`{"url":"https://e.test","published_date":"unknown date"}]}`)
+	}))
+	defer srv.Close()
+	p := tavily.New(tavily.Config{APIKeys: []string{"tok-1"}, BaseURL: srv.URL, Client: srv.Client()})
+	out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	want := []string{"2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05", "unknown date"}
+	if len(out.Results) != len(want) {
+		t.Fatalf("len(Results) = %d, want %d", len(out.Results), len(want))
+	}
+	for i := range want {
+		if out.Results[i].Published != want[i] {
+			t.Fatalf("Results[%d].Published = %q, want %q", i, out.Results[i].Published, want[i])
+		}
+	}
+}
+
+func TestForbiddenDoesNotBurnKeyStrikes(t *testing.T) {
+	t.Parallel()
+	var requests int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"detail":"forbidden target"}`)
+	}))
+	defer srv.Close()
+	pool := keypool.New([]string{"tok-1", "tok-2"})
+	p := tavily.New(tavily.Config{Keys: pool, BaseURL: srv.URL, Client: srv.Client()})
+	calls := []struct {
+		name string
+		run  func() error
+	}{
+		{name: "search", run: func() error { _, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"}); return err }},
+		{name: "extract", run: func() error {
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://x.test"})
+			return err
+		}},
+		{name: "map", run: func() error {
+			_, err := p.Map(context.Background(), provider.MapQuery{URL: "https://x.test"})
+			return err
+		}},
+	}
+	for _, call := range calls {
+		err := call.run()
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("%s error = %v, want *provider.HTTPError", call.name, err)
+		}
+		if httpErr.Provider != "tavily" || httpErr.Status != http.StatusForbidden || httpErr.Retryable {
+			t.Fatalf("%s HTTPError = %+v, want non-retryable tavily 403", call.name, *httpErr)
+		}
+		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodePermissionDenied {
+			t.Fatalf("%s classified error = %+v, want permission_denied", call.name, info)
+		}
+	}
+	mu.Lock()
+	gotRequests := requests
+	mu.Unlock()
+	if gotRequests != len(calls) {
+		t.Fatalf("server requests = %d, want %d (one per endpoint, no retries)", gotRequests, len(calls))
+	}
+	for i := range 2 {
+		if got := pool.Failures(i); got != 0 {
+			t.Fatalf("Failures(%d) = %d, want 0 after 403", i, got)
+		}
+	}
+	if got := p.AvailableKeys(); got != 2 {
+		t.Fatalf("AvailableKeys() = %d, want 2 after 403", got)
+	}
+}
+
+func TestSearch434ForceFreshCacheFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries once without max_age_hours and succeeds", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu           sync.Mutex
+			requests     int
+			firstBody    searchRequestBody
+			secondBody   searchRequestBody
+			firstHasAge  bool
+			secondHasAge bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body searchRequestBody
+			decodeRequest(t, r, &body)
+			mu.Lock()
+			requests++
+			n := requests
+			switch n {
+			case 1:
+				firstBody = body
+				firstHasAge = body.MaxAgeHours != nil
+			case 2:
+				secondBody = body
+				secondHasAge = body.MaxAgeHours != nil
+			}
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(434)
+				_, _ = io.WriteString(w, `{"detail":"capacity exhausted"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"title":"Cached","url":"https://c.test","content":"cached"}]}`)
+		}))
+		defer srv.Close()
+		pool := keypool.New([]string{"tok-1"})
+		p := tavily.New(tavily.Config{Keys: pool, BaseURL: srv.URL, Client: srv.Client()})
+		out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q", ForceFresh: true})
+		if err != nil {
+			t.Fatalf("Search() error = %v, want cached fallback success", err)
+		}
+		if len(out.Results) != 1 || out.Results[0].Title != "Cached" {
+			t.Fatalf("Results = %+v, want cached result", out.Results)
+		}
+		mu.Lock()
+		gotRequests, gotFirstHasAge, gotSecondHasAge := requests, firstHasAge, secondHasAge
+		gotFirst, gotSecond := firstBody, secondBody
+		mu.Unlock()
+		if gotRequests != 2 {
+			t.Fatalf("server requests = %d, want 2", gotRequests)
+		}
+		if !gotFirstHasAge || gotFirst.MaxAgeHours == nil || *gotFirst.MaxAgeHours != 0 {
+			t.Fatalf("first request max_age_hours = %v, want 0", gotFirst.MaxAgeHours)
+		}
+		if gotSecondHasAge {
+			t.Fatalf("second request max_age_hours = %v, want omitted", *gotSecond.MaxAgeHours)
+		}
+		if got := pool.Failures(0); got != 0 {
+			t.Fatalf("Failures(0) = %d, want 0", got)
+		}
+		if got := p.AvailableKeys(); got != 1 {
+			t.Fatalf("AvailableKeys() = %d, want 1", got)
+		}
+	})
+
+	t.Run("second 434 reports retryable capacity error", func(t *testing.T) {
+		t.Parallel()
+		var requests int
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			requests++
+			mu.Unlock()
+			w.WriteHeader(434)
+			_, _ = io.WriteString(w, `{"detail":"capacity exhausted"}`)
+		}))
+		defer srv.Close()
+		pool := keypool.New([]string{"tok-1"})
+		p := tavily.New(tavily.Config{Keys: pool, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q", ForceFresh: true})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Status != 434 || !httpErr.Retryable {
+			t.Fatalf("HTTPError = %+v, want retryable 434", *httpErr)
+		}
+		mu.Lock()
+		gotRequests := requests
+		mu.Unlock()
+		if gotRequests != 2 {
+			t.Fatalf("server requests = %d, want 2 (one forced, one cached fallback)", gotRequests)
 		}
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,12 +30,17 @@ type searchRequestBody struct {
 			ExcludeDomains []string `json:"exclude_domains"`
 			AfterDate      string   `json:"after_date"`
 		} `json:"source_policy"`
+		FetchPolicy *struct {
+			MaxAgeSeconds        int  `json:"max_age_seconds"`
+			DisableCacheFallback bool `json:"disable_cache_fallback"`
+		} `json:"fetch_policy"`
 	} `json:"advanced_settings"`
 }
 
 type extractRequestBody struct {
-	URLs     []string `json:"urls"`
-	Advanced struct {
+	URLs      []string `json:"urls"`
+	Objective string   `json:"objective"`
+	Advanced  struct {
 		ExcerptSettings struct {
 			MaxCharsPerResult int `json:"max_chars_per_result"`
 		} `json:"excerpt_settings"`
@@ -60,7 +66,7 @@ func TestStatusAndCapabilities(t *testing.T) {
 			t.Fatalf("Capabilities() missing %q: %v", want, caps)
 		}
 	}
-	if caps.Has(provider.CapAnswer) || caps.Has(provider.CapNewsTopic) || caps.Has(provider.CapSocial) {
+	if caps.Has(provider.CapAnswer) || caps.Has(provider.CapNewsTopic) {
 		t.Fatalf("Capabilities() = %v, want only search/extract", caps)
 	}
 	if got := p.AvailableKeys(); got != 2 {
@@ -143,7 +149,6 @@ func TestSearchRequestAndMapping(t *testing.T) {
 		t.Fatalf("headers Content-Type=%q Accept=%q", gotCT, gotAcc)
 	}
 	if !reflect.DeepEqual(gotBody.SearchQueries, []string{"golang concurrency"}) ||
-		gotBody.Objective != "golang concurrency" ||
 		gotBody.Advanced.MaxResults != 5 ||
 		gotBody.MaxCharsTotal != 50000 ||
 		gotBody.Advanced.Location != "us" ||
@@ -162,7 +167,7 @@ func TestSearchRequestAndMapping(t *testing.T) {
 	if err := json.Unmarshal(rawBody, &top); err != nil {
 		t.Fatalf("decode raw top level: %v", err)
 	}
-	for _, forbidden := range []string{"query", "max_results", "excerpts", "to_date", "time_range"} {
+	for _, forbidden := range []string{"query", "max_results", "excerpts", "to_date", "time_range", "objective"} {
 		if _, ok := top[forbidden]; ok {
 			t.Fatalf("raw body has top-level %q: %s", forbidden, rawBody)
 		}
@@ -236,14 +241,15 @@ func TestSearchModeMapping(t *testing.T) {
 		depth string
 		want  string
 	}{
-		{name: "empty omitted", depth: "", want: ""},
-		{name: "default omitted", depth: "default", want: ""},
-		{name: "unknown omitted", depth: "weird", want: ""},
+		{name: "empty defaults fast", depth: "", want: "fast"},
+		{name: "default defaults fast", depth: "default", want: "fast"},
+		{name: "unknown defaults fast", depth: "weird", want: "fast"},
 		{name: "turbo", depth: "turbo", want: "turbo"},
 		{name: "fast", depth: "fast", want: "fast"},
 		{name: "ultra-fast maps fast", depth: "ultra-fast", want: "fast"},
 		{name: "basic", depth: "basic", want: "basic"},
 		{name: "advanced", depth: "advanced", want: "advanced"},
+		{name: "bare deep maps advanced", depth: "deep", want: "advanced"},
 		{name: "deep prefix maps advanced", depth: "deep-research", want: "advanced"},
 		{name: "normalized case", depth: " Turbo ", want: "turbo"},
 	}
@@ -272,8 +278,52 @@ func TestSearchModeMapping(t *testing.T) {
 			if gotBody.Mode != tc.want {
 				t.Fatalf("mode = %q, want %q", gotBody.Mode, tc.want)
 			}
-			if tc.want == "" && strings.Contains(string(rawBody), `"mode"`) {
-				t.Fatalf("raw body = %s, must omit mode", rawBody)
+			if !strings.Contains(string(rawBody), `"mode":"`+tc.want+`"`) {
+				t.Fatalf("raw body = %s, want explicit mode %q", rawBody, tc.want)
+			}
+		})
+	}
+}
+
+func TestSearchTurboDowngradesWithPathPrefixes(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		include  []string
+		exclude  []string
+		wantMode string
+	}{
+		{name: "turbo without paths stays turbo", include: []string{"example.com"}, wantMode: "turbo"},
+		{name: "turbo include path downgrades to fast", include: []string{"example.com/docs"}, wantMode: "fast"},
+		{name: "turbo exclude path downgrades to fast", exclude: []string{"example.com/private/"}, wantMode: "fast"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				gotBody searchRequestBody
+				done    = make(chan struct{})
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				data, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(data, &gotBody)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[]}`)
+			}))
+			defer srv.Close()
+			p := parallel.New(parallel.Config{APIKeys: []string{"k"}, BaseURL: srv.URL, Client: srv.Client()})
+			if _, err := p.Search(context.Background(), provider.SearchQuery{
+				Query:          "q",
+				SearchDepth:    "turbo",
+				IncludeDomains: tc.include,
+				ExcludeDomains: tc.exclude,
+			}); err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			<-done
+			if gotBody.Mode != tc.wantMode {
+				t.Fatalf("mode = %q, want %q", gotBody.Mode, tc.wantMode)
 			}
 		})
 	}
@@ -343,8 +393,218 @@ func TestSearchQueryTruncation(t *testing.T) {
 	if len(gotBody.SearchQueries) != 1 || len([]rune(gotBody.SearchQueries[0])) != 200 {
 		t.Fatalf("search_queries = %d entries of %d runes, want 1 of 200", len(gotBody.SearchQueries), len([]rune(gotBody.SearchQueries[0])))
 	}
-	if len([]rune(gotBody.Objective)) != 5000 {
-		t.Fatalf("objective = %d runes, want 5000", len([]rune(gotBody.Objective)))
+}
+
+func TestSearchQueryAndObjective(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		query         string
+		wantQuery     string
+		wantObjective string
+		checkCompact  bool
+	}{
+		{
+			name:          "short keyword query omits duplicate objective",
+			query:         "golang concurrency",
+			wantQuery:     "golang concurrency",
+			wantObjective: "",
+		},
+		{
+			name:          "padded short query trims and omits duplicate objective",
+			query:         "  golang concurrency  ",
+			wantQuery:     "golang concurrency",
+			wantObjective: "",
+		},
+		{
+			name:          "internal whitespace duplicate objective omitted",
+			query:         "golang   concurrency",
+			wantQuery:     "golang concurrency",
+			wantObjective: "",
+		},
+		{
+			name:          "stopword-only query falls back to bounded words",
+			query:         "the and of to in on with the and",
+			wantObjective: "the and of to in on with the and",
+			checkCompact:  true,
+		},
+		{
+			name:          "long sentence sends original objective and compact keywords",
+			query:         "What is the latest guidance on deploying Go services with graceful shutdown and observability in production environments?",
+			wantObjective: "What is the latest guidance on deploying Go services with graceful shutdown and observability in production environments?",
+			checkCompact:  true,
+		},
+		{
+			name:          "long query truncates objective and query separately",
+			query:         strings.Repeat("word ", 1100),
+			wantObjective: strings.Repeat("word ", 1000),
+			checkCompact:  true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				gotBody searchRequestBody
+				rawBody []byte
+				done    = make(chan struct{})
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				data, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(data, &gotBody)
+				rawBody = append([]byte(nil), data...)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[]}`)
+			}))
+			defer srv.Close()
+			p := parallel.New(parallel.Config{APIKeys: []string{"k"}, BaseURL: srv.URL, Client: srv.Client()})
+			if _, err := p.Search(context.Background(), provider.SearchQuery{Query: tc.query}); err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			<-done
+			if len(gotBody.SearchQueries) != 1 {
+				t.Fatalf("search_queries = %v, want one query", gotBody.SearchQueries)
+			}
+			gotQuery := gotBody.SearchQueries[0]
+			if tc.checkCompact {
+				if gotQuery == "" || len([]rune(gotQuery)) > 200 || len(strings.Fields(gotQuery)) > 6 {
+					t.Fatalf("compact search query = %q (%d runes, %d words), want non-empty <=200 runes and <=6 words",
+						gotQuery, len([]rune(gotQuery)), len(strings.Fields(gotQuery)))
+				}
+				if gotQuery == tc.wantObjective {
+					t.Fatalf("search query and objective are identical (%q)", gotQuery)
+				}
+			} else if gotQuery != tc.wantQuery {
+				t.Fatalf("search_queries[0] = %q, want %q", gotQuery, tc.wantQuery)
+			}
+			if len([]rune(gotBody.Objective)) > 5000 {
+				t.Fatalf("objective has %d runes, want <=5000", len([]rune(gotBody.Objective)))
+			}
+			if gotBody.Objective != tc.wantObjective {
+				// For the very long repeated word case, compare a bounded prefix
+				// to avoid noisy failure output.
+				gotPrefix := gotBody.Objective
+				if len(gotPrefix) > 80 {
+					gotPrefix = gotPrefix[:80]
+				}
+				t.Fatalf("objective prefix = %q (len %d), want len %d", gotPrefix, len([]rune(gotBody.Objective)), len([]rune(tc.wantObjective)))
+			}
+			if tc.wantObjective == "" {
+				if strings.Contains(string(rawBody), `"objective"`) {
+					t.Fatalf("raw body = %s, must omit duplicate objective", rawBody)
+				}
+			} else if !strings.Contains(string(rawBody), `"objective":`) {
+				t.Fatalf("raw body = %s, want objective", rawBody)
+			}
+		})
+	}
+}
+
+func TestSearchForceFreshFetchPolicy(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		forceFresh bool
+		wantSent   bool
+	}{
+		{name: "false omits search fetch policy", forceFresh: false, wantSent: false},
+		{name: "true sends search fetch policy", forceFresh: true, wantSent: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				gotBody searchRequestBody
+				rawBody []byte
+				done    = make(chan struct{})
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				data, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(data, &gotBody)
+				rawBody = append([]byte(nil), data...)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[]}`)
+			}))
+			defer srv.Close()
+			p := parallel.New(parallel.Config{APIKeys: []string{"k"}, BaseURL: srv.URL, Client: srv.Client()})
+			if _, err := p.Search(context.Background(), provider.SearchQuery{
+				Query:      "q",
+				ForceFresh: tc.forceFresh,
+			}); err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			<-done
+			if tc.wantSent {
+				if gotBody.Advanced.FetchPolicy == nil ||
+					gotBody.Advanced.FetchPolicy.MaxAgeSeconds != 600 ||
+					!gotBody.Advanced.FetchPolicy.DisableCacheFallback {
+					t.Fatalf("fetch_policy = %+v, want max_age_seconds 600 disable_cache_fallback true", gotBody.Advanced.FetchPolicy)
+				}
+				if !strings.Contains(string(rawBody), `"fetch_policy":{`) {
+					t.Fatalf("raw body = %s, want nested fetch_policy", rawBody)
+				}
+				if strings.Contains(string(rawBody), `"fetch_policy":{`) && !strings.Contains(string(rawBody), `"advanced_settings":{`) {
+					t.Fatalf("raw body = %s, want fetch_policy under advanced_settings", rawBody)
+				}
+				return
+			}
+			if gotBody.Advanced.FetchPolicy != nil || strings.Contains(string(rawBody), "fetch_policy") {
+				t.Fatalf("raw body = %s, must omit fetch_policy", rawBody)
+			}
+		})
+	}
+}
+
+func TestSearchLocationValidation(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		country string
+		want    string
+	}{
+		{name: "documented US code", country: "US", want: "us"},
+		{name: "country name normalized", country: "United States", want: "us"},
+		{name: "UK alias maps to gb", country: "UK", want: "gb"},
+		{name: "documented JP", country: "jp", want: "jp"},
+		{name: "unsupported SG code dropped", country: "SG", want: ""},
+		{name: "unsupported name dropped", country: "Singapore", want: ""},
+		{name: "unknown code dropped", country: "ZZ", want: ""},
+		{name: "empty omitted", country: "", want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				gotBody searchRequestBody
+				rawBody []byte
+				done    = make(chan struct{})
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				data, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(data, &gotBody)
+				rawBody = append([]byte(nil), data...)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[]}`)
+			}))
+			defer srv.Close()
+			p := parallel.New(parallel.Config{APIKeys: []string{"k"}, BaseURL: srv.URL, Client: srv.Client()})
+			if _, err := p.Search(context.Background(), provider.SearchQuery{
+				Query:   "q",
+				Country: tc.country,
+			}); err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			<-done
+			if gotBody.Advanced.Location != tc.want {
+				t.Fatalf("location = %q, want %q", gotBody.Advanced.Location, tc.want)
+			}
+			if tc.want == "" && strings.Contains(string(rawBody), `"location"`) {
+				t.Fatalf("raw body = %s, must omit unsupported location", rawBody)
+			}
+		})
 	}
 }
 
@@ -353,10 +613,10 @@ func TestSearchSourcePolicyDomainCapAndDate(t *testing.T) {
 	includes := make([]string, 150)
 	excludes := make([]string, 100)
 	for i := range includes {
-		includes[i] = "inc" + string(rune('a'+i%26)) + ".test"
+		includes[i] = fmt.Sprintf("inc%d.test", i)
 	}
 	for i := range excludes {
-		excludes[i] = "exc" + string(rune('a'+i%26)) + ".test"
+		excludes[i] = fmt.Sprintf("exc%d.test", i)
 	}
 	var (
 		gotBody searchRequestBody
@@ -382,8 +642,8 @@ func TestSearchSourcePolicyDomainCapAndDate(t *testing.T) {
 		t.Fatalf("Search() error = %v", err)
 	}
 	<-done
-	if len(gotBody.Advanced.SourcePolicy.IncludeDomains) != 150 || len(gotBody.Advanced.SourcePolicy.ExcludeDomains) != 50 {
-		t.Fatalf("domains include=%d exclude=%d, want 150/50 capped to 200 combined",
+	if len(gotBody.Advanced.SourcePolicy.IncludeDomains) != 100 || len(gotBody.Advanced.SourcePolicy.ExcludeDomains) != 100 {
+		t.Fatalf("domains include=%d exclude=%d, want 100/100 split capped to 200 combined",
 			len(gotBody.Advanced.SourcePolicy.IncludeDomains), len(gotBody.Advanced.SourcePolicy.ExcludeDomains))
 	}
 	if len(gotBody.Advanced.SourcePolicy.IncludeDomains)+len(gotBody.Advanced.SourcePolicy.ExcludeDomains) != 200 {
@@ -395,6 +655,189 @@ func TestSearchSourcePolicyDomainCapAndDate(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotBody.Advanced.SourcePolicy.IncludeDomains[:3], includes[:3]) {
 		t.Fatalf("include domains = %v, want prefix of input", gotBody.Advanced.SourcePolicy.IncludeDomains[:3])
+	}
+	if !reflect.DeepEqual(gotBody.Advanced.SourcePolicy.ExcludeDomains[:3], excludes[:3]) {
+		t.Fatalf("exclude domains = %v, want prefix of input", gotBody.Advanced.SourcePolicy.ExcludeDomains[:3])
+	}
+}
+
+func TestSearchSourcePolicyNormalization(t *testing.T) {
+	t.Parallel()
+	var (
+		gotBody searchRequestBody
+		done    = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		data, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(data, &gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[]}`)
+	}))
+	defer srv.Close()
+	p := parallel.New(parallel.Config{APIKeys: []string{"k"}, BaseURL: srv.URL, Client: srv.Client()})
+	if _, err := p.Search(context.Background(), provider.SearchQuery{
+		Query: "q",
+		IncludeDomains: []string{
+			" https://Example.COM:443/path?x=1 ",
+			"go.dev/",
+			"",
+			"go.dev",
+			"http://sub.go.dev/docs",
+			"bad domain",
+			"*.Example.com/docs/*",
+			"reddit.com/r/LocalLLaMA",
+			" HTTPS://Docs.Example.org/API/* ",
+			".GOV",
+			"https://user@example.com",
+			"example.com:notaport",
+			"https://Site.Test/a/./b/../c/",
+			"site.test/.",
+			"site.test//docs//",
+			"site.test/Docs/",
+		},
+		ExcludeDomains: []string{
+			"HTTPS://Spam.Test/a/b",
+			" https://Spam.Test/a/b ",
+			"spam.test",
+		},
+	}); err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	<-done
+	wantInclude := []string{
+		"example.com/path",
+		"go.dev",
+		"sub.go.dev/docs",
+		"*.example.com/docs/*",
+		"reddit.com/r/LocalLLaMA",
+		"docs.example.org/API/*",
+		".gov",
+		"site.test/a/c",
+		"site.test",
+		"site.test/docs",
+		"site.test/Docs",
+	}
+	wantExclude := []string{"spam.test/a/b", "spam.test"}
+	if !reflect.DeepEqual(gotBody.Advanced.SourcePolicy.IncludeDomains, wantInclude) ||
+		!reflect.DeepEqual(gotBody.Advanced.SourcePolicy.ExcludeDomains, wantExclude) {
+		t.Fatalf("source_policy include=%v exclude=%v, want %v/%v",
+			gotBody.Advanced.SourcePolicy.IncludeDomains, gotBody.Advanced.SourcePolicy.ExcludeDomains,
+			wantInclude, wantExclude)
+	}
+}
+
+func TestSearchSourcePolicyRemovesOverlappingIncludes(t *testing.T) {
+	t.Parallel()
+	var (
+		gotBody searchRequestBody
+		done    = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		data, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(data, &gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[]}`)
+	}))
+	defer srv.Close()
+	p := parallel.New(parallel.Config{APIKeys: []string{"k"}, BaseURL: srv.URL, Client: srv.Client()})
+	if _, err := p.Search(context.Background(), provider.SearchQuery{
+		Query: "q",
+		IncludeDomains: []string{
+			"https://Spam.Test/a/b",
+			"go.dev",
+			"spam.test",
+		},
+		ExcludeDomains: []string{
+			"HTTPS://SPAM.TEST/a/b",
+			" spam.test ",
+		},
+	}); err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	<-done
+	wantInclude := []string{"go.dev"}
+	wantExclude := []string{"spam.test/a/b", "spam.test"}
+	if !reflect.DeepEqual(gotBody.Advanced.SourcePolicy.IncludeDomains, wantInclude) ||
+		!reflect.DeepEqual(gotBody.Advanced.SourcePolicy.ExcludeDomains, wantExclude) {
+		t.Fatalf("source_policy include=%v exclude=%v, want %v/%v (exclude wins on normalized overlaps)",
+			gotBody.Advanced.SourcePolicy.IncludeDomains, gotBody.Advanced.SourcePolicy.ExcludeDomains,
+			wantInclude, wantExclude)
+	}
+}
+
+func TestSearchSourcePolicyKeepsExcludesBeyondCombinedCap(t *testing.T) {
+	t.Parallel()
+	makeDomains := func(prefix string, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("%s%d.test", prefix, i)
+		}
+		return out
+	}
+	tests := []struct {
+		name         string
+		include      []string
+		exclude      []string
+		wantInclude  int
+		wantExclude  int
+		wantExcEqual bool
+	}{
+		{
+			name:         "many includes keep all excludes",
+			include:      makeDomains("inc", 250),
+			exclude:      makeDomains("exc", 50),
+			wantInclude:  150,
+			wantExclude:  50,
+			wantExcEqual: true,
+		},
+		{
+			name:        "single include yields capacity to long exclude list",
+			include:     []string{"inc0.test"},
+			exclude:     makeDomains("exc", 250),
+			wantInclude: 0,
+			wantExclude: 200,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				gotBody searchRequestBody
+				done    = make(chan struct{})
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				data, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(data, &gotBody)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[]}`)
+			}))
+			defer srv.Close()
+			p := parallel.New(parallel.Config{APIKeys: []string{"k"}, BaseURL: srv.URL, Client: srv.Client()})
+			if _, err := p.Search(context.Background(), provider.SearchQuery{
+				Query:          "q",
+				IncludeDomains: tc.include,
+				ExcludeDomains: tc.exclude,
+			}); err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			<-done
+			if len(gotBody.Advanced.SourcePolicy.IncludeDomains) != tc.wantInclude ||
+				len(gotBody.Advanced.SourcePolicy.ExcludeDomains) != tc.wantExclude {
+				t.Fatalf("domains include=%d exclude=%d, want %d/%d",
+					len(gotBody.Advanced.SourcePolicy.IncludeDomains),
+					len(gotBody.Advanced.SourcePolicy.ExcludeDomains),
+					tc.wantInclude, tc.wantExclude)
+			}
+			if tc.wantExcEqual && !reflect.DeepEqual(gotBody.Advanced.SourcePolicy.ExcludeDomains, tc.exclude) {
+				t.Fatalf("exclude domains = %v, want all input excludes", gotBody.Advanced.SourcePolicy.ExcludeDomains)
+			}
+			if tc.wantExclude > 0 && !reflect.DeepEqual(gotBody.Advanced.SourcePolicy.ExcludeDomains, tc.exclude[:tc.wantExclude]) {
+				t.Fatalf("exclude domains = %v, want prefix of input excludes", gotBody.Advanced.SourcePolicy.ExcludeDomains)
+			}
+		})
 	}
 }
 
@@ -469,7 +912,7 @@ func TestSearchKeyFailoverOn401(t *testing.T) {
 
 func TestSearchErrorStatuses(t *testing.T) {
 	t.Parallel()
-	t.Run("402 exhausts keys", func(t *testing.T) {
+	t.Run("402 is terminal without exhausting keys", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu      sync.Mutex
@@ -498,8 +941,11 @@ func TestSearchErrorStatuses(t *testing.T) {
 		if !errors.As(err, &httpErr) {
 			t.Fatalf("error = %v, want *provider.HTTPError", err)
 		}
-		if httpErr.Provider != "parallel" || httpErr.Status != http.StatusPaymentRequired || !httpErr.Retryable {
-			t.Fatalf("HTTPError = %+v, want parallel 402 retryable", *httpErr)
+		if httpErr.Provider != "parallel" || httpErr.Status != http.StatusPaymentRequired || httpErr.Retryable {
+			t.Fatalf("HTTPError = %+v, want non-retryable parallel 402", *httpErr)
+		}
+		if !errors.Is(err, provider.ErrQuotaExhausted) {
+			t.Fatalf("errors.Is(err, ErrQuotaExhausted) = false for %v", err)
 		}
 		mu.Lock()
 		secret := lastKey
@@ -508,11 +954,11 @@ func TestSearchErrorStatuses(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("error leaked API key: %v", err)
 		}
-		if gotCount != 2 {
-			t.Fatalf("requests = %d, want 2 keys attempted on 402", gotCount)
+		if gotCount != 1 {
+			t.Fatalf("requests = %d, want 1 terminal request on 402", gotCount)
 		}
-		if got := p.AvailableKeys(); got != 0 {
-			t.Fatalf("AvailableKeys() = %d, want 0 after 402 exhaustion", got)
+		if got := p.AvailableKeys(); got != 2 {
+			t.Fatalf("AvailableKeys() = %d, want 2 (402 must not penalize keys)", got)
 		}
 	})
 
@@ -624,11 +1070,50 @@ func TestForbiddenTerminalNoKeyRotation(t *testing.T) {
 	}
 }
 
+func TestExtract402TerminalNoKeyRotation(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		requests int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = io.WriteString(w, "no credits")
+	}))
+	defer srv.Close()
+	p := parallel.New(parallel.Config{
+		APIKeys: []string{"par-first", "par-second"},
+		BaseURL: srv.URL,
+		Client:  srv.Client(),
+	})
+	_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+	var httpErr *provider.HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("error = %v, want *provider.HTTPError", err)
+	}
+	if httpErr.Provider != "parallel" || httpErr.Status != http.StatusPaymentRequired || httpErr.Retryable {
+		t.Fatalf("HTTPError = %+v, want non-retryable parallel 402", *httpErr)
+	}
+	mu.Lock()
+	gotRequests := requests
+	mu.Unlock()
+	if gotRequests != 1 {
+		t.Fatalf("requests = %d, want 1 terminal request on 402", gotRequests)
+	}
+	if got := p.AvailableKeys(); got != 2 {
+		t.Fatalf("AvailableKeys() = %d, want 2 (402 must not penalize keys)", got)
+	}
+}
+
 func TestExtractRequestShapeAndMapping(t *testing.T) {
 	t.Parallel()
 	const rawURL = "https://example.com/page"
 	tests := []struct {
 		name          string
+		query         string
 		maxChars      int
 		forceFresh    bool
 		response      string
@@ -639,6 +1124,16 @@ func TestExtractRequestShapeAndMapping(t *testing.T) {
 		wantTruncated bool
 		wantWarnings  []string
 	}{
+		{
+			name:        "forwards objective and prefers final_url",
+			query:       "  focus on pricing  ",
+			maxChars:    100,
+			response:    `{"results":[{"url":"https://example.com/page","final_url":"https://example.com/landed","title":"Moved","full_content":"body"}]}`,
+			wantMax:     100,
+			wantURL:     "https://example.com/landed",
+			wantTitle:   "Moved",
+			wantContent: "body",
+		},
 		{
 			name:          "default max chars selects matching URL",
 			maxChars:      0,
@@ -725,6 +1220,7 @@ func TestExtractRequestShapeAndMapping(t *testing.T) {
 			})
 			res, err := p.Extract(context.Background(), provider.ExtractQuery{
 				URL:        rawURL,
+				Query:      tc.query,
 				MaxChars:   tc.maxChars,
 				ForceFresh: tc.forceFresh,
 			})
@@ -743,6 +1239,12 @@ func TestExtractRequestShapeAndMapping(t *testing.T) {
 			}
 			if !reflect.DeepEqual(gotBody.URLs, []string{rawURL}) {
 				t.Fatalf("urls = %v, want [%s]", gotBody.URLs, rawURL)
+			}
+			if wantObjective := strings.TrimSpace(tc.query); gotBody.Objective != wantObjective {
+				t.Fatalf("objective = %q, want %q", gotBody.Objective, wantObjective)
+			}
+			if tc.query == "" && strings.Contains(string(rawBody), `"objective"`) {
+				t.Fatalf("raw body = %s, must omit objective", rawBody)
 			}
 			if gotBody.Advanced.FullContent.MaxCharsPerResult != tc.wantMax {
 				t.Fatalf("full_content.max_chars_per_result = %d, want %d",
@@ -886,7 +1388,7 @@ func TestExtractEmptyContentAndPerURLErrorMapping(t *testing.T) {
 				_, _ = io.WriteString(w, tc.response)
 			}))
 			defer srv.Close()
-			p := parallel.New(parallel.Config{APIKeys: []string{"k"}, BaseURL: srv.URL, Client: srv.Client()})
+			p := parallel.New(parallel.Config{APIKeys: []string{"parallel-test-key"}, BaseURL: srv.URL, Client: srv.Client()})
 			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: rawURL, MaxChars: 100})
 			if err == nil {
 				t.Fatal("Extract() error = nil, want error")
@@ -898,6 +1400,52 @@ func TestExtractEmptyContentAndPerURLErrorMapping(t *testing.T) {
 			if httpErr.Provider != "parallel" || httpErr.Status != 0 ||
 				httpErr.Body != tc.wantBody || httpErr.Retryable {
 				t.Fatalf("HTTPError = %+v, want provider parallel status 0 body %q", *httpErr, tc.wantBody)
+			}
+		})
+	}
+}
+
+func TestExtractErrorRedactsActiveKey(t *testing.T) {
+	t.Parallel()
+	const secret = "par-secret-123"
+	tests := []struct {
+		name     string
+		response string
+		wantBody string
+	}{
+		{
+			name:     "error content",
+			response: `{"results":[],"errors":[{"url":"https://example.com/page","error_type":"fetch_error","http_status_code":403,"content":"rejected key ` + secret + `"}]}`,
+			wantBody: "rejected key [redacted]",
+		},
+		{
+			name:     "error type fallback",
+			response: `{"results":[],"errors":[{"url":"https://example.com/page","error_type":"rejected ` + secret + `","http_status_code":403}]}`,
+			wantBody: "rejected [redacted]",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.response)
+			}))
+			defer srv.Close()
+			p := parallel.New(parallel.Config{APIKeys: []string{secret}, BaseURL: srv.URL, Client: srv.Client()})
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+			if err == nil {
+				t.Fatal("Extract() error = nil, want error")
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaked API key: %v", err)
+			}
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("error = %v, want *provider.HTTPError", err)
+			}
+			if httpErr.Body != tc.wantBody {
+				t.Fatalf("HTTPError.Body = %q, want %q", httpErr.Body, tc.wantBody)
 			}
 		})
 	}
@@ -940,5 +1488,45 @@ func TestExtractKeyFailoverOn401(t *testing.T) {
 	mu.Unlock()
 	if !reflect.DeepEqual(gotAuths, []string{"par-first", "par-second"}) {
 		t.Fatalf("x-api-key sequence = %v, want [par-first par-second]", gotAuths)
+	}
+}
+
+func TestExtractAdvertisesOnlyMarkdownFormat(t *testing.T) {
+	t.Parallel()
+	info, ok := provider.ProviderInfoByName("parallel")
+	if !ok {
+		t.Fatal("parallel missing from provider registry")
+	}
+	if !reflect.DeepEqual(info.ExtractCaps.Formats, []provider.ExtractFormat{provider.FormatMarkdown}) {
+		t.Fatalf("parallel ExtractCaps.Formats = %v, want [markdown]", info.ExtractCaps.Formats)
+	}
+	var (
+		rawBody []byte
+		done    = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		rawBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"url":"https://example.com/page","title":"T","full_content":"markdown body"}]}`)
+	}))
+	defer srv.Close()
+	p := parallel.New(parallel.Config{APIKeys: []string{"k"}, BaseURL: srv.URL, Client: srv.Client()})
+	res, err := p.Extract(context.Background(), provider.ExtractQuery{
+		URL:      "https://example.com/page",
+		Formats:  []string{"text"},
+		MaxChars: 100,
+	})
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	<-done
+	if res.Content != "markdown body" {
+		t.Fatalf("Content = %q, want markdown body", res.Content)
+	}
+	for _, forbidden := range []string{`"formats"`, `"format"`} {
+		if strings.Contains(string(rawBody), forbidden) {
+			t.Fatalf("raw body = %s, must not claim unsupported %s", rawBody, forbidden)
+		}
 	}
 }

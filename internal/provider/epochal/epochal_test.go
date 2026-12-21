@@ -34,6 +34,17 @@ type fetchRequestBody struct {
 	MaxCharacters int    `json:"max_characters"`
 }
 
+func testMonthsAgo(now time.Time, months int) time.Time {
+	target := time.Date(now.Year(), now.Month()-time.Month(months), 1,
+		now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location())
+	day := now.Day()
+	if last := target.AddDate(0, 1, -1).Day(); day > last {
+		day = last
+	}
+	return time.Date(target.Year(), target.Month(), day,
+		now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location())
+}
+
 func TestStatusAndCapabilities(t *testing.T) {
 	t.Parallel()
 	p := epochal.New(epochal.Config{APIKeys: []string{"k1", "k2"}})
@@ -46,7 +57,7 @@ func TestStatusAndCapabilities(t *testing.T) {
 			t.Fatalf("Capabilities() missing %q: %v", want, caps)
 		}
 	}
-	if caps.Has(provider.CapAnswer) || caps.Has(provider.CapNewsTopic) || caps.Has(provider.CapSocial) {
+	if caps.Has(provider.CapAnswer) || caps.Has(provider.CapNewsTopic) {
 		t.Fatalf("Capabilities() = %v, want only search/extract", caps)
 	}
 	if got := p.AvailableKeys(); got != 2 {
@@ -353,9 +364,23 @@ func TestSearchDateNormalization(t *testing.T) {
 		{
 			name:       "RFC3339 passes through in UTC",
 			from:       "2026-03-04T05:06:07Z",
-			to:         "2026-03-04T05:06:07Z",
+			to:         "2026-03-05T05:06:07Z",
 			wantAfter:  "2026-03-04T05:06:07Z",
-			wantBefore: "2026-03-04T05:06:07Z",
+			wantBefore: "2026-03-05T05:06:07Z",
+		},
+		{
+			name:       "inverted dates are swapped",
+			from:       "2026-02-01",
+			to:         "2026-01-01",
+			wantAfter:  "2026-01-01T00:00:00Z",
+			wantBefore: "2026-02-01T23:59:59Z",
+		},
+		{
+			name:       "equal instants are omitted because before must be later",
+			from:       "2026-03-04T05:06:07Z",
+			to:         "2026-03-04T05:06:07Z",
+			wantAfter:  "",
+			wantBefore: "",
 		},
 		{
 			name:       "RFC3339 offsets convert to UTC",
@@ -453,7 +478,8 @@ func TestSearchCountryNormalization(t *testing.T) {
 		{name: "full name maps to code", country: "united states", want: "US"},
 		{name: "trimmed full name maps to code", country: "  United States  ", want: "US"},
 		{name: "united kingdom maps to GB", country: "united kingdom", want: "GB"},
-		{name: "unknown code omitted", country: "ZZ", want: ""},
+		{name: "unknown two-letter code accepted uppercased", country: "zz", want: "ZZ"},
+		{name: "unknown name omitted", country: "atlantis", want: ""},
 		{name: "empty omitted", country: "", want: ""},
 	}
 	for _, tc := range tests {
@@ -501,7 +527,7 @@ func TestSearchCountryNormalization(t *testing.T) {
 func TestSearchErrors(t *testing.T) {
 	t.Parallel()
 
-	t.Run("402 exhausts key and triggers team cooldown", func(t *testing.T) {
+	t.Run("402 is terminal with team cooldown and does not penalize keys", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu       sync.Mutex
@@ -529,23 +555,17 @@ func TestSearchErrors(t *testing.T) {
 			t.Fatalf("Search() error = %v, want *provider.HTTPError", err)
 		}
 		if httpErr.Provider != "epochal" || httpErr.Status != http.StatusPaymentRequired ||
-			httpErr.Body != "no credits" || !httpErr.Retryable || httpErr.RetryAfter != 60*time.Second {
-			t.Fatalf("HTTPError = %+v, want retryable epochal 402 with 60s cooldown", *httpErr)
+			httpErr.Body != "no credits" || httpErr.Retryable || httpErr.RetryAfter != 0 {
+			t.Fatalf("HTTPError = %+v, want non-retryable terminal epochal 402", *httpErr)
 		}
 		if !errors.Is(err, provider.ErrQuotaExhausted) {
 			t.Fatalf("errors.Is(err, ErrQuotaExhausted) = false for %v", err)
 		}
-		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeQuotaExceeded {
-			t.Fatalf("classified error = %+v, want quota_exceeded", info)
+		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeQuotaExceeded || info.Retryable {
+			t.Fatalf("classified error = %+v, want non-retryable quota_exceeded", info)
 		}
-		mu.Lock()
-		gotRequests, gotKeys := requests, append([]string(nil), keys...)
-		mu.Unlock()
-		if gotRequests != 1 || !reflect.DeepEqual(gotKeys, []string{"epochal-first"}) {
-			t.Fatalf("requests = %d keys = %v, want single request with first key (team cooldown must stop rotation)", gotRequests, gotKeys)
-		}
-		if got := p.AvailableKeys(); got != 1 {
-			t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
+		if got := p.AvailableKeys(); got != 2 {
+			t.Fatalf("AvailableKeys() = %d, want 2 (terminal 402 must not penalize or cool keys)", got)
 		}
 
 		_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
@@ -553,17 +573,115 @@ func TestSearchErrors(t *testing.T) {
 			t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
 		}
 		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") || httpErr.RetryAfter <= 0 {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter", *httpErr)
+			!strings.Contains(httpErr.Body, "provider team cooldown active") ||
+			httpErr.RetryAfter <= 0 || httpErr.RetryAfter > 5*time.Minute {
+			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown within 5m", *httpErr)
 		}
 		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
 			t.Fatalf("follow-up classified error = %+v, want rate_limited", info)
 		}
 		mu.Lock()
-		gotRequests = requests
+		gotRequests, gotKeys := requests, append([]string(nil), keys...)
 		mu.Unlock()
-		if gotRequests != 1 {
-			t.Fatalf("follow-up requests = %d, want no additional upstream request", gotRequests)
+		if gotRequests != 1 || !reflect.DeepEqual(gotKeys, []string{"epochal-first"}) {
+			t.Fatalf("requests = %d keys = %v, want single request with first key", gotRequests, gotKeys)
+		}
+	})
+
+	t.Run("403 is terminal with team cooldown and does not penalize keys", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			requests int
+			keys     []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			requests++
+			keys = append(keys, r.Header.Get("x-api-key"))
+			mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "forbidden")
+		}))
+		defer srv.Close()
+
+		p := epochal.New(epochal.Config{
+			APIKeys: []string{"epochal-first", "epochal-second"},
+			BaseURL: srv.URL,
+			Client:  srv.Client(),
+		})
+		_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("Search() error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Provider != "epochal" || httpErr.Status != http.StatusForbidden ||
+			httpErr.Body != "forbidden" || httpErr.Retryable {
+			t.Fatalf("HTTPError = %+v, want non-retryable terminal epochal 403", *httpErr)
+		}
+		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodePermissionDenied || info.Retryable {
+			t.Fatalf("classified error = %+v, want non-retryable permission_denied", info)
+		}
+		if got := p.AvailableKeys(); got != 2 {
+			t.Fatalf("AvailableKeys() = %d, want 2 (terminal 403 must not penalize or cool keys)", got)
+		}
+
+		_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
+			!strings.Contains(httpErr.Body, "provider team cooldown active") ||
+			httpErr.RetryAfter <= 0 || httpErr.RetryAfter > 5*time.Minute {
+			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown within 5m", *httpErr)
+		}
+		mu.Lock()
+		gotRequests, gotKeys := requests, append([]string(nil), keys...)
+		mu.Unlock()
+		if gotRequests != 1 || !reflect.DeepEqual(gotKeys, []string{"epochal-first"}) {
+			t.Fatalf("requests = %d keys = %v, want single request with first key", gotRequests, gotKeys)
+		}
+	})
+
+	t.Run("401 strikes the key and rotates to the next key", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			requests int
+			keys     []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			requests++
+			keys = append(keys, r.Header.Get("x-api-key"))
+			n := requests
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, "invalid api key")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[]}`)
+		}))
+		defer srv.Close()
+
+		p := epochal.New(epochal.Config{
+			APIKeys: []string{"epochal-first", "epochal-second"},
+			BaseURL: srv.URL,
+			Client:  srv.Client(),
+		})
+		if _, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"}); err != nil {
+			t.Fatalf("Search() error = %v, want rotation past 401", err)
+		}
+		mu.Lock()
+		gotRequests, gotKeys := requests, append([]string(nil), keys...)
+		mu.Unlock()
+		if gotRequests != 2 || !reflect.DeepEqual(gotKeys, []string{"epochal-first", "epochal-second"}) {
+			t.Fatalf("requests = %d keys = %v, want rotation to second key after 401", gotRequests, gotKeys)
+		}
+		if got := p.AvailableKeys(); got != 1 {
+			t.Fatalf("AvailableKeys() = %d, want 1 (401 must strike and cool the first key)", got)
 		}
 	})
 
@@ -600,8 +718,8 @@ func TestSearchErrors(t *testing.T) {
 			httpErr.Retryable || httpErr.UpstreamCode != "query_refused" || httpErr.RequestID != "req-422" {
 			t.Fatalf("HTTPError = %+v, want non-retryable epochal 422 upstream_code query_refused request_id req-422", *httpErr)
 		}
-		if !strings.Contains(httpErr.Body, "query_refused") {
-			t.Fatalf("HTTPError.Body = %q, want upstream error detail preserved", httpErr.Body)
+		if httpErr.Body != "query refused" {
+			t.Fatalf("HTTPError.Body = %q, want readable upstream error message", httpErr.Body)
 		}
 		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeInvalidRequest || info.UpstreamCode != "query_refused" || info.Retryable {
 			t.Fatalf("classified error = %+v, want non-retryable invalid_request with upstream_code query_refused", info)
@@ -628,7 +746,7 @@ func TestSearchErrors(t *testing.T) {
 			want       time.Duration
 		}{
 			{name: "Retry-After seconds", retryAfter: "7", want: 7 * time.Second},
-			{name: "missing Retry-After uses default cooldown", retryAfter: "", want: time.Second},
+			{name: "missing Retry-After uses 10s default cooldown", retryAfter: "", want: 10 * time.Second},
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
@@ -740,7 +858,7 @@ func TestExtractRequestHeadersAndMaxChars(t *testing.T) {
 		{name: "zero uses default max chars", maxInput: 0, forceFresh: false, wantMax: 8000, wantCache: "max-age=0"},
 		{name: "negative uses default max chars", maxInput: -5, forceFresh: false, wantMax: 8000, wantCache: "max-age=0"},
 		{name: "explicit max chars", maxInput: 1234, forceFresh: false, wantMax: 1234, wantCache: "max-age=0"},
-		{name: "force fresh sends no-store", maxInput: 100, forceFresh: true, wantMax: 100, wantCache: "no-store"},
+		{name: "force fresh sends no-store and stale-if-error hint", maxInput: 100, forceFresh: true, wantMax: 100, wantCache: "no-store, stale-if-error=0"},
 		{name: "exact max chars limit", maxInput: 1_000_000, forceFresh: false, wantMax: 1_000_000, wantCache: "max-age=0"},
 		{name: "above limit clamps", maxInput: 1_000_001, forceFresh: false, wantMax: 1_000_000, wantCache: "max-age=0"},
 	}
@@ -902,22 +1020,22 @@ func TestExtractErrors(t *testing.T) {
 		}{
 			{
 				name:     "site status and message",
-				response: `{"status":"error","page_error":{"http_status_code":404,"message":"Not Found"}}`,
+				response: `{"request_id":"req-fetch","status":"error","page_error":{"http_status_code":404,"message":"Not Found"}}`,
 				wantBody: "page HTTP 404: Not Found",
 			},
 			{
 				name:     "message without http status",
-				response: `{"status":"error","page_error":{"message":"blocked by robots"}}`,
+				response: `{"request_id":"req-fetch","status":"error","page_error":{"message":"blocked by robots"}}`,
 				wantBody: "blocked by robots",
 			},
 			{
 				name:     "error status without page_error",
-				response: `{"status":"error"}`,
+				response: `{"request_id":"req-fetch","status":"error"}`,
 				wantBody: "fetch failed",
 			},
 			{
 				name:     "non-success status with page_error",
-				response: `{"status":"failed","page_error":{"http_status_code":503,"message":"upstream unavailable"}}`,
+				response: `{"request_id":"req-fetch","status":"failed","page_error":{"http_status_code":503,"message":"upstream unavailable"}}`,
 				wantBody: "page HTTP 503: upstream unavailable",
 			},
 		}
@@ -948,8 +1066,8 @@ func TestExtractErrors(t *testing.T) {
 					t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
 				}
 				if httpErr.Provider != "epochal" || httpErr.Status != 0 ||
-					httpErr.Retryable || httpErr.Body != tc.wantBody {
-					t.Fatalf("HTTPError = %+v, want non-retryable epochal status 0 body %q", *httpErr, tc.wantBody)
+					httpErr.Retryable || httpErr.Body != tc.wantBody || httpErr.RequestID != "req-fetch" {
+					t.Fatalf("HTTPError = %+v, want non-retryable epochal status 0 body %q request id req-fetch", *httpErr, tc.wantBody)
 				}
 				if res.Content != "" {
 					t.Fatalf("Content = %q on failure, want empty", res.Content)
@@ -964,6 +1082,34 @@ func TestExtractErrors(t *testing.T) {
 					t.Fatalf("AvailableKeys() = %d, want 2 (page error must not penalize keys)", got)
 				}
 			})
+		}
+	})
+
+	t.Run("http error preserves upstream code and request id", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":{"type":"url_not_allowed","message":"This URL can't be fetched.","request_id":"req-403"}}`)
+		}))
+		defer srv.Close()
+
+		p := epochal.New(epochal.Config{
+			APIKeys: []string{"epochal-first", "epochal-second"},
+			BaseURL: srv.URL,
+			Client:  srv.Client(),
+		})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Provider != "epochal" || httpErr.Status != http.StatusForbidden || httpErr.Retryable ||
+			httpErr.UpstreamCode != "url_not_allowed" || httpErr.RequestID != "req-403" {
+			t.Fatalf("HTTPError = %+v, want non-retryable epochal 403 with upstream code and request id", *httpErr)
+		}
+		if got := p.AvailableKeys(); got != 2 {
+			t.Fatalf("AvailableKeys() = %d, want 2 (403 terminal must not penalize keys)", got)
 		}
 	})
 
@@ -1024,4 +1170,563 @@ func TestExtractErrors(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSearchTimeRangeMapping(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name            string
+		timeRange       string
+		from            string
+		to              string
+		offset          func(time.Time) time.Time
+		wantAfterExact  string
+		wantBeforeExact string
+		wantAfterEmpty  bool
+		wantBeforeEmpty bool
+		wantBeforeNow   bool
+	}{
+		{
+			name:          "day maps to relative window ending now",
+			timeRange:     "day",
+			offset:        func(now time.Time) time.Time { return now.Add(-24 * time.Hour) },
+			wantBeforeNow: true,
+		},
+		{
+			name:          "week maps to relative window ending now",
+			timeRange:     "week",
+			offset:        func(now time.Time) time.Time { return now.Add(-7 * 24 * time.Hour) },
+			wantBeforeNow: true,
+		},
+		{
+			name:          "month maps to relative window ending now",
+			timeRange:     "month",
+			offset:        func(now time.Time) time.Time { return testMonthsAgo(now, 1) },
+			wantBeforeNow: true,
+		},
+		{
+			name:          "year maps to relative window ending now",
+			timeRange:     "year",
+			offset:        func(now time.Time) time.Time { return testMonthsAgo(now, 12) },
+			wantBeforeNow: true,
+		},
+		{
+			name:            "FromDate absolute wins over TimeRange",
+			timeRange:       "week",
+			from:            "2026-01-01",
+			wantAfterExact:  "2026-01-01T00:00:00Z",
+			wantBeforeEmpty: true,
+		},
+		{
+			name:            "ToDate overrides the relative upper bound",
+			timeRange:       "week",
+			to:              "2099-01-01",
+			offset:          func(now time.Time) time.Time { return now.Add(-7 * 24 * time.Hour) },
+			wantBeforeExact: "2099-01-01T23:59:59Z",
+		},
+		{
+			name:            "older absolute ToDate drops conflicting relative window",
+			timeRange:       "week",
+			to:              "2020-01-01",
+			wantAfterEmpty:  true,
+			wantBeforeExact: "2020-01-01T23:59:59Z",
+		},
+		{
+			name:            "unknown time range omitted",
+			timeRange:       "decade",
+			wantAfterEmpty:  true,
+			wantBeforeEmpty: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				gotBody searchRequestBody
+				done    = make(chan struct{})
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read body: %v", err)
+				} else if err := json.Unmarshal(data, &gotBody); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[]}`)
+			}))
+			defer srv.Close()
+
+			p := epochal.New(epochal.Config{APIKeys: []string{"epochal-key"}, BaseURL: srv.URL, Client: srv.Client()})
+			before := time.Now().UTC()
+			if _, err := p.Search(context.Background(), provider.SearchQuery{
+				Query:     "q",
+				TimeRange: tc.timeRange,
+				FromDate:  tc.from,
+				ToDate:    tc.to,
+			}); err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			after := time.Now().UTC()
+			<-done
+
+			if tc.wantAfterExact != "" && gotBody.PublishedAfter != tc.wantAfterExact {
+				t.Fatalf("published_after = %q, want %q", gotBody.PublishedAfter, tc.wantAfterExact)
+			}
+			if tc.wantAfterEmpty && gotBody.PublishedAfter != "" {
+				t.Fatalf("published_after = %q, want omitted", gotBody.PublishedAfter)
+			}
+			if tc.wantBeforeExact != "" && gotBody.PublishedBefore != tc.wantBeforeExact {
+				t.Fatalf("published_before = %q, want %q", gotBody.PublishedBefore, tc.wantBeforeExact)
+			}
+			if tc.wantBeforeEmpty && gotBody.PublishedBefore != "" {
+				t.Fatalf("published_before = %q, want omitted", gotBody.PublishedBefore)
+			}
+			if tc.offset != nil {
+				parsed, err := time.Parse(time.RFC3339, gotBody.PublishedAfter)
+				if err != nil {
+					t.Fatalf("published_after = %q, want RFC3339: %v", gotBody.PublishedAfter, err)
+				}
+				earliest := tc.offset(before).Add(-2 * time.Second)
+				latest := tc.offset(after).Add(2 * time.Second)
+				if parsed.Before(earliest) || parsed.After(latest) {
+					t.Fatalf("published_after = %q, want within [%s, %s]",
+						gotBody.PublishedAfter, earliest.Format(time.RFC3339), latest.Format(time.RFC3339))
+				}
+			}
+			if tc.wantBeforeNow {
+				parsed, err := time.Parse(time.RFC3339, gotBody.PublishedBefore)
+				if err != nil {
+					t.Fatalf("published_before = %q, want RFC3339: %v", gotBody.PublishedBefore, err)
+				}
+				if parsed.Before(before.Add(-2*time.Second)) || parsed.After(after.Add(2*time.Second)) {
+					t.Fatalf("published_before = %q, want effective upper bound around now", gotBody.PublishedBefore)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchDomainNormalization(t *testing.T) {
+	t.Parallel()
+
+	t.Run("normalizes entries removes overlap and drops invalid", func(t *testing.T) {
+		t.Parallel()
+		var (
+			gotBody searchRequestBody
+			done    = make(chan struct{})
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+			} else if err := json.Unmarshal(data, &gotBody); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[]}`)
+		}))
+		defer srv.Close()
+
+		p := epochal.New(epochal.Config{APIKeys: []string{"epochal-key"}, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Search(context.Background(), provider.SearchQuery{
+			Query: "q",
+			IncludeDomains: []string{
+				"  HTTPS://Go.Dev/docs/  ",
+				"go.dev/docs",
+				"example.com",
+				"",
+				"   ",
+				"not a domain",
+				"ftp://bad.test",
+				"bad..test",
+				".leading.test",
+				"trailing.test..",
+				"-hyphen.test",
+				"*.wild.test",
+				"portsite.test:8080/path?x=1#frag",
+			},
+			ExcludeDomains: []string{
+				"Go.Dev/docs",
+				"Spam.Test",
+				"https://spam.test/",
+				"*spam*",
+				"bad..test",
+				"example.com:9999/a/b/?x=1",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		<-done
+		wantInclude := []string{"go.dev/docs", "example.com", "portsite.test/path"}
+		wantExclude := []string{"spam.test", "*spam*"}
+		if !reflect.DeepEqual(gotBody.Domains, wantInclude) {
+			t.Fatalf("domains = %v, want %v", gotBody.Domains, wantInclude)
+		}
+		if !reflect.DeepEqual(gotBody.ExcludeDomains, wantExclude) {
+			t.Fatalf("exclude_domains = %v, want %v", gotBody.ExcludeDomains, wantExclude)
+		}
+	})
+
+	t.Run("literal include overlaps wildcard exclude", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name        string
+			include     string
+			exclude     string
+			wantExclude []string
+		}{
+			{
+				name:        "wildcard exclude covers included subdomain",
+				include:     "docs.example.com",
+				exclude:     "*.example.com",
+				wantExclude: nil,
+			},
+			{
+				name:        "wildcard exclude covers included subdomain path",
+				include:     "docs.example.com/api",
+				exclude:     "*.example.com",
+				wantExclude: nil,
+			},
+			{
+				name:        "wildcard exclude path overlaps included path",
+				include:     "docs.example.com/api",
+				exclude:     "*.example.com/api",
+				wantExclude: nil,
+			},
+			{
+				name:        "disjoint wildcard exclude path stays",
+				include:     "docs.example.com/docs",
+				exclude:     "*.example.com/api",
+				wantExclude: []string{"*.example.com/api"},
+			},
+			{
+				name:        "unrelated wildcard exclude stays",
+				include:     "docs.example.com",
+				exclude:     "*.other.test",
+				wantExclude: []string{"*.other.test"},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var (
+					gotBody searchRequestBody
+					done    = make(chan struct{})
+				)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer close(done)
+					data, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("read body: %v", err)
+					} else if err := json.Unmarshal(data, &gotBody); err != nil {
+						t.Errorf("decode body: %v", err)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"results":[]}`)
+				}))
+				defer srv.Close()
+
+				p := epochal.New(epochal.Config{APIKeys: []string{"epochal-key"}, BaseURL: srv.URL, Client: srv.Client()})
+				if _, err := p.Search(context.Background(), provider.SearchQuery{
+					Query:          "q",
+					IncludeDomains: []string{tc.include},
+					ExcludeDomains: []string{tc.exclude},
+				}); err != nil {
+					t.Fatalf("Search() error = %v", err)
+				}
+				<-done
+				if !reflect.DeepEqual(gotBody.Domains, []string{tc.include}) {
+					t.Fatalf("domains = %v, want [%s]", gotBody.Domains, tc.include)
+				}
+				if !reflect.DeepEqual(gotBody.ExcludeDomains, tc.wantExclude) {
+					t.Fatalf("exclude_domains = %v, want %v", gotBody.ExcludeDomains, tc.wantExclude)
+				}
+			})
+		}
+	})
+
+	t.Run("caps combined include and exclude at 200 entries", func(t *testing.T) {
+		t.Parallel()
+		var (
+			gotBody searchRequestBody
+			done    = make(chan struct{})
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+			} else if err := json.Unmarshal(data, &gotBody); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[]}`)
+		}))
+		defer srv.Close()
+
+		var include, exclude []string
+		for i := range 250 {
+			label := strings.Repeat("a", i/26+1) + string(rune('a'+i%26))
+			excludeLabel := strings.Repeat("b", i/26+1) + string(rune('a'+i%26))
+			include = append(include, label+".test")
+			exclude = append(exclude, excludeLabel+".test")
+		}
+		p := epochal.New(epochal.Config{APIKeys: []string{"epochal-key"}, BaseURL: srv.URL, Client: srv.Client()})
+		if _, err := p.Search(context.Background(), provider.SearchQuery{
+			Query:          "q",
+			IncludeDomains: include,
+			ExcludeDomains: exclude,
+		}); err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		<-done
+		if len(gotBody.Domains)+len(gotBody.ExcludeDomains) != 200 {
+			t.Fatalf("combined domains = %d, want 200", len(gotBody.Domains)+len(gotBody.ExcludeDomains))
+		}
+		if len(gotBody.Domains) != 100 || len(gotBody.ExcludeDomains) != 100 {
+			t.Fatalf("include=%d exclude=%d, want 100/100", len(gotBody.Domains), len(gotBody.ExcludeDomains))
+		}
+	})
+}
+
+func TestSearchQueryTruncation(t *testing.T) {
+	t.Parallel()
+	var (
+		gotBody searchRequestBody
+		done    = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		} else if err := json.Unmarshal(data, &gotBody); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[]}`)
+	}))
+	defer srv.Close()
+
+	p := epochal.New(epochal.Config{APIKeys: []string{"epochal-key"}, BaseURL: srv.URL, Client: srv.Client()})
+	longQuery := strings.Repeat("é", 1500)
+	if _, err := p.Search(context.Background(), provider.SearchQuery{Query: longQuery}); err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	<-done
+	if got := gotBody.Query; len([]rune(got)) != 1000 || got != strings.Repeat("é", 1000) {
+		t.Fatalf("query length = %d runes, want 1000-rune prefix", len([]rune(got)))
+	}
+}
+
+func TestSearchIncludeTextBoundAndSnippet(t *testing.T) {
+	t.Parallel()
+	var (
+		gotBody searchRequestBody
+		done    = make(chan struct{})
+	)
+	body := strings.Repeat("a", 60_000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		} else if err := json.Unmarshal(data, &gotBody); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[`+
+			`{"title":"Long","url":"https://long.test","snippet":"","text":"`+body+`"},`+
+			`{"title":"LongSnippet","url":"https://snippet.test","snippet":"`+strings.Repeat("s", 1000)+`","text":""}]}`)
+	}))
+	defer srv.Close()
+
+	p := epochal.New(epochal.Config{APIKeys: []string{"epochal-key"}, BaseURL: srv.URL, Client: srv.Client()})
+	out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q", IncludeContent: true})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	<-done
+	if !gotBody.IncludeText {
+		t.Fatal("include_text = false, want true")
+	}
+	if len(out.Results) != 2 {
+		t.Fatalf("len(Results) = %d, want 2", len(out.Results))
+	}
+	first := out.Results[0]
+	if len([]rune(first.Content)) != 50_000 {
+		t.Fatalf("content runes = %d, want 50000", len([]rune(first.Content)))
+	}
+	if first.Snippet == "" || len([]rune(first.Snippet)) > 300 || first.Snippet == first.Content ||
+		!strings.HasPrefix(first.Content, first.Snippet) {
+		t.Fatalf("snippet = %q (runes %d), want short prefix excerpt of content", first.Snippet, len([]rune(first.Snippet)))
+	}
+	second := out.Results[1]
+	if len([]rune(second.Snippet)) != 300 {
+		t.Fatalf("second snippet runes = %d, want 300", len([]rune(second.Snippet)))
+	}
+}
+
+func TestExtractStaleSourceWarning(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		source   string
+		wantWarn bool
+	}{
+		{name: "live source has no warning", source: "live", wantWarn: false},
+		{name: "cached source within accepted age has no warning", source: "cached", wantWarn: false},
+		{name: "stale source warns", source: "stale", wantWarn: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"status":"success","source":"`+tc.source+`","url":"https://example.com/page","content":"ok"}`)
+			}))
+			defer srv.Close()
+
+			p := epochal.New(epochal.Config{APIKeys: []string{"epochal-key"}, BaseURL: srv.URL, Client: srv.Client()})
+			res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+			if err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			if !tc.wantWarn {
+				if len(res.Warnings) != 0 {
+					t.Fatalf("Warnings = %v, want none", res.Warnings)
+				}
+				return
+			}
+			if len(res.Warnings) != 1 || !strings.Contains(strings.ToLower(res.Warnings[0]), "stale") ||
+				!strings.Contains(strings.ToLower(res.Warnings[0]), "cache") {
+				t.Fatalf("Warnings = %v, want clear stale-cache warning", res.Warnings)
+			}
+			if res.Content != "ok" {
+				t.Fatalf("Content = %q, want stale content returned with warning", res.Content)
+			}
+		})
+	}
+}
+
+func TestExtractTerminalStatusesNoKeyRotation(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusPaymentRequired, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu       sync.Mutex
+				requests int
+				keys     []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				requests++
+				keys = append(keys, r.Header.Get("x-api-key"))
+				mu.Unlock()
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "terminal")
+			}))
+			defer srv.Close()
+
+			p := epochal.New(epochal.Config{
+				APIKeys: []string{"epochal-first", "epochal-second"},
+				BaseURL: srv.URL,
+				Client:  srv.Client(),
+			})
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+			}
+			if httpErr.Provider != "epochal" || httpErr.Status != status || httpErr.Retryable {
+				t.Fatalf("HTTPError = %+v, want non-retryable terminal epochal %d", *httpErr, status)
+			}
+			if got := p.AvailableKeys(); got != 2 {
+				t.Fatalf("AvailableKeys() = %d, want 2 (terminal status must not penalize keys)", got)
+			}
+
+			_, err = p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("follow-up Extract() error = %v, want *provider.HTTPError", err)
+			}
+			if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
+				!strings.Contains(httpErr.Body, "provider team cooldown active") {
+				t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown", *httpErr)
+			}
+			mu.Lock()
+			gotRequests, gotKeys := requests, append([]string(nil), keys...)
+			mu.Unlock()
+			if gotRequests != 1 || !reflect.DeepEqual(gotKeys, []string{"epochal-first"}) {
+				t.Fatalf("requests = %d keys = %v, want single request with first key", gotRequests, gotKeys)
+			}
+		})
+	}
+}
+
+func TestExtractEnvelopeErrorRedactsAPIKey(t *testing.T) {
+	t.Parallel()
+	const secret = "epochal-super-secret-key"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"request_id":"req-`+secret+`","status":"error",`+
+			`"page_error":{"http_status_code":403,"message":"blocked key `+secret+`"}}`)
+	}))
+	defer srv.Close()
+
+	p := epochal.New(epochal.Config{APIKeys: []string{secret}, BaseURL: srv.URL, Client: srv.Client()})
+	_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+	if err == nil {
+		t.Fatal("Extract() error = nil, want error")
+	}
+	var httpErr *provider.HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+	}
+	for name, value := range map[string]string{
+		"error":        err.Error(),
+		"Body":         httpErr.Body,
+		"RequestID":    httpErr.RequestID,
+		"UpstreamCode": httpErr.UpstreamCode,
+	} {
+		if strings.Contains(value, secret) {
+			t.Fatalf("%s leaked API key: %q", name, value)
+		}
+	}
+	if !strings.Contains(httpErr.Body, "page HTTP 403:") || !strings.Contains(httpErr.Body, "[redacted]") {
+		t.Fatalf("HTTPError.Body = %q, want status details and redaction marker", httpErr.Body)
+	}
+	if !strings.HasPrefix(httpErr.RequestID, "req-") {
+		t.Fatalf("HTTPError.RequestID = %q, want non-secret metadata preserved", httpErr.RequestID)
+	}
+}
+
+func TestExtractStaleWarningRedactsAPIKey(t *testing.T) {
+	t.Parallel()
+	const secret = "epochal-super-secret-key"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"request_id":"req-ok","status":"success","source":"stale-`+secret+`",`+
+			`"url":"https://example.com/page","title":"Page","content":"body"}`)
+	}))
+	defer srv.Close()
+
+	p := epochal.New(epochal.Config{APIKeys: []string{secret}, BaseURL: srv.URL, Client: srv.Client()})
+	res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	if len(res.Warnings) != 1 {
+		t.Fatalf("Warnings = %v, want one stale warning", res.Warnings)
+	}
+	if strings.Contains(res.Warnings[0], secret) {
+		t.Fatalf("stale warning leaked API key: %q", res.Warnings[0])
+	}
+	if !strings.Contains(res.Warnings[0], "[redacted]") {
+		t.Fatalf("stale warning = %q, want redaction marker", res.Warnings[0])
+	}
 }

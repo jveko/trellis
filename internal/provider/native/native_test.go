@@ -2,20 +2,31 @@ package native_test
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/provider/native"
 )
+
+func TestMain(m *testing.M) {
+	provider.DisablePacing()
+	code := m.Run()
+	provider.EnablePacing()
+	os.Exit(code)
+}
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
@@ -63,6 +74,26 @@ func TestSafeClientBlocksNonPublicAddresses(t *testing.T) {
 		srv.URL + "/",
 		"http://10.0.0.1/",
 		"http://[::1]:8080/",
+		"http://0.1.2.3/",
+		"http://192.0.0.1/",
+		"http://198.18.0.1/",
+		"http://192.0.2.1/",
+		"http://192.88.99.1/",
+		"http://198.51.100.1/",
+		"http://203.0.113.1/",
+		"http://240.0.0.1/",
+		"http://[2001::1]/",
+		"http://[2001:db8::1]/",
+		"http://[2002::1]/",
+		"http://[64:ff9b::1]/",
+		"http://[64:ff9b:1::1]/",
+		"http://[100::1]/",
+		"http://[::127.0.0.1]/",
+		"http://[fec0::1]/",
+		"http://[2001:2::1]/",
+		"http://[2001:10::1]/",
+		"http://[2001:20::1]/",
+		"http://[3fff::1]/",
 	}
 	for _, target := range targets {
 		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: target, MaxChars: 100})
@@ -154,13 +185,23 @@ with whitespace collapsed.</p>
 </body></html>`,
 			wantTitle: "Page Title",
 			wantContent: "Heading\n\nFirst bold sentence.\n\n" +
-				"Second paragraph with whitespace collapsed.",
+				"HEADER_INSIDE\n\nSecond paragraph with whitespace collapsed.",
 			mustNotContain: []string{
-				"NAV_OUTSIDE", "NAV_INSIDE", "HEADER_OUTSIDE", "HEADER_INSIDE",
+				"NAV_OUTSIDE", "NAV_INSIDE", "HEADER_OUTSIDE",
 				"MAIN_OUTSIDE", "SCRIPT_CONTENT", "STYLE_CONTENT", "FOOTER_INSIDE",
 				"FOOTER_OUTSIDE", "ASIDE_CONTENT", "BUTTON_CONTENT",
 				"ARIA_HIDDEN_CONTENT", "HIDDEN_CONTENT",
 			},
+		},
+		{
+			name: "article header headline preserved",
+			body: `<html><body>
+<header>SITE_HEADER_OUTSIDE</header>
+<article><header><h1>Article Headline</h1><p>Byline</p></header>
+<p>Body text</p></article></body></html>`,
+			wantTitle:      "",
+			wantContent:    "Article Headline\n\nByline\n\nBody text",
+			mustNotContain: []string{"SITE_HEADER_OUTSIDE"},
 		},
 		{
 			name:           "main selected when no article",
@@ -302,7 +343,7 @@ func TestTextPlain(t *testing.T) {
 
 func TestUnsupportedContentType(t *testing.T) {
 	t.Parallel()
-	for _, ct := range []string{"application/pdf", "image/png", ";;"} {
+	for _, ct := range []string{"application/pdf", "application/pdf; foo", "image/png", ";;"} {
 		t.Run(ct, func(t *testing.T) {
 			t.Parallel()
 			srv := servePage(t, ct, "payload")
@@ -310,6 +351,101 @@ func TestUnsupportedContentType(t *testing.T) {
 			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 100})
 			if err == nil || !strings.Contains(err.Error(), "unsupported content type") {
 				t.Fatalf("Extract() error = %v, want unsupported content type", err)
+			}
+		})
+	}
+}
+
+func TestMalformedContentTypeFallsBackToBody(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		wantContent string
+	}{
+		{
+			name:        "empty charset parameter",
+			contentType: "text/html; charset=",
+			body:        `<!DOCTYPE html><html><body><article><p>visible body</p></article></body></html>`,
+			wantContent: "visible body",
+		},
+		{
+			name:        "bare parameter token",
+			contentType: "text/html; foo",
+			body:        `<!DOCTYPE html><html><body><article><p>visible body</p></article></body></html>`,
+			wantContent: "visible body",
+		},
+		{
+			name:        "malformed media type smells off body",
+			contentType: "; charset=",
+			body:        `<!DOCTYPE html><html><body><p>sniffed body</p></body></html>`,
+			wantContent: "sniffed body",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := servePage(t, tc.contentType, tc.body)
+			p := native.New(native.Config{Client: srv.Client()})
+			res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 100})
+			if err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			if res.Content != tc.wantContent {
+				t.Fatalf("Content = %q, want %q", res.Content, tc.wantContent)
+			}
+		})
+	}
+}
+
+func TestMalformedContentTypeSalvagesCharset(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		wantTitle   string
+		wantContent string
+	}{
+		{
+			name:        "parameters after malformed bare token salvaged",
+			contentType: "text/plain; broken; charset=windows-1252",
+			body:        "price \x80 5",
+			wantContent: "price € 5",
+		},
+		{
+			name:        "malformed header with trailing token salvages us-ascii charset",
+			contentType: "text/html; charset=us-ascii; broken",
+			body: "<html><head><title>Caf\xe9</title></head><body><article>" +
+				"<p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "olé",
+		},
+		{
+			name:        "quoted charset unclosed still salvaged",
+			contentType: `text/html; charset="windows-1252`,
+			body: "<html><head><title>Caf\xe9</title></head><body><article>" +
+				"<p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "olé",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := servePage(t, tc.contentType, tc.body)
+			p := native.New(native.Config{Client: srv.Client()})
+			res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 100})
+			if err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			if res.Title != tc.wantTitle || res.Content != tc.wantContent {
+				t.Fatalf("Extract() title=%q content=%q, want title=%q content=%q",
+					res.Title, res.Content, tc.wantTitle, tc.wantContent)
+			}
+			if !utf8.ValidString(res.Title) || !utf8.ValidString(res.Content) {
+				t.Fatalf("decoded text is not valid UTF-8: title=%q content=%q", res.Title, res.Content)
 			}
 		})
 	}
@@ -338,6 +474,91 @@ func TestNon2xxReturnsNonRetryableHTTPError(t *testing.T) {
 			if httpErr.Provider != "native" || httpErr.Status != status ||
 				httpErr.Retryable || httpErr.Body != "not found here" {
 				t.Fatalf("HTTPError = %+v, want non-retryable status %d body %q", *httpErr, status, "not found here")
+			}
+			info := provider.ClassifyError(err)
+			if info.Retryable {
+				t.Fatalf("ClassifyError() = %+v, want non-retryable target error", info)
+			}
+			if status >= 500 && errors.Is(err, provider.ErrUpstreamUnavailable) {
+				t.Fatalf("errors.Is(%v, ErrUpstreamUnavailable) = true, want false for non-retryable target error", err)
+			}
+		})
+	}
+}
+
+func TestTargetRetryableStatusesAndRetryAfter(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		status       int
+		retryAfter   string
+		wantRetry    bool
+		wantRetryDur time.Duration
+		wantInfoCode provider.ErrorCode
+	}{
+		{status: http.StatusTooManyRequests, retryAfter: "5", wantRetry: true, wantRetryDur: 5 * time.Second, wantInfoCode: provider.ErrorCodeRateLimited},
+		{status: http.StatusServiceUnavailable, retryAfter: "3", wantRetry: true, wantRetryDur: 3 * time.Second, wantInfoCode: provider.ErrorCodeUpstreamUnavailable},
+		{status: http.StatusRequestTimeout, retryAfter: "2", wantRetry: true, wantRetryDur: 2 * time.Second, wantInfoCode: provider.ErrorCodeTimeout},
+		{status: http.StatusInternalServerError, retryAfter: "5", wantRetry: false, wantInfoCode: provider.ErrorCodeUpstreamUnavailable},
+		{status: http.StatusNotFound, wantRetry: false, wantInfoCode: provider.ErrorCodeNotFound},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, "slow down")
+			}))
+			defer srv.Close()
+			p := native.New(native.Config{Client: srv.Client()})
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 100})
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("error = %v, want *provider.HTTPError", err)
+			}
+			if httpErr.Status != tc.status || httpErr.Retryable != tc.wantRetry {
+				t.Fatalf("HTTPError = %+v, want status=%d retryable=%v", *httpErr, tc.status, tc.wantRetry)
+			}
+			if httpErr.RetryAfter != tc.wantRetryDur {
+				t.Fatalf("RetryAfter = %v, want %v", httpErr.RetryAfter, tc.wantRetryDur)
+			}
+			info := provider.ClassifyError(err)
+			if info.Code != tc.wantInfoCode || info.Retryable != tc.wantRetry {
+				t.Fatalf("ClassifyError() = %+v, want code=%s retryable=%v", info, tc.wantInfoCode, tc.wantRetry)
+			}
+		})
+	}
+}
+
+func TestNoUsableContentClassification(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		wantBody    string
+	}{
+		{name: "unsupported content type", contentType: "application/pdf", body: "%PDF", wantBody: "unsupported content type"},
+		{name: "empty content", contentType: "text/html", body: "<html><body><script>x</script></body></html>", wantBody: "empty content"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := servePage(t, tc.contentType, tc.body)
+			p := native.New(native.Config{Client: srv.Client()})
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 100})
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("error = %v, want *provider.HTTPError", err)
+			}
+			if httpErr.Provider != "native" || httpErr.Status != 0 || httpErr.Retryable || httpErr.Body != tc.wantBody {
+				t.Fatalf("HTTPError = %+v, want native status 0 body %q", *httpErr, tc.wantBody)
+			}
+			info := provider.ClassifyError(err)
+			if info.Code != provider.ErrorCodeNoContent || info.Retryable {
+				t.Fatalf("ClassifyError() = %+v, want non-retryable no_usable_content", info)
 			}
 		})
 	}
@@ -452,6 +673,16 @@ func TestMissingContentTypeSniffsHTML(t *testing.T) {
 			body:    "<not-html>content</not-html>",
 			wantErr: "unsupported content type",
 		},
+		{
+			name:    "xml pdf and person tags rejected",
+			body:    "<pdf><person>Alice</person></pdf>",
+			wantErr: "unsupported content type",
+		},
+		{
+			name:        "html tag with attributes accepted",
+			body:        `<html lang="en"><head><title>Sniffed</title></head><body><p class="lead">sniffed body</p></body></html>`,
+			wantContent: "sniffed body",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -515,101 +746,155 @@ func TestRedirectLimitsAndScheme(t *testing.T) {
 	})
 }
 
-func TestBreakerOpensAndBlocksRequests(t *testing.T) {
+func TestRedirectCapLimits(t *testing.T) {
 	t.Parallel()
-	var requests atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		w.Header().Set("Content-Type", "text/html")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = io.WriteString(w, "<html><body>error</body></html>")
-	}))
-	defer srv.Close()
-
-	p := native.New(native.Config{Client: srv.Client()})
-	if got := p.CircuitState(); got != "closed" {
-		t.Fatalf("initial CircuitState() = %q, want closed", got)
+	redirectChain := func(t *testing.T, redirects int) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+			if err != nil || n >= redirects {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = io.WriteString(w, `<html><body><p>redirect done</p></body></html>`)
+				return
+			}
+			http.Redirect(w, r, fmt.Sprintf("/%d", n+1), http.StatusFound)
+		}))
 	}
-	for i := range 5 {
-		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 100})
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) || httpErr.Status != http.StatusInternalServerError {
-			t.Fatalf("call %d error = %v, want HTTPError 500", i, err)
+	t.Run("built-in safe client caps redirects at 5", func(t *testing.T) {
+		t.Parallel()
+		okSrv := redirectChain(t, 4)
+		defer okSrv.Close()
+		p := native.New(native.Config{AllowPrivateIPs: true})
+		res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: okSrv.URL + "/0", MaxChars: 100})
+		if err != nil {
+			t.Fatalf("Extract() error = %v, want success at 4 redirects", err)
 		}
-	}
-	if got := p.CircuitState(); got != "open" {
-		t.Fatalf("CircuitState() after 5 failures = %q, want open", got)
-	}
-	if got := requests.Load(); got != 5 {
-		t.Fatalf("server requests = %d, want 5", got)
-	}
+		if res.Content != "redirect done" {
+			t.Fatalf("Content = %q, want redirect done", res.Content)
+		}
 
-	_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 100})
-	var httpErr *provider.HTTPError
-	if !errors.As(err, &httpErr) {
-		t.Fatalf("error = %v, want *provider.HTTPError", err)
-	}
-	if httpErr.Status != http.StatusServiceUnavailable || !httpErr.Retryable ||
-		!strings.Contains(httpErr.Body, "circuit open") {
-		t.Fatalf("HTTPError = %+v, want retryable 503 circuit open", *httpErr)
-	}
-	if httpErr.RetryAfter <= 9*time.Second || httpErr.RetryAfter > 10*time.Second {
-		t.Fatalf("HTTPError.RetryAfter = %v, want in (9s, 10s]", httpErr.RetryAfter)
-	}
-	if got := requests.Load(); got != 5 {
-		t.Fatalf("server requests after circuit open = %d, want 5", got)
-	}
+		failSrv := redirectChain(t, 5)
+		defer failSrv.Close()
+		_, err = p.Extract(context.Background(), provider.ExtractQuery{URL: failSrv.URL + "/0", MaxChars: 100})
+		if err == nil || !strings.Contains(err.Error(), "too many redirects") {
+			t.Fatalf("Extract() error = %v, want redirect cap error at 5 redirects", err)
+		}
+	})
+	t.Run("allowlist-wrapped custom client caps redirects at 10", func(t *testing.T) {
+		t.Parallel()
+		okSrv := redirectChain(t, 9)
+		defer okSrv.Close()
+		p := native.New(native.Config{Client: okSrv.Client(), AllowedDomains: []string{"127.0.0.1"}})
+		res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: okSrv.URL + "/0", MaxChars: 100})
+		if err != nil {
+			t.Fatalf("Extract() error = %v, want success at 9 redirects", err)
+		}
+		if res.Content != "redirect done" {
+			t.Fatalf("Content = %q, want redirect done", res.Content)
+		}
+
+		failSrv := redirectChain(t, 10)
+		defer failSrv.Close()
+		p = native.New(native.Config{Client: failSrv.Client(), AllowedDomains: []string{"127.0.0.1"}})
+		_, err = p.Extract(context.Background(), provider.ExtractQuery{URL: failSrv.URL + "/0", MaxChars: 100})
+		if err == nil || !strings.Contains(err.Error(), "too many redirects") {
+			t.Fatalf("Extract() error = %v, want redirect cap error at 10 redirects", err)
+		}
+	})
 }
 
-func TestBreakerSuccessResetsFailures(t *testing.T) {
+func TestTargetFailuresDoNotOpenBreakerOrPoisonGoodHost(t *testing.T) {
 	t.Parallel()
-	var status atomic.Int32
-	status.Store(http.StatusInternalServerError)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		code := int(status.Load())
-		w.Header().Set("Content-Type", "text/html")
-		w.WriteHeader(code)
-		if code == http.StatusOK {
-			_, _ = io.WriteString(w, "<html><body><p>ok</p></body></html>")
-			return
-		}
-		_, _ = io.WriteString(w, "<html><body>error</body></html>")
-	}))
-	defer srv.Close()
 
-	p := native.New(native.Config{Client: srv.Client()})
-	call := func(t *testing.T) error {
-		t.Helper()
-		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 100})
-		return err
-	}
-	for range 4 {
-		if err := call(t); err == nil {
-			t.Fatal("expected error on 500")
+	t.Run("target 5xx and 4xx", func(t *testing.T) {
+		t.Parallel()
+		var status atomic.Int32
+		status.Store(http.StatusInternalServerError)
+		failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(int(status.Load()))
+			_, _ = io.WriteString(w, "<html><body>error</body></html>")
+		}))
+		defer failing.Close()
+		good := servePage(t, "text/html", `<html><body><p>good host</p></body></html>`)
+
+		p := native.New(native.Config{Client: failing.Client()})
+		for i := range 5 {
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: failing.URL, MaxChars: 100})
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.Status != http.StatusInternalServerError {
+				t.Fatalf("call %d error = %v, want HTTPError 500", i, err)
+			}
+			if got := p.CircuitState(); got != "closed" {
+				t.Fatalf("CircuitState() after call %d = %q, want closed", i+1, got)
+			}
 		}
-	}
-	if got := p.CircuitState(); got != "closed" {
-		t.Fatalf("CircuitState() after 4 failures = %q, want closed", got)
-	}
-	status.Store(http.StatusOK)
-	if err := call(t); err != nil {
-		t.Fatalf("success call error = %v", err)
-	}
-	status.Store(http.StatusInternalServerError)
-	for range 4 {
-		if err := call(t); err == nil {
-			t.Fatal("expected error on 500")
+		status.Store(http.StatusNotFound)
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: failing.URL, MaxChars: 100})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.Status != http.StatusNotFound {
+			t.Fatalf("404 error = %v, want HTTPError 404", err)
 		}
-	}
-	if got := p.CircuitState(); got != "closed" {
-		t.Fatalf("CircuitState() after reset + 4 failures = %q, want closed", got)
-	}
-	if err := call(t); err == nil {
-		t.Fatal("expected error on 5th consecutive failure")
-	}
-	if got := p.CircuitState(); got != "open" {
-		t.Fatalf("CircuitState() after 5 consecutive failures = %q, want open", got)
-	}
+		res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: good.URL, MaxChars: 100})
+		if err != nil {
+			t.Fatalf("good host Extract() error = %v, want success", err)
+		}
+		if res.Content != "good host" {
+			t.Fatalf("good host Content = %q, want \"good host\"", res.Content)
+		}
+		if got := p.CircuitState(); got != "closed" {
+			t.Fatalf("CircuitState() = %q, want closed throughout", got)
+		}
+	})
+
+	t.Run("transport and DNS failures", func(t *testing.T) {
+		t.Parallel()
+		good := servePage(t, "text/html", `<html><body><p>good host</p></body></html>`)
+		var failing atomic.Bool
+		failing.Store(true)
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if failing.Load() {
+				return nil, errors.New("dial tcp: lookup dead.example: no such host")
+			}
+			return http.DefaultTransport.RoundTrip(req)
+		})}
+		p := native.New(native.Config{Client: client})
+		for i := range 5 {
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://dead.example/page", MaxChars: 100})
+			if err == nil {
+				t.Fatalf("call %d error = nil, want transport failure", i)
+			}
+			if got := p.CircuitState(); got != "closed" {
+				t.Fatalf("CircuitState() after call %d = %q, want closed", i+1, got)
+			}
+		}
+		failing.Store(false)
+		res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: good.URL, MaxChars: 100})
+		if err != nil {
+			t.Fatalf("good host after transport failures error = %v", err)
+		}
+		if res.Content != "good host" {
+			t.Fatalf("good host Content = %q, want \"good host\"", res.Content)
+		}
+	})
+
+	t.Run("redirect loop", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/next", http.StatusFound)
+		}))
+		defer srv.Close()
+		p := native.New(native.Config{Client: srv.Client()})
+		for i := range 5 {
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL + "/start", MaxChars: 100})
+			if err == nil {
+				t.Fatalf("call %d error = nil, want redirect failure", i)
+			}
+			if got := p.CircuitState(); got != "closed" {
+				t.Fatalf("CircuitState() after call %d = %q, want closed", i+1, got)
+			}
+		}
+	})
 }
 
 func TestAllowedDomains(t *testing.T) {
@@ -724,6 +1009,251 @@ func TestAllowedDomainsRedirectChecks(t *testing.T) {
 	})
 }
 
+func encodeUTF16Page(s string, bigEndian bool) string {
+	units := utf16.Encode([]rune(s))
+	buf := make([]byte, 2+2*len(units))
+	var order binary.ByteOrder = binary.LittleEndian
+	if bigEndian {
+		order = binary.BigEndian
+		buf[0], buf[1] = 0xFE, 0xFF
+	} else {
+		buf[0], buf[1] = 0xFF, 0xFE
+	}
+	for i, unit := range units {
+		order.PutUint16(buf[2+2*i:], unit)
+	}
+	return string(buf)
+}
+
+func encodeUTF16NoBOM(s string, bigEndian bool) string {
+	units := utf16.Encode([]rune(s))
+	buf := make([]byte, 2*len(units))
+	var order binary.ByteOrder = binary.LittleEndian
+	if bigEndian {
+		order = binary.BigEndian
+	}
+	for i, unit := range units {
+		order.PutUint16(buf[2*i:], unit)
+	}
+	return string(buf)
+}
+
+func TestCharsetDecoding(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		wantTitle   string
+		wantContent string
+	}{
+		{
+			name:        "windows-1252 from content type",
+			contentType: "text/html; charset=windows-1252",
+			body: "<html><head><title>Caf\xe9</title></head><body><article>" +
+				"<p>na\xefve r\xe9sum\xe9 costs \x80 5</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "naïve résumé costs € 5",
+		},
+		{
+			name:        "iso-8859-1 meta charset without header charset",
+			contentType: "text/html",
+			body: "<html><head><meta charset=\"iso-8859-1\"><title>Caf\xe9</title></head>" +
+				"<body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "olé",
+		},
+		{
+			name:        "http-equiv meta charset",
+			contentType: "text/html",
+			body: "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1252\">" +
+				"<title>Caf\xe9</title></head><body><article><p>na\xefve</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "naïve",
+		},
+		{
+			name:        "plain text windows-1252 from content type",
+			contentType: "text/plain; charset=windows-1252",
+			body:        "price \x80 5",
+			wantContent: "price € 5",
+		},
+		{
+			name:        "utf-8 still decoded",
+			contentType: "text/html; charset=utf-8",
+			body:        "<html><head><title>Café</title></head><body><article><p>日本語 😀</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "日本語 😀",
+		},
+		{
+			name:        "mislabeled latin1 over valid utf-8 stays utf-8",
+			contentType: "text/html; charset=iso-8859-1",
+			body: "<html><head><title>Café</title></head><body><article>" +
+				"<p>naïve résumé costs € 5</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "naïve résumé costs € 5",
+		},
+		{
+			name:        "utf-16le with BOM",
+			contentType: "text/html",
+			body:        encodeUTF16Page("<html><head><title>Café</title></head><body><article><p>olé 😀</p></article></body></html>", false),
+			wantTitle:   "Café",
+			wantContent: "olé 😀",
+		},
+		{
+			name:        "utf-16 header without BOM decodes little endian",
+			contentType: "text/html; charset=utf-16",
+			body:        encodeUTF16NoBOM("<html><head><title>Café</title></head><body><article><p>olé 😀</p></article></body></html>", false),
+			wantTitle:   "Café",
+			wantContent: "olé 😀",
+		},
+		{
+			name:        "unicode label decodes little endian",
+			contentType: "text/plain; charset=unicode",
+			body:        encodeUTF16NoBOM("price € 5", false),
+			wantContent: "price € 5",
+		},
+		{
+			name:        "ucs-2 label decodes little endian",
+			contentType: "text/plain; charset=ucs-2",
+			body:        encodeUTF16NoBOM("price € 5", false),
+			wantContent: "price € 5",
+		},
+		{
+			name:        "utf-16be with BOM",
+			contentType: "text/plain",
+			body:        encodeUTF16Page("price € 5", true),
+			wantContent: "price € 5",
+		},
+		{
+			name:        "iso-10646-ucs-2 label decodes little endian",
+			contentType: "text/plain; charset=iso-10646-ucs-2",
+			body:        encodeUTF16NoBOM("price € 5", false),
+			wantContent: "price € 5",
+		},
+		{
+			name:        "unicodefeff label decodes little endian",
+			contentType: "text/plain; charset=unicodefeff",
+			body:        encodeUTF16NoBOM("price € 5", false),
+			wantContent: "price € 5",
+		},
+		{
+			name:        "cp819 alias decodes windows-1252",
+			contentType: "text/plain; charset=cp819",
+			body:        "price \x80 5",
+			wantContent: "price € 5",
+		},
+		{
+			name:        "utf-16 trailing odd byte becomes replacement rune",
+			contentType: "text/plain; charset=utf-16le",
+			body:        encodeUTF16NoBOM("abc", false) + "\x41",
+			wantContent: "abc\uFFFD",
+		},
+		{
+			name:        "unsupported legacy charset left unchanged",
+			contentType: "text/html; charset=shift_jis",
+			body:        "<html><head><title>Plain</title></head><body><article><p>ascii body</p></article></body></html>",
+			wantTitle:   "Plain",
+			wantContent: "ascii body",
+		},
+		{
+			name:        "us-ascii high bytes decode as windows-1252",
+			contentType: "text/html; charset=us-ascii",
+			body: "<html><head><title>Caf\xe9</title></head><body><article>" +
+				"<p>na\xefve r\xe9sum\xe9 costs \x80 5</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "naïve résumé costs € 5",
+		},
+		{
+			name:        "ascii alias high bytes decode as windows-1252",
+			contentType: "text/plain; charset=ascii",
+			body:        "Caf\xe9",
+			wantContent: "Café",
+		},
+		{
+			name:        "missing charset high bytes fall back to windows-1252",
+			contentType: "text/html",
+			body: "<html><head><title>Caf\xe9</title></head><body><article>" +
+				"<p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "olé",
+		},
+		{
+			name:        "missing charset plain text high bytes",
+			contentType: "text/plain",
+			body:        "Caf\xe9",
+			wantContent: "Café",
+		},
+		{
+			name:        "utf-8 bytes mislabeled as us-ascii stay utf-8",
+			contentType: "text/html; charset=us-ascii",
+			body:        "<html><head><title>Café</title></head><body><article><p>naïve</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "naïve",
+		},
+		{
+			name:        "invalid utf-8 title replaced",
+			contentType: "text/html; charset=utf-8",
+			body:        "<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Caf\uFFFD",
+			wantContent: "ol\uFFFD",
+		},
+		{
+			name:        "unknown legacy charset invalid bytes replaced",
+			contentType: "text/html; charset=shift_jis",
+			body:        "<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Caf\uFFFD",
+			wantContent: "ol\uFFFD",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := servePage(t, tc.contentType, tc.body)
+			p := native.New(native.Config{Client: srv.Client()})
+			res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 200})
+			if err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			if res.Title != tc.wantTitle {
+				t.Fatalf("Title = %q, want %q", res.Title, tc.wantTitle)
+			}
+			if res.Content != tc.wantContent {
+				t.Fatalf("Content = %q, want %q", res.Content, tc.wantContent)
+			}
+			if !utf8.ValidString(res.Title) || !utf8.ValidString(res.Content) {
+				t.Fatalf("decoded text is not valid UTF-8: title=%q content=%q", res.Title, res.Content)
+			}
+		})
+	}
+}
+
+func Test429DoesNotOpenBreaker(t *testing.T) {
+	t.Parallel()
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "<html><body>slow down</body></html>")
+	}))
+	defer srv.Close()
+
+	p := native.New(native.Config{Client: srv.Client()})
+	for i := range 6 {
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 100})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.Status != http.StatusTooManyRequests {
+			t.Fatalf("call %d error = %v, want HTTPError 429", i, err)
+		}
+		if got := p.CircuitState(); got != "closed" {
+			t.Fatalf("CircuitState() after call %d = %q, want closed", i, got)
+		}
+	}
+	if got := requests.Load(); got != 6 {
+		t.Fatalf("server requests = %d, want 6", got)
+	}
+}
+
 func TestInvisibleCharactersStripped(t *testing.T) {
 	t.Parallel()
 
@@ -742,13 +1272,18 @@ func TestInvisibleCharactersStripped(t *testing.T) {
 		if res.Title != "Title Test" {
 			t.Fatalf("Title = %q, want %q", res.Title, "Title Test")
 		}
-		const wantContent = "Hello world!\n\nEmoji 😀 café 日本語"
+		const wantContent = "Hello\u200C\u200D world!\n\nEmoji 😀 café 日本語"
 		if res.Content != wantContent {
 			t.Fatalf("Content = %q, want %q", res.Content, wantContent)
 		}
-		for _, r := range []rune{'\u200B', '\u200C', '\u200D', '\uFEFF', '\u202E', '\u2066', '\x07'} {
+		for _, r := range []rune{'\u200B', '\uFEFF', '\u202E', '\u2066', '\x07'} {
 			if strings.ContainsRune(res.Title, r) || strings.ContainsRune(res.Content, r) {
 				t.Fatalf("invisible rune %U survived: title=%q content=%q", r, res.Title, res.Content)
+			}
+		}
+		for _, r := range []rune{'\u200C', '\u200D'} {
+			if !strings.ContainsRune(res.Content, r) {
+				t.Fatalf("joiner rune %U was stripped: content=%q", r, res.Content)
 			}
 		}
 	})
@@ -766,4 +1301,277 @@ func TestInvisibleCharactersStripped(t *testing.T) {
 			t.Fatalf("Content = %q, want %q", res.Content, want)
 		}
 	})
+}
+
+func TestMetaCharsetPrescan(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		body        string
+		wantTitle   string
+		wantContent string
+	}{
+		{
+			name: "comment containing meta is skipped",
+			body: `<!-- <meta charset="utf-8"> --><meta charset="windows-1252">` +
+				"<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "olé",
+		},
+		{
+			name: "meta past 1024 byte prescan limit is ignored",
+			body: strings.Repeat(" ", 1100) + `<meta charset="utf-8">` +
+				"<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "olé",
+		},
+		{
+			name: "invalid charset continues to later meta",
+			body: `<meta charset="bogus"><meta charset="utf-8">` +
+				"<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Caf\uFFFD",
+			wantContent: "ol\uFFFD",
+		},
+		{
+			name: "content attribute without http-equiv pragma is ignored",
+			body: `<meta content="text/html; charset=utf-8">` +
+				"<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "olé",
+		},
+		{
+			name: "content attribute with http-equiv pragma is honored",
+			body: `<meta content="text/html; charset=utf-8" http-equiv="Content-Type">` +
+				"<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Caf\uFFFD",
+			wantContent: "ol\uFFFD",
+		},
+		{
+			name: "utf-16 meta charset is treated as utf-8 per prescan",
+			body: `<meta charset="utf-16">` +
+				"<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Caf\uFFFD",
+			wantContent: "ol\uFFFD",
+		},
+		{
+			name: "invalid tag boundary metadata is ignored",
+			body: `<metadata charset="utf-8">` +
+				"<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "olé",
+		},
+		{
+			name: "slash tag boundary meta is honored",
+			body: `<meta/charset=utf-8>` +
+				"<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Caf\uFFFD",
+			wantContent: "ol\uFFFD",
+		},
+		{
+			name: "duplicate charset attribute ignores later value",
+			body: `<meta charset="utf-8" charset="windows-1252">` +
+				"<html><head><title>Caf\xe9</title></head><body><article><p>ol\xe9</p></article></body></html>",
+			wantTitle:   "Caf\uFFFD",
+			wantContent: "ol\uFFFD",
+		},
+		{
+			name: "x-user-defined meta charset maps to windows-1252",
+			body: `<meta charset="x-user-defined">` +
+				"<html><head><title>Caf\xe9</title></head><body><article><p>price \x80</p></article></body></html>",
+			wantTitle:   "Café",
+			wantContent: "price €",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := servePage(t, "text/html", tc.body)
+			p := native.New(native.Config{Client: srv.Client()})
+			res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 200})
+			if err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			if res.Title != tc.wantTitle || res.Content != tc.wantContent {
+				t.Fatalf("Extract() title=%q content=%q, want title=%q content=%q",
+					res.Title, res.Content, tc.wantTitle, tc.wantContent)
+			}
+		})
+	}
+}
+
+func TestContentTypeLastValidWins(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		headers     []string
+		body        string
+		wantContent string
+		wantErr     string
+	}{
+		{
+			name:        "duplicate headers use last",
+			headers:     []string{"application/pdf", "text/html"},
+			body:        "<html><body><p>last header</p></body></html>",
+			wantContent: "last header",
+		},
+		{
+			name:        "comma separated uses last valid",
+			headers:     []string{"application/pdf, text/html"},
+			body:        "<html><body><p>last value</p></body></html>",
+			wantContent: "last value",
+		},
+		{
+			name:    "last comma value unsupported",
+			headers: []string{"text/html, application/pdf"},
+			body:    "<html><body><p>unsupported</p></body></html>",
+			wantErr: "unsupported content type",
+		},
+		{
+			name:        "invalid trailing token keeps previous valid",
+			headers:     []string{"text/html; charset=utf-8, not-a-media-type"},
+			body:        "<html><body><p>kept</p></body></html>",
+			wantContent: "kept",
+		},
+		{
+			name:        "duplicate charset last header wins",
+			headers:     []string{"text/plain; charset=us-ascii", "text/plain; charset=utf-8"},
+			body:        "\x80",
+			wantContent: "\uFFFD",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				header := make(http.Header)
+				for _, value := range tc.headers {
+					header.Add("Content-Type", value)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     header,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+					Request:    req,
+				}, nil
+			})}
+			p := native.New(native.Config{Client: client})
+			res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Extract() error = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			if res.Content != tc.wantContent {
+				t.Fatalf("Content = %q, want %q", res.Content, tc.wantContent)
+			}
+		})
+	}
+}
+
+func TestLooksLikeHTMLMimesniffPatternsAndHeaderLimit(t *testing.T) {
+	t.Parallel()
+	positive := []string{
+		"<!DOCTYPE html><html><body><p>ok</p></body></html>",
+		"<html><body><p>ok</p></body></html>",
+		"<head><title>T</title></head><body><p>ok</p></body>",
+		"<script>x()</script><body><p>ok</p></body>",
+		"<iframe src=x></iframe><body><p>ok</p></body>",
+		"<h1>ok</h1>",
+		"<div>ok</div>",
+		"<font>ok</font>",
+		"<table><tr><td>ok</td></tr></table>",
+		"<a href=x>ok</a>",
+		"<style>.x{}</style><body><p>ok</p></body>",
+		"<title>T</title><body><p>ok</p></body>",
+		"<b>ok</b>",
+		"<body><p>ok</p></body>",
+		"<br><p>ok</p>",
+		"<p>ok</p>",
+		"<!-- c --><body><p>ok</p></body>",
+		" \t\n<HTML><body><p>ok</p></body></HTML>",
+		"<html lang=\"en\"><body><p>ok</p></body></html>",
+		"<html/><body><p>ok</p></body>",
+	}
+	for _, body := range positive {
+		t.Run("accept "+body[:min(len(body), 24)], func(t *testing.T) {
+			t.Parallel()
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Request:    req,
+				}, nil
+			})}
+			p := native.New(native.Config{Client: client})
+			if _, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100}); err != nil {
+				t.Fatalf("Extract(%q) error = %v, want html sniff success", body, err)
+			}
+		})
+	}
+	negative := []string{
+		"<htmlX><body><p>ok</p></body></htmlX>",
+		"<paragraph>ok</paragraph>",
+		"<h10>ok</h10>",
+		"<article>ok</article>",
+		strings.Repeat(" ", 1445) + "<p>ok</p>",
+	}
+	for _, body := range negative {
+		t.Run("reject "+body[:min(len(body), 24)], func(t *testing.T) {
+			t.Parallel()
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Request:    req,
+				}, nil
+			})}
+			p := native.New(native.Config{Client: client})
+			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+			if err == nil || !strings.Contains(err.Error(), "unsupported content type") {
+				t.Fatalf("Extract(%q) error = %v, want unsupported content type", body, err)
+			}
+		})
+	}
+	t.Run("within 1445 byte header limit", func(t *testing.T) {
+		t.Parallel()
+		body := strings.Repeat(" ", 1435) + "<p>ok</p>"
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		})}
+		p := native.New(native.Config{Client: client})
+		res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if res.Content != "ok" {
+			t.Fatalf("Content = %q, want ok", res.Content)
+		}
+	})
+}
+
+func TestTableAndDefinitionListSeparators(t *testing.T) {
+	t.Parallel()
+	body := `<html><body><table><caption>Cap</caption><tr><td>A</td><th>B</th></tr></table>` +
+		`<dl><dt>Term</dt><dd>Def</dd></dl></body></html>`
+	srv := servePage(t, "text/html; charset=utf-8", body)
+	p := native.New(native.Config{Client: srv.Client()})
+	res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: srv.URL, MaxChars: 100})
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	const want = "Cap\n\nA\n\nB\n\nTerm\n\nDef"
+	if res.Content != want {
+		t.Fatalf("Content = %q, want %q", res.Content, want)
+	}
 }

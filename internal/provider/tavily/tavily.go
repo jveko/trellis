@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -19,11 +21,14 @@ const (
 	// DefaultBaseURL is the production Tavily API endpoint.
 	DefaultBaseURL     = "https://api.tavily.com"
 	defaultMaxResults  = 10
+	maxSearchResults   = 20
 	defaultMaxChars    = 8000
 	searchMaxAttempts  = 3
 	extractMaxAttempts = 2
 	defaultMapResults  = 50
-	maxMapResults      = 100
+	maxIncludeDomains  = 300
+	maxExcludeDomains  = 150
+	statusTavilyFull   = 434
 )
 
 // Config configures a Tavily provider.
@@ -78,6 +83,7 @@ func (p *Provider) Capabilities() provider.Capabilities {
 	return provider.Capabilities{
 		provider.CapSearch,
 		provider.CapExtract,
+		provider.CapMap,
 		provider.CapAnswer,
 		provider.CapNewsTopic,
 	}
@@ -121,53 +127,226 @@ type searchItem struct {
 	PublishedDate string  `json:"published_date"`
 }
 
-// Search performs a Tavily web search.
-func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider.SearchOutput, error) {
-	maxResults := q.MaxResults
-	if maxResults <= 0 {
-		maxResults = defaultMaxResults
+// tavilyCountriesByCode maps ISO 3166-1 alpha-2 codes to the exact lowercase
+// country names accepted by Tavily's search API. Tavily supports 166 names
+// (notably excluding Hong Kong) and expects "czech republic" rather than
+// "czechia".
+var tavilyCountriesByCode = map[string]string{
+	"AD": "andorra", "AE": "united arab emirates", "AF": "afghanistan", "AL": "albania",
+	"AM": "armenia", "AO": "angola", "AR": "argentina", "AT": "austria",
+	"AU": "australia", "AZ": "azerbaijan", "BA": "bosnia and herzegovina", "BB": "barbados",
+	"BD": "bangladesh", "BE": "belgium", "BF": "burkina faso", "BG": "bulgaria",
+	"BH": "bahrain", "BI": "burundi", "BJ": "benin", "BN": "brunei",
+	"BO": "bolivia", "BR": "brazil", "BS": "bahamas", "BT": "bhutan",
+	"BW": "botswana", "BY": "belarus", "BZ": "belize", "CA": "canada",
+	"CF": "central african republic", "CG": "congo", "CH": "switzerland", "CL": "chile",
+	"CM": "cameroon", "CN": "china", "CO": "colombia", "CR": "costa rica",
+	"CU": "cuba", "CV": "cape verde", "CY": "cyprus", "CZ": "czech republic",
+	"DE": "germany", "DJ": "djibouti", "DK": "denmark", "DO": "dominican republic",
+	"DZ": "algeria", "EC": "ecuador", "EE": "estonia", "EG": "egypt",
+	"ER": "eritrea", "ES": "spain", "ET": "ethiopia", "FI": "finland",
+	"FJ": "fiji", "FR": "france", "GA": "gabon", "GB": "united kingdom",
+	"GE": "georgia", "GH": "ghana", "GM": "gambia", "GN": "guinea",
+	"GQ": "equatorial guinea", "GR": "greece", "GT": "guatemala", "HN": "honduras",
+	"HR": "croatia", "HT": "haiti", "HU": "hungary", "ID": "indonesia",
+	"IE": "ireland", "IL": "israel", "IN": "india", "IQ": "iraq",
+	"IR": "iran", "IS": "iceland", "IT": "italy", "JM": "jamaica",
+	"JO": "jordan", "JP": "japan", "KE": "kenya", "KG": "kyrgyzstan",
+	"KH": "cambodia", "KM": "comoros", "KP": "north korea", "KR": "south korea",
+	"KW": "kuwait", "KZ": "kazakhstan", "LB": "lebanon", "LI": "liechtenstein",
+	"LK": "sri lanka", "LR": "liberia", "LS": "lesotho", "LT": "lithuania",
+	"LU": "luxembourg", "LV": "latvia", "LY": "libya", "MA": "morocco",
+	"MC": "monaco", "MD": "moldova", "ME": "montenegro", "MG": "madagascar",
+	"MK": "north macedonia", "ML": "mali", "MM": "myanmar", "MN": "mongolia",
+	"MR": "mauritania", "MT": "malta", "MU": "mauritius", "MV": "maldives",
+	"MW": "malawi", "MX": "mexico", "MY": "malaysia", "MZ": "mozambique",
+	"NA": "namibia", "NE": "niger", "NG": "nigeria", "NI": "nicaragua",
+	"NL": "netherlands", "NO": "norway", "NP": "nepal", "NZ": "new zealand",
+	"OM": "oman", "PA": "panama", "PE": "peru", "PG": "papua new guinea",
+	"PH": "philippines", "PK": "pakistan", "PL": "poland", "PT": "portugal",
+	"PY": "paraguay", "QA": "qatar", "RO": "romania", "RS": "serbia",
+	"RU": "russia", "RW": "rwanda", "SA": "saudi arabia", "SD": "sudan",
+	"SE": "sweden", "SG": "singapore", "SI": "slovenia", "SK": "slovakia",
+	"SN": "senegal", "SO": "somalia", "SS": "south sudan", "SV": "el salvador",
+	"SY": "syria", "TD": "chad", "TG": "togo", "TH": "thailand",
+	"TJ": "tajikistan", "TM": "turkmenistan", "TN": "tunisia", "TR": "turkey",
+	"TT": "trinidad and tobago", "TW": "taiwan", "TZ": "tanzania", "UA": "ukraine",
+	"UG": "uganda", "US": "united states", "UY": "uruguay", "UZ": "uzbekistan",
+	"VE": "venezuela", "VN": "vietnam", "YE": "yemen", "ZA": "south africa",
+	"ZM": "zambia", "ZW": "zimbabwe",
+}
+
+// tavilyCountryLookup maps normalized codes and accepted names to Tavily's
+// lowercase country name. "UK" and "czechia" are preserved aliases for
+// callers that use the shared Trellis country names; unknown values and
+// unsupported names such as "hong kong" are absent and therefore dropped.
+var tavilyCountryLookup = func() map[string]string {
+	lookup := make(map[string]string, len(tavilyCountriesByCode)*2+2)
+	for code, name := range tavilyCountriesByCode {
+		lookup[strings.ToLower(code)] = name
+		lookup[name] = name
 	}
-	searchDepth := q.SearchDepth
-	if searchDepth == "" {
-		searchDepth = "basic"
+	lookup["uk"] = "united kingdom"
+	lookup["czechia"] = "czech republic"
+	return lookup
+}()
+
+// tavilyCountry maps a country code or name to a Tavily-supported lowercase
+// country name. Unknown names and unsupported countries (including Hong Kong)
+// are dropped so they never trigger a 400 response.
+func tavilyCountry(raw string) string {
+	key := strings.ToLower(strings.Join(strings.Fields(raw), " "))
+	if key == "" {
+		return ""
 	}
-	topic := q.TavilyTopic
-	if topic == "" {
-		topic = "general"
+	return tavilyCountryLookup[key]
+}
+
+// normalizeTimeRange maps Tavily's supported relative time ranges and their
+// documented d/w/m/y aliases to canonical lowercase form, dropping unknown
+// values.
+func normalizeTimeRange(raw string) string {
+	switch value := strings.ToLower(strings.TrimSpace(raw)); value {
+	case "day", "d":
+		return "day"
+	case "week", "w":
+		return "week"
+	case "month", "m":
+		return "month"
+	case "year", "y":
+		return "year"
+	default:
+		return ""
 	}
-	country := ""
-	if topic == "general" {
-		country = provider.CountryName(q.Country)
+}
+
+// normalizeDomain lowercases and trims a hostname, stripping any scheme, path,
+// wildcard prefix, or trailing dot.
+func normalizeDomain(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
 	}
-	var maxAgeHours *int
-	if q.ForceFresh {
-		zero := 0
-		maxAgeHours = &zero
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		s = u.Hostname()
+	} else {
+		s = strings.TrimPrefix(s, "*.")
+		u, err := url.Parse("//" + s)
+		if err != nil || u.Hostname() == "" {
+			return ""
+		}
+		s = u.Hostname()
 	}
-	payload := searchRequest{
-		Query:                q.Query,
-		MaxResults:           maxResults,
-		SearchDepth:          searchDepth,
-		Topic:                topic,
-		IncludeAnswer:        q.IncludeAnswer,
-		IncludeRawContent:    q.IncludeContent,
-		IncludePublishedDate: true,
-		IncludeDomains:       q.IncludeDomains,
-		ExcludeDomains:       q.ExcludeDomains,
-		Country:              country,
-		ExactMatch:           q.ExactMatch,
-		TimeRange:            q.TimeRange,
-		StartDate:            provider.ValidDate(q.FromDate),
-		EndDate:              provider.ValidDate(q.ToDate),
-		MaxAgeHours:          maxAgeHours,
+	s = strings.TrimPrefix(s, "*.")
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return ""
 	}
+	return s
+}
+
+func uniqueDomains(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		domain := normalizeDomain(raw)
+		if domain == "" {
+			continue
+		}
+		if _, ok := seen[domain]; ok {
+			continue
+		}
+		seen[domain] = struct{}{}
+		out = append(out, domain)
+	}
+	return out
+}
+
+// prepareDomains normalizes and dedupes include/exclude domains, removes
+// overlaps (exclude wins), and clamps to Tavily's validation limits.
+func prepareDomains(include, exclude []string) ([]string, []string) {
+	inc := uniqueDomains(include)
+	exc := uniqueDomains(exclude)
+	if len(inc) > 0 && len(exc) > 0 {
+		excluded := make(map[string]struct{}, len(exc))
+		for _, domain := range exc {
+			excluded[domain] = struct{}{}
+		}
+		filtered := inc[:0]
+		for _, domain := range inc {
+			if _, skip := excluded[domain]; !skip {
+				filtered = append(filtered, domain)
+			}
+		}
+		inc = filtered
+	}
+	if len(inc) > maxIncludeDomains {
+		inc = inc[:maxIncludeDomains]
+	}
+	if len(exc) > maxExcludeDomains {
+		exc = exc[:maxExcludeDomains]
+	}
+	return inc, exc
+}
+
+var publishedDateLayouts = []string{
+	time.RFC1123Z,
+	time.RFC1123,
+	time.RFC822Z,
+	time.RFC822,
+	"Mon, 2 Jan 2006 15:04:05 -0700",
+	"Mon, 2 Jan 2006 15:04:05 MST",
+	"2 Jan 2006 15:04:05 -0700",
+	"2 Jan 2006 15:04:05 MST",
+	"02 Jan 2006 15:04:05 -0700",
+	"02 Jan 2006 15:04:05 MST",
+}
+
+// normalizePublishedDate converts parseable RFC1123-style dates to YYYY-MM-DD
+// and preserves unknown values verbatim.
+func normalizePublishedDate(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for _, layout := range publishedDateLayouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Format("2006-01-02")
+		}
+	}
+	return s
+}
+
+func isTavilyCapacityError(err error) bool {
+	var httpErr *provider.HTTPError
+	return errors.As(err, &httpErr) && httpErr.Status == statusTavilyFull
+}
+
+// doSearch sends one Tavily search request. When defer434 is true a 434
+// capacity response is returned without cooling keys or starting a team
+// cooldown, allowing the caller to retry once without max_age_hours.
+func (p *Provider) doSearch(ctx context.Context, payload searchRequest, defer434 bool) (searchResponse, error) {
 	var resp searchResponse
-	err := provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
-		TeamCooldown:    true,
-		MaxAttempts:     searchMaxAttempts,
-		Breaker:         p.breaker,
-		DefaultCooldown: 2 * time.Second,
-	}, func(ctx context.Context, key string) (*http.Request, error) {
+	opts := provider.DoOptions{
+		TeamCooldown:      true,
+		MaxAttempts:       searchMaxAttempts,
+		Breaker:           p.breaker,
+		ForbiddenTerminal: true,
+		DefaultCooldown:   2 * time.Second,
+	}
+	if defer434 {
+		opts.RateLimitTerminal = func(status int, _ []byte) bool {
+			return status == statusTavilyFull
+		}
+	}
+	err := provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, opts, func(ctx context.Context, key string) (*http.Request, error) {
 		body, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
@@ -181,6 +360,63 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		req.Header.Set("Accept", "application/json")
 		return req, nil
 	}, &resp)
+	return resp, err
+}
+
+// Search performs a Tavily web search.
+func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider.SearchOutput, error) {
+	maxResults := q.MaxResults
+	if maxResults <= 0 {
+		maxResults = defaultMaxResults
+	} else if maxResults > maxSearchResults {
+		maxResults = maxSearchResults
+	}
+	searchDepth := strings.ToLower(strings.TrimSpace(q.SearchDepth))
+	switch searchDepth {
+	case "basic", "advanced", "fast", "ultra-fast":
+	default:
+		searchDepth = "basic"
+	}
+	topic := strings.ToLower(strings.TrimSpace(q.TavilyTopic))
+	switch topic {
+	case "general", "news", "finance":
+	default:
+		topic = "general"
+	}
+	country := ""
+	if topic == "general" {
+		country = tavilyCountry(q.Country)
+	}
+	includeDomains, excludeDomains := prepareDomains(q.IncludeDomains, q.ExcludeDomains)
+	var maxAgeHours *int
+	if q.ForceFresh {
+		zero := 0
+		maxAgeHours = &zero
+	}
+	payload := searchRequest{
+		Query:                q.Query,
+		MaxResults:           maxResults,
+		SearchDepth:          searchDepth,
+		Topic:                topic,
+		IncludeAnswer:        q.IncludeAnswer,
+		IncludeRawContent:    q.IncludeContent,
+		IncludePublishedDate: true,
+		IncludeDomains:       includeDomains,
+		ExcludeDomains:       excludeDomains,
+		Country:              country,
+		ExactMatch:           q.ExactMatch,
+		TimeRange:            normalizeTimeRange(q.TimeRange),
+		StartDate:            provider.ValidDate(q.FromDate),
+		EndDate:              provider.ValidDate(q.ToDate),
+		MaxAgeHours:          maxAgeHours,
+	}
+	resp, err := p.doSearch(ctx, payload, q.ForceFresh)
+	if err != nil && q.ForceFresh && isTavilyCapacityError(err) {
+		// A 434 means live-content capacity is exhausted. Tavily serves the
+		// request from cache when max_age_hours is omitted, so retry once.
+		payload.MaxAgeHours = nil
+		resp, err = p.doSearch(ctx, payload, false)
+	}
 	if err != nil {
 		return provider.SearchOutput{}, err
 	}
@@ -196,7 +432,7 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 			URL:       item.URL,
 			Snippet:   item.Content,
 			Content:   content,
-			Published: item.PublishedDate,
+			Published: normalizePublishedDate(item.PublishedDate),
 			Score:     item.Score,
 			Provider:  p.Name(),
 			Source:    "web",
@@ -231,7 +467,6 @@ type extractResponse struct {
 type extractItem struct {
 	URL        string `json:"url"`
 	RawContent string `json:"raw_content"`
-	Content    string `json:"content"`
 }
 
 type failedItem struct {
@@ -244,7 +479,7 @@ func formatFrom(formats []string) string {
 		switch strings.ToLower(strings.TrimSpace(formats[0])) {
 		case "markdown", "md":
 			return "markdown"
-		case "text", "html":
+		case "text":
 			return "text"
 		}
 	}
@@ -275,11 +510,12 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	var resp extractResponse
 	var usedKey string
 	err := provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
-		TeamCooldown:    true,
-		MaxAttempts:     extractMaxAttempts,
-		StopOnTimeout:   true,
-		Breaker:         p.breaker,
-		DefaultCooldown: 2 * time.Second,
+		TeamCooldown:      true,
+		MaxAttempts:       extractMaxAttempts,
+		StopOnTimeout:     true,
+		Breaker:           p.breaker,
+		ForbiddenTerminal: true,
+		DefaultCooldown:   2 * time.Second,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		usedKey = key
 		body, err := json.Marshal(payload)
@@ -302,17 +538,18 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	if len(resp.Results) == 0 {
 		if detail == "" {
 			detail = "no results"
+		} else {
+			detail = "no usable content: " + detail
 		}
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: detail}
 	}
 	first := resp.Results[0]
 	content := first.RawContent
-	if content == "" {
-		content = first.Content
-	}
 	if strings.TrimSpace(content) == "" {
 		if detail == "" {
 			detail = "empty content"
+		} else {
+			detail = "no usable content: " + detail
 		}
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: detail}
 	}
@@ -335,17 +572,17 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 }
 
 type mapRequest struct {
-	URL          string `json:"url"`
-	Instructions string `json:"instructions,omitempty"`
-	MaxDepth     int    `json:"max_depth"`
-	MaxBreadth   int    `json:"max_breadth"`
-	Limit        int    `json:"limit"`
+	URL           string `json:"url"`
+	Instructions  string `json:"instructions,omitempty"`
+	MaxDepth      int    `json:"max_depth"`
+	MaxBreadth    int    `json:"max_breadth"`
+	Limit         int    `json:"limit"`
+	AllowExternal bool   `json:"allow_external"`
 }
 
 type mapResponse struct {
 	Results []jsontext.Value `json:"results"`
 	BaseURL string           `json:"base_url"`
-	Error   string           `json:"error"`
 }
 
 type mapEnvelope struct {
@@ -387,23 +624,28 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 	if limit <= 0 {
 		limit = defaultMapResults
 	}
-	if limit > maxMapResults {
-		limit = maxMapResults
-	}
+	breadth := min(max(limit, 20), 500)
+	// Tavily's allow_external controls whether links to external domains are
+	// returned and defaults to true upstream. It does not enable subdomain
+	// mapping, and Registry MapCaps does not advertise subdomain support for
+	// Tavily (include_subdomains is ignored), so send false explicitly to keep
+	// results scoped to the target site.
 	payload := mapRequest{
-		URL:          q.URL,
-		Instructions: strings.TrimSpace(q.Query),
-		MaxDepth:     1,
-		MaxBreadth:   20,
-		Limit:        limit,
+		URL:           q.URL,
+		Instructions:  strings.TrimSpace(q.Query),
+		MaxDepth:      1,
+		MaxBreadth:    breadth,
+		Limit:         limit,
+		AllowExternal: false,
 	}
 	var resp mapResponse
 	err := provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
-		TeamCooldown:    true,
-		MaxAttempts:     extractMaxAttempts,
-		StopOnTimeout:   true,
-		Breaker:         p.breaker,
-		DefaultCooldown: 2 * time.Second,
+		TeamCooldown:      true,
+		MaxAttempts:       extractMaxAttempts,
+		StopOnTimeout:     true,
+		Breaker:           p.breaker,
+		ForbiddenTerminal: true,
+		DefaultCooldown:   2 * time.Second,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		body, err := json.Marshal(payload)
 		if err != nil {
@@ -421,9 +663,6 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 	if err != nil {
 		return nil, err
 	}
-	if resp.Error != "" {
-		return nil, &provider.HTTPError{Provider: p.Name(), Body: resp.Error}
-	}
 	results := make([]provider.MapResult, 0, min(len(resp.Results), limit))
 	for _, raw := range resp.Results {
 		if len(results) >= limit {
@@ -437,12 +676,12 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 }
 
 func failedDetail(failed []failedItem, key string) string {
-	if len(failed) == 0 {
-		return ""
+	for _, item := range failed {
+		detail := provider.RedactKey(item.Error, key)
+		if detail == "" {
+			continue
+		}
+		return detail
 	}
-	detail := strings.TrimSpace(failed[0].Error)
-	if detail != "" && key != "" {
-		detail = strings.ReplaceAll(detail, key, "[redacted]")
-	}
-	return detail
+	return ""
 }

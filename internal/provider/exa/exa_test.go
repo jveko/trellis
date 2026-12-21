@@ -17,15 +17,19 @@ import (
 	"github.com/jveko/trellis/internal/provider/exa"
 )
 
+type searchBodyText struct {
+	MaxCharacters int `json:"maxCharacters"`
+}
+
 type searchRequestBody struct {
 	Query      string `json:"query"`
 	NumResults int    `json:"numResults"`
 	Type       string `json:"type"`
 	Category   string `json:"category"`
 	Contents   struct {
-		Highlights  bool `json:"highlights"`
-		Text        bool `json:"text"`
-		MaxAgeHours *int `json:"maxAgeHours"`
+		Highlights  bool            `json:"highlights"`
+		Text        *searchBodyText `json:"text"`
+		MaxAgeHours *int            `json:"maxAgeHours"`
 	} `json:"contents"`
 	IncludeDomains     []string `json:"includeDomains"`
 	ExcludeDomains     []string `json:"excludeDomains"`
@@ -34,12 +38,28 @@ type searchRequestBody struct {
 	UserLocation       string   `json:"userLocation"`
 }
 
+type answerRequestBody struct {
+	Query        string `json:"query"`
+	UserLocation string `json:"userLocation"`
+}
+
 type contentsRequestBody struct {
 	URLs []string `json:"urls"`
 	Text struct {
 		MaxCharacters int `json:"maxCharacters"`
 	} `json:"text"`
 	MaxAgeHours *int `json:"maxAgeHours"`
+}
+
+func testMonthsAgo(now time.Time, months int) time.Time {
+	target := time.Date(now.Year(), now.Month()-time.Month(months), 1,
+		now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location())
+	day := now.Day()
+	if last := target.AddDate(0, 1, -1).Day(); day > last {
+		day = last
+	}
+	return time.Date(target.Year(), target.Month(), day,
+		now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location())
 }
 
 func TestStatusAndCapabilities(t *testing.T) {
@@ -54,7 +74,7 @@ func TestStatusAndCapabilities(t *testing.T) {
 			t.Fatalf("Capabilities() missing %q: %v", want, caps)
 		}
 	}
-	if caps.Has(provider.CapNewsTopic) || caps.Has(provider.CapSocial) {
+	if caps.Has(provider.CapNewsTopic) {
 		t.Fatalf("Capabilities() = %v, want only search/extract/answer", caps)
 	}
 	if got := p.AvailableKeys(); got != 2 {
@@ -96,8 +116,8 @@ func TestSearchRequestAndMapping(t *testing.T) {
 			rawBody = append([]byte(nil), data...)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"results":[`+
-				`{"title":"Exa","url":"https://exa.test","highlights":["h1","h2"],"summary":"sum","text":"body text","publishedDate":"2026-02-03","author":"Ada Lovelace"},`+
-				`{"title":"Sum","url":"https://sum.test","summary":"summary only","text":"text body"},`+
+				`{"title":"Exa","url":"https://exa.test","highlights":["h1","h2"],"text":"body text","publishedDate":"2026-02-03","author":"Ada Lovelace"},`+
+				`{"title":"TextFallback","url":"https://sum.test","text":"text body"},`+
 				`{"title":"TextOnly","url":"https://text.test","text":"text only"},`+
 				`{"title":"NoURL","url":"","text":"no url"}]}`)
 		}))
@@ -132,7 +152,8 @@ func TestSearchRequestAndMapping(t *testing.T) {
 			t.Fatalf("headers Content-Type=%q Accept=%q", gotCT, gotAcc)
 		}
 		if gotBody.Query != "golang" || gotBody.NumResults != 5 || gotBody.Type != "" || gotBody.Category != "" ||
-			!gotBody.Contents.Highlights || !gotBody.Contents.Text || gotBody.Contents.MaxAgeHours != nil ||
+			!gotBody.Contents.Highlights || gotBody.Contents.Text == nil ||
+			gotBody.Contents.Text.MaxCharacters != 10000 || gotBody.Contents.MaxAgeHours != nil ||
 			!reflect.DeepEqual(gotBody.IncludeDomains, []string{"go.dev"}) ||
 			!reflect.DeepEqual(gotBody.ExcludeDomains, []string{"spam.test"}) ||
 			gotBody.StartPublishedDate != "2026-01-01T00:00:00.000Z" ||
@@ -156,6 +177,9 @@ func TestSearchRequestAndMapping(t *testing.T) {
 		if !strings.Contains(raw, `"userLocation":"US"`) {
 			t.Fatalf("raw body = %s, want userLocation US", rawBody)
 		}
+		if !strings.Contains(raw, `"text":{"maxCharacters":10000}`) {
+			t.Fatalf("raw body = %s, want capped contents.text maxCharacters 10000", rawBody)
+		}
 		if len(out.Results) != 4 {
 			t.Fatalf("len(Results) = %d, want 4", len(out.Results))
 		}
@@ -166,8 +190,8 @@ func TestSearchRequestAndMapping(t *testing.T) {
 			t.Fatalf("result[0] = %+v", first)
 		}
 		second := out.Results[1]
-		if second.Snippet != "summary only" || second.Content != "text body" {
-			t.Fatalf("result[1] = %+v, want summary snippet and text content", second)
+		if second.Snippet != "text body" || second.Content != "text body" {
+			t.Fatalf("result[1] = %+v, want text fallback snippet and content", second)
 		}
 		third := out.Results[2]
 		if third.Snippet != "text only" || third.Content != "text only" {
@@ -178,7 +202,7 @@ func TestSearchRequestAndMapping(t *testing.T) {
 		}
 		for i, want := range []provider.Citation{
 			{Title: "Exa", URL: "https://exa.test"},
-			{Title: "Sum", URL: "https://sum.test"},
+			{Title: "TextFallback", URL: "https://sum.test"},
 			{Title: "TextOnly", URL: "https://text.test"},
 		} {
 			if out.Citations[i] != want {
@@ -269,7 +293,7 @@ func TestSearchRequestAndMapping(t *testing.T) {
 				}
 				<-done
 				if gotBody.Query != "q" || gotBody.NumResults != 10 ||
-					!gotBody.Contents.Highlights || gotBody.Contents.Text ||
+					!gotBody.Contents.Highlights || gotBody.Contents.Text != nil ||
 					gotBody.Type != "" || gotBody.Category != tc.wantCategory {
 					t.Fatalf("request body = %+v, want category %q and no type", gotBody, tc.wantCategory)
 				}
@@ -307,16 +331,162 @@ func TestSearchRequestAndMapping(t *testing.T) {
 	})
 }
 
-func TestSearchAnswerSoftFail(t *testing.T) {
+func TestSearchLiteAndFreshnessTypeMapping(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name         string
-		answerStatus int
-		answerBody   string
-		wantAnswer   string
+		depth        string
+		modify       func(*provider.SearchQuery)
+		wantType     string
+		wantCategory string
+		wantMaxAge   bool
 	}{
-		{name: "answer success", answerStatus: http.StatusOK, answerBody: `{"answer":"exa answer"}`, wantAnswer: "exa answer"},
-		{name: "answer failure is soft", answerStatus: http.StatusInternalServerError, answerBody: "boom", wantAnswer: ""},
+		{
+			name:         "lite news keeps category and omits freshness",
+			depth:        "lite",
+			modify:       func(q *provider.SearchQuery) { q.Mode = "news" },
+			wantType:     "lite",
+			wantCategory: "news",
+			wantMaxAge:   false,
+		},
+		{
+			name:         "lite news intent keeps category and omits freshness",
+			depth:        "lite",
+			modify:       func(q *provider.SearchQuery) { q.Intent = "news" },
+			wantType:     "lite",
+			wantCategory: "news",
+			wantMaxAge:   false,
+		},
+		{
+			name:         "lite status intent keeps category and omits freshness",
+			depth:        "lite",
+			modify:       func(q *provider.SearchQuery) { q.Intent = "status" },
+			wantType:     "lite",
+			wantCategory: "news",
+			wantMaxAge:   false,
+		},
+		{
+			name:       "lite force fresh upgrades to auto with freshness",
+			depth:      "lite",
+			modify:     func(q *provider.SearchQuery) { q.ForceFresh = true },
+			wantType:   "auto",
+			wantMaxAge: true,
+		},
+		{
+			name:         "deep-lite keeps freshness",
+			depth:        "deep-lite",
+			modify:       func(q *provider.SearchQuery) { q.Mode = "news" },
+			wantType:     "deep-lite",
+			wantCategory: "news",
+			wantMaxAge:   true,
+		},
+		{
+			name:       "fast force fresh upgrades to auto with freshness",
+			depth:      "fast",
+			modify:     func(q *provider.SearchQuery) { q.ForceFresh = true },
+			wantType:   "auto",
+			wantMaxAge: true,
+		},
+		{
+			name:         "fast news uses auto with freshness",
+			depth:        "fast",
+			modify:       func(q *provider.SearchQuery) { q.Mode = "news" },
+			wantType:     "auto",
+			wantCategory: "news",
+			wantMaxAge:   true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				gotBody searchRequestBody
+				rawBody []byte
+				done    = make(chan struct{})
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read body: %v", err)
+				} else if err := json.Unmarshal(data, &gotBody); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
+				rawBody = append([]byte(nil), data...)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[]}`)
+			}))
+			defer srv.Close()
+
+			q := provider.SearchQuery{Query: "q", SearchDepth: tc.depth}
+			tc.modify(&q)
+			p := exa.New(exa.Config{
+				APIKeys: []string{"exa-key"},
+				BaseURL: srv.URL,
+				Client:  srv.Client(),
+			})
+			if _, err := p.Search(context.Background(), q); err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			<-done
+			if gotBody.Type != tc.wantType || gotBody.Category != tc.wantCategory {
+				t.Fatalf("type=%q category=%q, want %q/%q", gotBody.Type, gotBody.Category, tc.wantType, tc.wantCategory)
+			}
+			if !strings.Contains(string(rawBody), `"type":"`+tc.wantType+`"`) {
+				t.Fatalf("raw body = %s, want type %q", rawBody, tc.wantType)
+			}
+			raw := string(rawBody)
+			if tc.wantCategory == "" {
+				if strings.Contains(raw, `"category"`) {
+					t.Fatalf("raw body = %s, must omit category", rawBody)
+				}
+			} else if !strings.Contains(raw, `"category":"`+tc.wantCategory+`"`) {
+				t.Fatalf("raw body = %s, want category %q", rawBody, tc.wantCategory)
+			}
+			if tc.wantMaxAge {
+				if gotBody.Contents.MaxAgeHours == nil || *gotBody.Contents.MaxAgeHours != 0 {
+					t.Fatalf("contents.maxAgeHours = %v, want 0", gotBody.Contents.MaxAgeHours)
+				}
+			} else {
+				if gotBody.Contents.MaxAgeHours != nil {
+					t.Fatalf("contents.maxAgeHours = %d, want omitted", *gotBody.Contents.MaxAgeHours)
+				}
+				if strings.Contains(raw, "maxAgeHours") {
+					t.Fatalf("raw body = %s, must omit maxAgeHours", rawBody)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchAnswerSoftFail(t *testing.T) {
+	t.Parallel()
+	searchCitation := provider.Citation{Title: "T", URL: "https://t.test"}
+	tests := []struct {
+		name          string
+		answerStatus  int
+		answerBody    string
+		wantAnswer    string
+		wantCitations []provider.Citation
+	}{
+		{
+			name:         "answer success merges and dedupes citations",
+			answerStatus: http.StatusOK,
+			answerBody: `{"answer":"exa answer","citations":[` +
+				`{"title":"Source","url":"https://source.test"},` +
+				`{"title":"Duplicate","url":"https://t.test"},` +
+				`{"title":"Source Again","url":"https://source.test"},` +
+				`{"title":"No URL","url":""}]}`,
+			wantAnswer:    "exa answer",
+			wantCitations: []provider.Citation{searchCitation, {Title: "Source", URL: "https://source.test"}},
+		},
+		{
+			name:          "answer failure is soft",
+			answerStatus:  http.StatusInternalServerError,
+			answerBody:    "boom",
+			wantAnswer:    "",
+			wantCitations: []provider.Citation{searchCitation},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -326,6 +496,7 @@ func TestSearchAnswerSoftFail(t *testing.T) {
 				paths         []string
 				answerAuth    string
 				answerRequest int
+				answerBody    answerRequestBody
 			)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
@@ -333,6 +504,12 @@ func TestSearchAnswerSoftFail(t *testing.T) {
 				if r.URL.Path == "/answer" {
 					answerRequest++
 					answerAuth = r.Header.Get("Authorization")
+					data, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("read answer body: %v", err)
+					} else if err := json.Unmarshal(data, &answerBody); err != nil {
+						t.Errorf("decode answer body: %v", err)
+					}
 				}
 				mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
@@ -350,7 +527,11 @@ func TestSearchAnswerSoftFail(t *testing.T) {
 				BaseURL: srv.URL,
 				Client:  srv.Client(),
 			})
-			out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q", IncludeAnswer: true})
+			out, err := p.Search(context.Background(), provider.SearchQuery{
+				Query:         "q",
+				Country:       "united states",
+				IncludeAnswer: true,
+			})
 			if err != nil {
 				t.Fatalf("Search() error = %v", err)
 			}
@@ -358,6 +539,7 @@ func TestSearchAnswerSoftFail(t *testing.T) {
 			gotPaths := append([]string(nil), paths...)
 			gotAnswerRequests := answerRequest
 			gotAnswerAuth := answerAuth
+			gotAnswerBody := answerBody
 			mu.Unlock()
 			if !reflect.DeepEqual(gotPaths, []string{"/search", "/answer"}) {
 				t.Fatalf("request paths = %v, want [/search /answer]", gotPaths)
@@ -368,13 +550,70 @@ func TestSearchAnswerSoftFail(t *testing.T) {
 			if gotAnswerAuth != "Bearer exa-key" {
 				t.Fatalf("/answer Authorization = %q, want Bearer exa-key", gotAnswerAuth)
 			}
+			if gotAnswerBody.Query != "q" || gotAnswerBody.UserLocation != "US" {
+				t.Fatalf("/answer body = %+v, want query q and userLocation US", gotAnswerBody)
+			}
 			if out.Answer != tc.wantAnswer {
 				t.Fatalf("Answer = %q, want %q", out.Answer, tc.wantAnswer)
+			}
+			if !reflect.DeepEqual(out.Citations, tc.wantCitations) {
+				t.Fatalf("Citations = %+v, want %+v", out.Citations, tc.wantCitations)
 			}
 			if len(out.Results) != 1 || out.Results[0].URL != "https://t.test" {
 				t.Fatalf("Results = %+v, want search results preserved", out.Results)
 			}
 		})
+	}
+}
+
+func TestSearchAnswerFailureDoesNotPoisonProvider(t *testing.T) {
+	t.Parallel()
+	var (
+		mu             sync.Mutex
+		searchRequests int
+		answerRequests int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if r.URL.Path == "/answer" {
+			answerRequests++
+			mu.Unlock()
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = io.WriteString(w, "no credits")
+			return
+		}
+		searchRequests++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"title":"T","url":"https://t.test","text":"ok"}]}`)
+	}))
+	defer srv.Close()
+
+	p := exa.New(exa.Config{
+		APIKeys: []string{"exa-first", "exa-second"},
+		BaseURL: srv.URL,
+		Client:  srv.Client(),
+	})
+	for range 6 {
+		out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q", IncludeAnswer: true})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if out.Answer != "" || len(out.Results) != 1 {
+			t.Fatalf("Search() output = %+v, want search result and empty answer", out)
+		}
+	}
+	if got := p.AvailableKeys(); got != 2 {
+		t.Fatalf("AvailableKeys() = %d, want 2 (answer failures must not cool keys)", got)
+	}
+	if got := p.CircuitState(); got != "closed" {
+		t.Fatalf("CircuitState() = %q, want closed (answer failures must not open breaker)", got)
+	}
+	mu.Lock()
+	gotSearches, gotAnswers := searchRequests, answerRequests
+	mu.Unlock()
+	if gotSearches != 6 || gotAnswers != 6 {
+		t.Fatalf("requests search=%d answer=%d, want 6/6", gotSearches, gotAnswers)
 	}
 }
 
@@ -429,6 +668,16 @@ func TestExtractRequestMappingSelectionAndTruncation(t *testing.T) {
 			wantURL:       "https://other.example.com/",
 			wantTitle:     "First",
 			wantContent:   "first text",
+			wantTruncated: false,
+		},
+		{
+			name:          "max chars above documented limit clamps",
+			maxInput:      9_000_000,
+			wantMax:       5_000_000,
+			response:      `{"results":[{"url":"https://example.com/page","title":"Matching Page","text":"abcdef"}]}`,
+			wantURL:       rawURL,
+			wantTitle:     "Matching Page",
+			wantContent:   "abcdef",
 			wantTruncated: false,
 		},
 	}
@@ -556,12 +805,13 @@ func TestExtractErrors(t *testing.T) {
 func TestSearchMultiKeyFailoverOn401And500(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name   string
-		status int
-		body   string
+		name          string
+		status        int
+		body          string
+		wantAvailable int
 	}{
-		{name: "401 unauthorized rotates keys", status: http.StatusUnauthorized, body: "unauthorized"},
-		{name: "500 server error rotates keys", status: http.StatusInternalServerError, body: "upstream down"},
+		{name: "401 unauthorized rotates keys", status: http.StatusUnauthorized, body: "unauthorized", wantAvailable: 1},
+		{name: "500 server error rotates keys without penalizing the key", status: http.StatusInternalServerError, body: "upstream down", wantAvailable: 2},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -604,8 +854,8 @@ func TestSearchMultiKeyFailoverOn401And500(t *testing.T) {
 			if !reflect.DeepEqual(gotAuths, want) {
 				t.Fatalf("Authorization sequence = %v, want %v", gotAuths, want)
 			}
-			if got := p.AvailableKeys(); got != 1 {
-				t.Fatalf("AvailableKeys() = %d, want 1 after first key rotation", got)
+			if got := p.AvailableKeys(); got != tc.wantAvailable {
+				t.Fatalf("AvailableKeys() = %d, want %d after first key rotation", got, tc.wantAvailable)
 			}
 		})
 	}
@@ -623,8 +873,9 @@ func TestSearch402TriggersTeamCooldown(t *testing.T) {
 		n := len(auths)
 		mu.Unlock()
 		if n == 1 {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusPaymentRequired)
-			_, _ = io.WriteString(w, "no credits")
+			_, _ = io.WriteString(w, `{"requestId":"req-402","error":"No more credits","tag":"NO_MORE_CREDITS"}`)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -643,8 +894,9 @@ func TestSearch402TriggersTeamCooldown(t *testing.T) {
 		t.Fatalf("Search() error = %v, want *provider.HTTPError", err)
 	}
 	if httpErr.Provider != "exa" || httpErr.Status != http.StatusPaymentRequired ||
-		httpErr.Body != "no credits" || !httpErr.Retryable || httpErr.RetryAfter != 60*time.Second {
-		t.Fatalf("HTTPError = %+v, want retryable exa 402 with 60s cooldown", *httpErr)
+		httpErr.Body != "No more credits" || !httpErr.Retryable || httpErr.RetryAfter != 60*time.Second ||
+		httpErr.UpstreamCode != "NO_MORE_CREDITS" || httpErr.RequestID != "req-402" {
+		t.Fatalf("HTTPError = %+v, want retryable exa 402 with 60s cooldown and metadata", *httpErr)
 	}
 	if !errors.Is(err, provider.ErrQuotaExhausted) {
 		t.Fatalf("errors.Is(err, ErrQuotaExhausted) = false for %v", err)
@@ -678,6 +930,115 @@ func TestSearch402TriggersTeamCooldown(t *testing.T) {
 	mu.Unlock()
 	if len(gotAuths) != 1 {
 		t.Fatalf("follow-up Authorization sequence = %v, want no additional upstream request", gotAuths)
+	}
+}
+
+func TestKeyBudget402RotatesKeyWithoutTeamCooldown(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		path        string
+		successBody string
+		call        func(*exa.Provider) error
+	}{
+		{
+			name:        "search",
+			path:        "/search",
+			successBody: `{"results":[{"title":"T","url":"https://t.test","text":"ok"}]}`,
+			call: func(p *exa.Provider) error {
+				_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+				return err
+			},
+		},
+		{
+			name:        "extract",
+			path:        "/contents",
+			successBody: `{"results":[{"url":"https://example.com/page","title":"T","text":"ok"}]}`,
+			call: func(p *exa.Provider) error {
+				_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+				return err
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu    sync.Mutex
+				auths []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tc.path {
+					t.Errorf("path = %q, want %q", r.URL.Path, tc.path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				mu.Lock()
+				auths = append(auths, r.Header.Get("Authorization"))
+				n := len(auths)
+				mu.Unlock()
+				if n == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusPaymentRequired)
+					_, _ = io.WriteString(w, `{"requestId":"req-budget","error":"API key budget exceeded","tag":"API_KEY_BUDGET_EXCEEDED"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.successBody)
+			}))
+			defer srv.Close()
+
+			p := exa.New(exa.Config{
+				APIKeys: []string{"exa-first", "exa-second"},
+				BaseURL: srv.URL,
+				Client:  srv.Client(),
+			})
+			if err := tc.call(p); err != nil {
+				t.Fatalf("first call error = %v, want rotation past key budget 402", err)
+			}
+			if got := p.AvailableKeys(); got != 1 {
+				t.Fatalf("AvailableKeys() = %d, want 1 (first key exhausted for 60s)", got)
+			}
+			if err := tc.call(p); err != nil {
+				t.Fatalf("follow-up call error = %v, want no team cooldown", err)
+			}
+			mu.Lock()
+			gotAuths := append([]string(nil), auths...)
+			mu.Unlock()
+			want := []string{"Bearer exa-first", "Bearer exa-second", "Bearer exa-second"}
+			if !reflect.DeepEqual(gotAuths, want) {
+				t.Fatalf("Authorization sequence = %v, want %v", gotAuths, want)
+			}
+		})
+	}
+}
+
+func TestSearchClampsNumResults(t *testing.T) {
+	t.Parallel()
+	var (
+		gotBody searchRequestBody
+		done    = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		} else if err := json.Unmarshal(data, &gotBody); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[]}`)
+	}))
+	defer srv.Close()
+
+	p := exa.New(exa.Config{APIKeys: []string{"exa-key"}, BaseURL: srv.URL, Client: srv.Client()})
+	if _, err := p.Search(context.Background(), provider.SearchQuery{Query: "q", MaxResults: 250}); err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	<-done
+	if gotBody.NumResults != 100 {
+		t.Fatalf("numResults = %d, want clamped 100", gotBody.NumResults)
 	}
 }
 
@@ -760,7 +1121,8 @@ func TestSearchCountryNormalization(t *testing.T) {
 		{name: "trimmed full name maps to code", country: "  United States  ", want: "US"},
 		{name: "GB code stays GB", country: "GB", want: "GB"},
 		{name: "united kingdom maps to GB", country: "united kingdom", want: "GB"},
-		{name: "unknown code omitted", country: "ZZ", want: ""},
+		{name: "unknown two-letter code accepted uppercased", country: "zz", want: "ZZ"},
+		{name: "unknown name omitted", country: "atlantis", want: ""},
 		{name: "empty omitted", country: "", want: ""},
 	}
 	for _, tc := range tests {
@@ -924,6 +1286,117 @@ func TestSearchDateNormalization(t *testing.T) {
 	}
 }
 
+func TestSearchTimeRangeMapping(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		timeRange string
+		from      string
+		offset    func(time.Time) time.Time
+		wantExact string
+		wantEmpty bool
+	}{
+		{
+			name:      "day maps to startPublishedDate",
+			timeRange: "day",
+			offset:    func(now time.Time) time.Time { return now.Add(-24 * time.Hour) },
+		},
+		{
+			name:      "week maps to startPublishedDate",
+			timeRange: "week",
+			offset:    func(now time.Time) time.Time { return now.Add(-7 * 24 * time.Hour) },
+		},
+		{
+			name:      "month maps to startPublishedDate",
+			timeRange: "month",
+			offset:    func(now time.Time) time.Time { return testMonthsAgo(now, 1) },
+		},
+		{
+			name:      "year maps to startPublishedDate",
+			timeRange: "year",
+			offset:    func(now time.Time) time.Time { return testMonthsAgo(now, 12) },
+		},
+		{
+			name:      "FromDate absolute wins over TimeRange",
+			timeRange: "week",
+			from:      "2026-01-01",
+			wantExact: "2026-01-01T00:00:00.000Z",
+		},
+		{
+			name:      "invalid FromDate falls back to TimeRange",
+			timeRange: "week",
+			from:      "2026-13-40",
+			offset:    func(now time.Time) time.Time { return now.Add(-7 * 24 * time.Hour) },
+		},
+		{
+			name:      "unknown time range omitted",
+			timeRange: "decade",
+			wantEmpty: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				gotBody searchRequestBody
+				done    = make(chan struct{})
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read body: %v", err)
+				} else if err := json.Unmarshal(data, &gotBody); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[]}`)
+			}))
+			defer srv.Close()
+
+			p := exa.New(exa.Config{
+				APIKeys: []string{"exa-key"},
+				BaseURL: srv.URL,
+				Client:  srv.Client(),
+			})
+			before := time.Now().UTC()
+			if _, err := p.Search(context.Background(), provider.SearchQuery{
+				Query:     "q",
+				TimeRange: tc.timeRange,
+				FromDate:  tc.from,
+			}); err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			after := time.Now().UTC()
+			<-done
+
+			got := gotBody.StartPublishedDate
+			if tc.wantExact != "" {
+				if got != tc.wantExact {
+					t.Fatalf("startPublishedDate = %q, want %q", got, tc.wantExact)
+				}
+				return
+			}
+			if tc.wantEmpty {
+				if got != "" {
+					t.Fatalf("startPublishedDate = %q, want omitted", got)
+				}
+				return
+			}
+			parsed, err := time.Parse(time.RFC3339Nano, got)
+			if err != nil {
+				t.Fatalf("startPublishedDate = %q, want ISO timestamp: %v", got, err)
+			}
+			earliest := tc.offset(before).Add(-2 * time.Second)
+			latest := tc.offset(after).Add(2 * time.Second)
+			if parsed.Before(earliest) || parsed.After(latest) {
+				t.Fatalf("startPublishedDate = %q, want within [%s, %s]",
+					got, earliest.Format(time.RFC3339Nano), latest.Format(time.RFC3339Nano))
+			}
+		})
+	}
+}
+
 func TestSearchDepthTypeMapping(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -937,10 +1410,10 @@ func TestSearchDepthTypeMapping(t *testing.T) {
 		{name: "deep", depth: "deep", wantType: "deep"},
 		{name: "deep normalizes whitespace and case", depth: " DEEP ", wantType: "deep"},
 		{name: "deep-lite", depth: "deep-lite", wantType: "deep-lite"},
-		{name: "deep-reasoning", depth: "deep-reasoning", includeContent: true, wantType: "deep-reasoning"},
-		{name: "reasoning alias", depth: "reasoning", wantType: "deep-reasoning"},
-		{name: "fast", depth: "fast", wantType: "fast"},
-		{name: "instant alias", depth: "instant", wantType: "fast"},
+		{name: "deep-reasoning maps to deep", depth: "deep-reasoning", includeContent: true, wantType: "deep"},
+		{name: "reasoning maps to deep", depth: "reasoning", wantType: "deep"},
+		{name: "fast maps to lite", depth: "fast", wantType: "lite"},
+		{name: "instant maps to lite", depth: "instant", wantType: "lite"},
 		{name: "lite", depth: "lite", wantType: "lite"},
 		{name: "auto", depth: "auto", wantType: "auto"},
 	}
@@ -977,9 +1450,15 @@ func TestSearchDepthTypeMapping(t *testing.T) {
 			}
 			<-done
 			if gotBody.Query != "q" || gotBody.NumResults != 10 || gotBody.Type != tc.wantType ||
-				!gotBody.Contents.Highlights || gotBody.Contents.Text != tc.includeContent ||
-				gotBody.Category != "" {
+				!gotBody.Contents.Highlights || gotBody.Category != "" {
 				t.Fatalf("request body = %+v, want type %q", gotBody, tc.wantType)
+			}
+			if tc.includeContent {
+				if gotBody.Contents.Text == nil || gotBody.Contents.Text.MaxCharacters != 10000 {
+					t.Fatalf("contents.text = %+v, want maxCharacters 10000", gotBody.Contents.Text)
+				}
+			} else if gotBody.Contents.Text != nil {
+				t.Fatalf("contents.text = %+v, want omitted without include_content", gotBody.Contents.Text)
 			}
 			raw := string(rawBody)
 			if tc.wantType == "" {
@@ -1056,5 +1535,253 @@ func TestExtractForceFreshMaxAgeHours(t *testing.T) {
 				t.Fatalf("raw body = %s, must omit maxAgeHours", rawBody)
 			}
 		})
+	}
+}
+
+func TestExtractContentsStatuses(t *testing.T) {
+	t.Parallel()
+	const rawURL = "https://example.com/page"
+
+	t.Run("statuses-only failure returns typed error with tag status source and request id", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[],"statuses":[`+
+				`{"id":"`+rawURL+`","status":"error","source":"cached","error":{"tag":"CRAWL_NOT_FOUND","httpStatusCode":404}}`+
+				`],"requestId":"req-statuses"}`)
+		}))
+		defer srv.Close()
+
+		p := exa.New(exa.Config{APIKeys: []string{"exa-key"}, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: rawURL, MaxChars: 100})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Provider != "exa" || httpErr.Status != 0 || httpErr.Retryable ||
+			httpErr.UpstreamCode != "CRAWL_NOT_FOUND" || httpErr.RequestID != "req-statuses" {
+			t.Fatalf("HTTPError = %+v, want non-retryable exa status 0 with tag CRAWL_NOT_FOUND requestId req-statuses", *httpErr)
+		}
+		for _, wantSub := range []string{rawURL, "CRAWL_NOT_FOUND", "HTTP 404", "source=cached"} {
+			if !strings.Contains(httpErr.Body, wantSub) {
+				t.Fatalf("HTTPError.Body = %q, want substring %q", httpErr.Body, wantSub)
+			}
+		}
+		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeNoContent || info.Retryable ||
+			info.UpstreamCode != "CRAWL_NOT_FOUND" || info.RequestID != "req-statuses" {
+			t.Fatalf("classified error = %+v, want non-retryable no_usable_content with metadata", info)
+		}
+	})
+
+	t.Run("empty result prefers statuses error over generic empty content", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"url":"`+rawURL+`","title":"T","text":"  "}],`+
+				`"statuses":[{"id":"`+rawURL+`","status":"error","error":{"tag":"CRAWL_TIMEOUT","httpStatusCode":504}}]}`)
+		}))
+		defer srv.Close()
+
+		p := exa.New(exa.Config{APIKeys: []string{"exa-key"}, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: rawURL, MaxChars: 100})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.UpstreamCode != "CRAWL_TIMEOUT" || !strings.Contains(httpErr.Body, "HTTP 504") {
+			t.Fatalf("HTTPError = %+v, want status error CRAWL_TIMEOUT HTTP 504", *httpErr)
+		}
+	})
+
+	t.Run("partial result is preserved when another URL has status error", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"url":"https://other.example.com/","title":"Other","text":"partial text"}],`+
+				`"statuses":[{"id":"`+rawURL+`","status":"error","error":{"tag":"CRAWL_NOT_FOUND","httpStatusCode":404}}]}`)
+		}))
+		defer srv.Close()
+
+		p := exa.New(exa.Config{APIKeys: []string{"exa-key"}, BaseURL: srv.URL, Client: srv.Client()})
+		res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: rawURL, MaxChars: 100})
+		if err != nil {
+			t.Fatalf("Extract() error = %v, want partial result success", err)
+		}
+		if res.URL != "https://other.example.com/" || res.Title != "Other" || res.Content != "partial text" {
+			t.Fatalf("Extract() = %+v, want partial result preserved", res)
+		}
+	})
+}
+
+func TestExtractContentsStatusRedactsAPIKey(t *testing.T) {
+	t.Parallel()
+	const secret = "exa-super-secret-key"
+	const rawURL = "https://example.com/page"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[],"statuses":[`+
+			`{"id":"`+rawURL+`/`+secret+`","status":"error","source":"`+secret+`",`+
+			`"error":{"tag":"TAG-`+secret+`","httpStatusCode":403}}`+
+			`],"requestId":"req-`+secret+`"}`)
+	}))
+	defer srv.Close()
+
+	p := exa.New(exa.Config{APIKeys: []string{secret}, BaseURL: srv.URL, Client: srv.Client()})
+	_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: rawURL, MaxChars: 100})
+	if err == nil {
+		t.Fatal("Extract() error = nil, want error")
+	}
+	var httpErr *provider.HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+	}
+	for name, value := range map[string]string{
+		"error":        err.Error(),
+		"Body":         httpErr.Body,
+		"UpstreamCode": httpErr.UpstreamCode,
+		"RequestID":    httpErr.RequestID,
+	} {
+		if strings.Contains(value, secret) {
+			t.Fatalf("%s leaked API key: %q", name, value)
+		}
+	}
+	if !strings.Contains(httpErr.Body, "HTTP 403") || !strings.Contains(httpErr.Body, "[redacted]") {
+		t.Fatalf("HTTPError.Body = %q, want status details and redaction marker", httpErr.Body)
+	}
+	if !strings.HasPrefix(httpErr.UpstreamCode, "TAG-") || !strings.HasPrefix(httpErr.RequestID, "req-") {
+		t.Fatalf("HTTPError metadata = %+v, want non-secret metadata preserved", *httpErr)
+	}
+}
+
+func TestSearchAnswerSharesPoolPacingSlot(t *testing.T) {
+	provider.EnablePacing()
+	provider.ResetProviderPacingForTest()
+	t.Cleanup(func() {
+		provider.ResetProviderPacingForTest()
+		provider.EnablePacing()
+	})
+	provider.SetProviderPacingForTest("exa", 0.001, 1, 8)
+
+	var (
+		mu             sync.Mutex
+		searchRequests int
+		answerRequests int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if r.URL.Path == "/answer" {
+			answerRequests++
+		} else {
+			searchRequests++
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/answer" {
+			_, _ = io.WriteString(w, `{"answer":"ok","citations":[]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"results":[{"title":"T","url":"https://t.test","text":"ok"}]}`)
+	}))
+	defer srv.Close()
+
+	p := exa.New(exa.Config{APIKeys: []string{"exa-key"}, BaseURL: srv.URL, Client: srv.Client()})
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, err := p.Search(ctx, provider.SearchQuery{Query: "q", IncludeAnswer: true})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Search() error = %v, want context.DeadlineExceeded while waiting for shared pacing token", err)
+	}
+	mu.Lock()
+	gotSearches, gotAnswers := searchRequests, answerRequests
+	mu.Unlock()
+	if gotSearches != 1 || gotAnswers != 0 {
+		t.Fatalf("requests search=%d answer=%d, want 1/0 (answer must share the pool pacing bucket)", gotSearches, gotAnswers)
+	}
+}
+
+func TestSearchAnswerOversizedIsSoftFail(t *testing.T) {
+	t.Parallel()
+	var (
+		mu             sync.Mutex
+		answerRequests int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/answer" {
+			mu.Lock()
+			answerRequests++
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"answer":"oversize","citations":[{"title":"S","url":"https://s.test"}]}`)
+			_, _ = io.WriteString(w, strings.Repeat(" ", 8<<20))
+			return
+		}
+		_, _ = io.WriteString(w, `{"results":[{"title":"T","url":"https://t.test","text":"body"}]}`)
+	}))
+	defer srv.Close()
+
+	p := exa.New(exa.Config{APIKeys: []string{"exa-key"}, BaseURL: srv.URL, Client: srv.Client()})
+	out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q", IncludeAnswer: true})
+	if err != nil {
+		t.Fatalf("Search() error = %v, want soft-failed answer", err)
+	}
+	if out.Answer != "" {
+		t.Fatalf("Answer = %q, want empty for oversized response", out.Answer)
+	}
+	wantCitations := []provider.Citation{{Title: "T", URL: "https://t.test"}}
+	if !reflect.DeepEqual(out.Citations, wantCitations) {
+		t.Fatalf("Citations = %+v, want %+v", out.Citations, wantCitations)
+	}
+	mu.Lock()
+	gotAnswers := answerRequests
+	mu.Unlock()
+	if gotAnswers != 1 {
+		t.Fatalf("/answer requests = %d, want 1", gotAnswers)
+	}
+}
+
+func TestSearchAnswerCancellationDuringRead(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/answer" {
+			_, _ = io.WriteString(w, `{"results":[{"title":"T","url":"https://t.test","text":"body"}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"answer":"partial`)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	p := exa.New(exa.Config{APIKeys: []string{"exa-key"}, BaseURL: srv.URL, Client: srv.Client()})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := p.Search(ctx, provider.SearchQuery{Query: "q", IncludeAnswer: true})
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for /answer request")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Search() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Search() did not return after context cancellation")
 	}
 }
