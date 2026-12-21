@@ -9,31 +9,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/store"
 )
 
-var keyedProviders = map[string]struct{}{
-	"tavily":           {},
-	"firecrawl":        {},
-	"exa":              {},
-	"epochal":          {},
-	"xai":              {},
-	"brave":            {},
-	"parallel":         {},
-	"perplexity":       {},
-	"you":              {},
-	"linkup":           {},
-	"kagi":             {},
-	"serper":           {},
-	"serpapi":          {},
-	"jina":             {},
-	"nimble":           {},
-	"brightdata":       {},
-	"apify":            {},
-	"newapi":           {},
-	"semantic_scholar": {},
-	"pubmed":           {},
-}
+var keyedProviders = func() map[string]struct{} {
+	out := make(map[string]struct{})
+	for _, name := range provider.KeyedProviders() {
+		out[name] = struct{}{}
+	}
+	return out
+}()
 
 func runKeys(dbPath string, args []string) error {
 	if len(args) == 0 {
@@ -87,9 +73,9 @@ func runKeys(dbPath string, args []string) error {
 		if len(rest) < 2 || len(rest) > 3 {
 			return fmt.Errorf("usage: trellis keys add <provider> <key|-> [label]")
 		}
-		provider := strings.ToLower(strings.TrimSpace(rest[0]))
-		if _, ok := keyedProviders[provider]; !ok {
-			return fmt.Errorf("unknown provider %q (want tavily, firecrawl, exa, epochal, xai, brave, parallel, perplexity, you, linkup, kagi, serper, serpapi, jina, nimble, brightdata, apify, newapi, semantic_scholar, pubmed)", provider)
+		providerName := strings.ToLower(strings.TrimSpace(rest[0]))
+		if _, ok := keyedProviders[providerName]; !ok {
+			return fmt.Errorf("unknown provider %q (want %s)", providerName, strings.Join(provider.KeyedProviders(), ", "))
 		}
 		key := rest[1]
 		if key == "-" {
@@ -103,10 +89,10 @@ func runKeys(dbPath string, args []string) error {
 		if len(rest) == 3 {
 			label = rest[2]
 		}
-		record, err := st.AddKey(provider, key, label)
+		record, err := st.AddKey(providerName, key, label)
 		if err != nil {
 			if errors.Is(err, store.ErrDuplicateKey) {
-				return fmt.Errorf("key already exists for %s", provider)
+				return fmt.Errorf("key already exists for %s", providerName)
 			}
 			return err
 		}

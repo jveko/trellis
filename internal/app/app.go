@@ -24,28 +24,14 @@ import (
 	"github.com/jveko/trellis/internal/keypool"
 	trellismcp "github.com/jveko/trellis/internal/mcp"
 	"github.com/jveko/trellis/internal/provider"
-	"github.com/jveko/trellis/internal/provider/apify"
 	"github.com/jveko/trellis/internal/provider/arxiv"
-	"github.com/jveko/trellis/internal/provider/brave"
-	"github.com/jveko/trellis/internal/provider/brightdata"
 	"github.com/jveko/trellis/internal/provider/epochal"
 	"github.com/jveko/trellis/internal/provider/exa"
 	"github.com/jveko/trellis/internal/provider/firecrawl"
 	"github.com/jveko/trellis/internal/provider/jina"
-	"github.com/jveko/trellis/internal/provider/kagi"
-	"github.com/jveko/trellis/internal/provider/linkup"
 	"github.com/jveko/trellis/internal/provider/native"
-	"github.com/jveko/trellis/internal/provider/newapi"
-	"github.com/jveko/trellis/internal/provider/nimble"
 	"github.com/jveko/trellis/internal/provider/parallel"
-	"github.com/jveko/trellis/internal/provider/perplexity"
-	"github.com/jveko/trellis/internal/provider/pubmed"
-	"github.com/jveko/trellis/internal/provider/searxng"
-	"github.com/jveko/trellis/internal/provider/semanticscholar"
-	"github.com/jveko/trellis/internal/provider/serpapi"
-	"github.com/jveko/trellis/internal/provider/serper"
 	"github.com/jveko/trellis/internal/provider/tavily"
-	"github.com/jveko/trellis/internal/provider/xai"
 	"github.com/jveko/trellis/internal/provider/you"
 	"github.com/jveko/trellis/internal/research"
 	"github.com/jveko/trellis/internal/search"
@@ -88,6 +74,9 @@ type App struct {
 func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	for _, warning := range cfg.Warnings {
+		logger.Warn(warning)
 	}
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -145,30 +134,16 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	}
 
 	client := provider.NewHTTPClient()
-	entries := []providerEntry{
-		{name: "tavily", search: true, extract: true, keysNeeded: true},
-		{name: "firecrawl", search: true, extract: true, keysNeeded: true},
-		{name: "exa", search: true, extract: true, keysNeeded: true},
-		{name: "epochal", search: true, extract: true, keysNeeded: true},
-		{name: "xai", search: true, extract: false, keysNeeded: true},
-		{name: "brave", search: true, extract: false, keysNeeded: true},
-		{name: "parallel", search: true, extract: true, keysNeeded: true},
-		{name: "perplexity", search: true, extract: true, keysNeeded: true},
-		{name: "you", search: true, extract: true, keysNeeded: true},
-		{name: "linkup", search: true, extract: true, keysNeeded: true},
-		{name: "kagi", search: true, extract: true, keysNeeded: true},
-		{name: "serper", search: true, extract: false, keysNeeded: true},
-		{name: "serpapi", search: true, extract: false, keysNeeded: true},
-		{name: "searxng", search: true, extract: false, keysNeeded: false},
-		{name: "arxiv", search: true, extract: false, keysNeeded: false},
-		{name: "semantic_scholar", search: true, extract: false, keysNeeded: true},
-		{name: "pubmed", search: true, extract: false, keysNeeded: false},
-		{name: "jina", search: false, extract: true, keysNeeded: false},
-		{name: "nimble", search: false, extract: true, keysNeeded: true},
-		{name: "brightdata", search: false, extract: true, keysNeeded: true},
-		{name: "apify", search: false, extract: true, keysNeeded: true},
-		{name: "newapi", search: false, extract: false, keysNeeded: true},
-		{name: "native", search: false, extract: true, configured: true, keysNeeded: false},
+	registryInfos := provider.Registry()
+	entries := make([]providerEntry, 0, len(registryInfos))
+	for _, info := range registryInfos {
+		entries = append(entries, providerEntry{
+			name:       info.Name,
+			search:     info.Search,
+			extract:    info.Extract,
+			configured: info.Name == "native",
+			keysNeeded: !info.Keyless,
+		})
 	}
 	entry := func(name string) *providerEntry {
 		for i := range entries {
@@ -216,11 +191,8 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		return pool, true, nil
 	}
 
-	searchProviders := make([]provider.SearchProvider, 0, 21)
-	var tavilyExtract, firecrawlExtract, exaExtract, epochalExtract, parallelExtract, youExtract provider.ExtractProvider
-	var perplexityExtract, linkupExtract, kagiExtract, jinaExtract, nimbleExtract, brightdataExtract, apifyExtract provider.ExtractProvider
-	var xaiProvider *xai.Provider
-	var newapiProvider *newapi.Provider
+	searchProviders := make([]provider.SearchProvider, 0, len(provider.SearchPriority()))
+	var tavilyExtract, firecrawlExtract, exaExtract, epochalExtract, parallelExtract, youExtract, jinaExtract provider.ExtractProvider
 
 	pool, configured, err := preparePool("tavily", cfg.Tavily.APIKeys)
 	if err != nil {
@@ -294,42 +266,6 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		e.configured, e.status = true, p
 	}
 
-	pool, configured, err = preparePool("xai", cfg.Xai.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := xai.New(xai.Config{
-			BaseURL:       cfg.Xai.BaseURL,
-			Client:        client,
-			Model:         cfg.XaiModel,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("xai"),
-		})
-		xaiProvider = p
-		searchProviders = append(searchProviders, p)
-		e := entry("xai")
-		e.configured, e.status = true, p
-	}
-
-	pool, configured, err = preparePool("brave", cfg.Brave.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := brave.New(brave.Config{
-			BaseURL:       cfg.Brave.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("brave"),
-		})
-		searchProviders = append(searchProviders, p)
-		e := entry("brave")
-		e.configured, e.status = true, p
-	}
-
 	pool, configured, err = preparePool("parallel", cfg.Parallel.APIKeys)
 	if err != nil {
 		return nil, err
@@ -345,24 +281,6 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		searchProviders = append(searchProviders, p)
 		parallelExtract = p
 		e := entry("parallel")
-		e.configured, e.status = true, p
-	}
-
-	pool, configured, err = preparePool("perplexity", cfg.Perplexity.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := perplexity.New(perplexity.Config{
-			BaseURL:       cfg.Perplexity.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("perplexity"),
-		})
-		searchProviders = append(searchProviders, p)
-		perplexityExtract = p
-		e := entry("perplexity")
 		e.configured, e.status = true, p
 	}
 
@@ -384,93 +302,6 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		e.configured, e.status = true, p
 	}
 
-	pool, configured, err = preparePool("linkup", cfg.Linkup.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := linkup.New(linkup.Config{
-			BaseURL:       cfg.Linkup.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("linkup"),
-		})
-		searchProviders = append(searchProviders, p)
-		linkupExtract = p
-		e := entry("linkup")
-		e.configured, e.status = true, p
-	}
-
-	pool, configured, err = preparePool("kagi", cfg.Kagi.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := kagi.New(kagi.Config{
-			BaseURL:       cfg.Kagi.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("kagi"),
-		})
-		searchProviders = append(searchProviders, p)
-		kagiExtract = p
-		e := entry("kagi")
-		e.configured, e.status = true, p
-	}
-
-	pool, configured, err = preparePool("serper", cfg.Serper.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := serper.New(serper.Config{
-			BaseURL:       cfg.Serper.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("serper"),
-		})
-		searchProviders = append(searchProviders, p)
-		e := entry("serper")
-		e.configured, e.status = true, p
-	}
-
-	pool, configured, err = preparePool("serpapi", cfg.SerpAPI.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := serpapi.New(serpapi.Config{
-			BaseURL:       cfg.SerpAPI.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("serpapi"),
-		})
-		searchProviders = append(searchProviders, p)
-		e := entry("serpapi")
-		e.configured, e.status = true, p
-	}
-
-	if strings.TrimSpace(cfg.Searxng.BaseURL) != "" {
-		p := searxng.New(searxng.Config{
-			BaseURL:    strings.TrimSpace(cfg.Searxng.BaseURL),
-			Username:   cfg.SearxngUsername,
-			Password:   cfg.SearxngPassword,
-			Categories: cfg.SearxngCategories,
-			Language:   cfg.SearxngLanguage,
-			SafeSearch: cfg.SearxngSafeSearch,
-			MaxPages:   cfg.SearxngMaxPages,
-			Client:     client,
-			Breaker:    breakerFor("searxng"),
-		})
-		searchProviders = append(searchProviders, p)
-		e := entry("searxng")
-		e.configured, e.status = true, p
-	}
-
 	if cfg.ArxivEnabled {
 		p := arxiv.New(arxiv.Config{
 			BaseURL: cfg.Arxiv.BaseURL,
@@ -479,42 +310,6 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		})
 		searchProviders = append(searchProviders, p)
 		e := entry("arxiv")
-		e.configured, e.status = true, p
-	}
-
-	pool, configured, err = preparePool("semantic_scholar", cfg.SemanticScholar.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := semanticscholar.New(semanticscholar.Config{
-			BaseURL:       cfg.SemanticScholar.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("semantic_scholar"),
-		})
-		searchProviders = append(searchProviders, p)
-		e := entry("semantic_scholar")
-		e.configured, e.status = true, p
-	}
-
-	if cfg.PubmedEnabled {
-		pool, _, err = preparePool("pubmed", cfg.Pubmed.APIKeys)
-		if err != nil {
-			return nil, err
-		}
-		p := pubmed.New(pubmed.Config{
-			BaseURL:       cfg.Pubmed.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("pubmed"),
-			Tool:          cfg.PubmedTool,
-			Email:         cfg.PubmedEmail,
-		})
-		searchProviders = append(searchProviders, p)
-		e := entry("pubmed")
 		e.configured, e.status = true, p
 	}
 
@@ -534,81 +329,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		jinaExtract = p
 		e := entry("jina")
 		e.configured, e.status = true, p
-		e.keysNeeded = !cfg.JinaKeyless
-	}
-
-	pool, configured, err = preparePool("nimble", cfg.Nimble.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := nimble.New(nimble.Config{
-			BaseURL:       cfg.Nimble.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("nimble"),
-		})
-		nimbleExtract = p
-		e := entry("nimble")
-		e.configured, e.status = true, p
-	}
-
-	pool, configured, err = preparePool("brightdata", cfg.BrightData.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		if strings.TrimSpace(cfg.BrightDataZone) == "" {
-			logger.Warn("brightdata key configured but TRELLIS_BRIGHTDATA_ZONE is missing; provider stays not_configured")
-		} else {
-			p := brightdata.New(brightdata.Config{
-				BaseURL:       cfg.BrightData.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-				Keys:          pool,
-				Breaker:       breakerFor("brightdata"),
-				Zone:          cfg.BrightDataZone,
-			})
-			brightdataExtract = p
-			e := entry("brightdata")
-			e.configured, e.status = true, p
-		}
-	}
-
-	pool, configured, err = preparePool("apify", cfg.Apify.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := apify.New(apify.Config{
-			BaseURL:       cfg.Apify.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("apify"),
-		})
-		apifyExtract = p
-		e := entry("apify")
-		e.configured, e.status = true, p
-	}
-
-	pool, configured, err = preparePool("newapi", cfg.NewAPI.APIKeys)
-	if err != nil {
-		return nil, err
-	}
-	if configured {
-		p := newapi.New(newapi.Config{
-			BaseURL:       cfg.NewAPI.BaseURL,
-			Client:        client,
-			Model:         cfg.NewAPIModel,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("newapi"),
-		})
-		newapiProvider = p
-		e := entry("newapi")
-		e.configured, e.status = true, p
+		e.keysNeeded = jinaKeyed || !cfg.JinaKeyless
 	}
 
 	nativeProvider := native.New(native.Config{
@@ -617,9 +338,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Breaker:         breakerFor("native"),
 	})
 	allExtractors := []provider.ExtractProvider{
-		firecrawlExtract, parallelExtract, youExtract, exaExtract, epochalExtract, tavilyExtract,
-		perplexityExtract, linkupExtract, kagiExtract, jinaExtract, nimbleExtract,
-		brightdataExtract, apifyExtract,
+		firecrawlExtract, parallelExtract, youExtract, exaExtract, epochalExtract, tavilyExtract, jinaExtract,
 	}
 	extractByName := make(map[string]provider.ExtractProvider, len(allExtractors)+1)
 	for _, p := range allExtractors {
@@ -628,8 +347,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		}
 	}
 	extractProviders := make([]provider.ExtractProvider, 0, len(extractByName)+1)
-	extractProviders = append(extractProviders, nativeProvider)
-	extractSeen := map[string]struct{}{"native": {}}
+	extractSeen := make(map[string]struct{}, len(extractByName))
 	for _, name := range cfg.ExtractPriority {
 		name = strings.ToLower(strings.TrimSpace(name))
 		if name == "" || name == "native" {
@@ -642,18 +360,22 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			}
 		}
 	}
-	for _, name := range []string{"firecrawl", "parallel", "you", "exa", "epochal", "tavily", "perplexity", "linkup", "kagi", "jina", "nimble", "brightdata", "apify"} {
-		if p, ok := extractByName[name]; ok {
-			if _, dup := extractSeen[name]; !dup {
-				extractProviders = append(extractProviders, p)
-				extractSeen[name] = struct{}{}
-			}
+	for _, p := range allExtractors {
+		if p == nil {
+			continue
+		}
+		name := strings.ToLower(p.Name())
+		if _, used := extractSeen[name]; !used {
+			logger.Warn("TRELLIS_EXTRACT_PRIORITY omits configured extractor; it will not be used", "provider", name)
 		}
 	}
+	// Native is a keyless last-resort fallback after configured paid
+	// extractors; it never preempts a configured extractor.
+	extractProviders = append(extractProviders, nativeProvider)
 	entry("native").status = nativeProvider
 
 	if len(searchProviders) == 0 {
-		logger.Warn("no search providers configured; set a provider API key (TRELLIS_<NAME>_API_KEY) or enable a keyless provider (TRELLIS_SEARXNG_BASE_URL, TRELLIS_ARXIV_ENABLED, TRELLIS_PUBMED_ENABLED) to enable search")
+		logger.Warn("no search providers configured; set a provider API key (TRELLIS_<NAME>_API_KEY) or enable the keyless provider (TRELLIS_ARXIV_ENABLED) to enable search")
 	}
 
 	healthFn := func(context.Context) []provider.HealthStatus {
@@ -709,6 +431,26 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	extractAgg := extract.NewAggregatorWithDefaults(extractProviders, cfg.ExtractTimeout, cfg.ExtractCacheTTL, cfg.CacheCapacity, cfg.ExtractMaxTotalChars)
 	extractAgg.SetHealthTracker(tracker)
 	extractAgg.SetRetryBudget(cfg.RateLimitRetryBudget)
+	// Map discovery is independent of the extract priority allowlist: every
+	// configured map-capable extractor remains available to /v1/map and
+	// trellis_map.
+	mapByName := map[string]provider.ExtractProvider{
+		"firecrawl": firecrawlExtract,
+		"tavily":    tavilyExtract,
+	}
+	mapProviders := make([]provider.ExtractProvider, 0, 2)
+	for _, name := range provider.MapProviders() {
+		if p := mapByName[name]; p != nil {
+			mapProviders = append(mapProviders, p)
+		}
+	}
+	mapAgg := extract.NewAggregatorWithDefaults(mapProviders, cfg.ExtractTimeout, cfg.ExtractCacheTTL, cfg.CacheCapacity, cfg.ExtractMaxTotalChars)
+	mapAgg.SetHealthTracker(tracker)
+	mapAgg.SetRetryBudget(cfg.RateLimitRetryBudget)
+	effectivePriority := cfg.ProviderPriority
+	if len(effectivePriority) == 0 {
+		effectivePriority = provider.SearchPriority()
+	}
 	searchAgg := search.NewAggregator(searchProviders, search.Options{
 		Timeout:       cfg.SearchTimeout,
 		RetryBudget:   cfg.RateLimitRetryBudget,
@@ -718,7 +460,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Extractor:     extractAgg,
 		Weights:       cfg.ProviderWeights,
 		Costs:         cfg.ProviderCosts,
-		Priority:      cfg.ProviderPriority,
+		Priority:      effectivePriority,
 	})
 
 	cursorSecret := cfg.CursorSecret
@@ -729,17 +471,10 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		}
 		cursorSecret = hex.EncodeToString(buf[:])
 	}
-	var synthesizer research.Synthesizer
-	if newapiProvider != nil {
-		synthesizer = newapiProvider
-	} else if xaiProvider != nil {
-		synthesizer = xaiProvider
-	}
 	researchAgg := research.NewAggregatorWithOptions(searchAgg, extractAgg, research.Options{
 		PageSize:      cfg.ResearchPageSize,
 		CursorSecret:  cursorSecret,
 		CacheCapacity: cfg.CacheCapacity,
-		Synthesizer:   synthesizer,
 	})
 
 	tel := telemetry.NewLogger(st, 250*time.Millisecond, logger)
@@ -748,12 +483,12 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Searcher:   searchAgg,
 		Extractor:  extractAgg,
 		Researcher: researchAgg,
-		Mapper:     extractAgg,
+		Mapper:     mapAgg,
 		Health:     healthFn,
 		Telemetry:  tel,
 		Costs:      cfg.ProviderCosts,
 	})
-	mcpHandler := sdk.NewStreamableHTTPHandler(
+	mcpHandler := http.NewCrossOriginProtection().Handler(sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return mcpServer },
 		&sdk.StreamableHTTPOptions{
 			Stateless:                    true,
@@ -761,7 +496,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			PropagateRequestCancellation: true,
 			MaxRequestBodyBytes:          cfg.MaxBodyBytes,
 		},
-	)
+	))
 
 	authGuard := tokenauth.NewGuard(st, cfg.RequireAuth, cfg.TokenRPMLimit, cfg.TokenDailyLimit)
 
@@ -769,7 +504,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Searcher:       searchAgg,
 		Extractor:      extractAgg,
 		Researcher:     researchAgg,
-		Mapper:         extractAgg,
+		Mapper:         mapAgg,
 		MCPHandler:     mcpHandler,
 		Health:         healthFn,
 		Auth:           authGuard,
@@ -784,7 +519,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		handler:      handler,
 		mcpServer:    mcpServer,
 		healthFn:     healthFn,
-		searchNames:  providerNames(searchProviders),
+		searchNames:  orderedProviderNames(searchProviders, effectivePriority),
 		extractNames: providerNames(extractProviders),
 		store:        st,
 		telemetry:    tel,
@@ -914,6 +649,38 @@ func providerNames[T interface{ Name() string }](items []T) []string {
 	names := make([]string, len(items))
 	for i, item := range items {
 		names[i] = item.Name()
+	}
+	return names
+}
+
+// orderedProviderNames returns configured provider names in query priority
+// order, preserving construction order for any provider not named in priority.
+func orderedProviderNames[T interface{ Name() string }](items []T, priority []string) []string {
+	names := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, want := range priority {
+		want = strings.ToLower(strings.TrimSpace(want))
+		for _, item := range items {
+			name := item.Name()
+			key := strings.ToLower(name)
+			if key != want {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			names = append(names, name)
+		}
+	}
+	for _, item := range items {
+		name := item.Name()
+		key := strings.ToLower(name)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		names = append(names, name)
 	}
 	return names
 }

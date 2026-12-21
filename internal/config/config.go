@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jveko/trellis/internal/provider"
 )
 
 type ProviderConfig struct {
@@ -29,8 +31,6 @@ type Config struct {
 	CacheCapacity        int
 	MaxBodyBytes         int64
 	KeyReenableAfter     time.Duration
-	XaiModel             string
-	NewAPIModel          string
 	DBPath               string
 	RequireAuth          bool
 	TokenRPMLimit        int
@@ -41,6 +41,7 @@ type Config struct {
 	ProviderWeights      map[string]float64
 	ProviderPriority     []string
 	ExtractPriority      []string
+	Warnings             []string
 	StateFlushInterval   time.Duration
 	RequestLogRetention  time.Duration
 	RequestLogMaxRows    int
@@ -50,36 +51,12 @@ type Config struct {
 	Firecrawl            ProviderConfig
 	Exa                  ProviderConfig
 	Epochal              ProviderConfig
-	Xai                  ProviderConfig
-	Brave                ProviderConfig
 	Parallel             ProviderConfig
-	Perplexity           ProviderConfig
 	You                  ProviderConfig
-	Linkup               ProviderConfig
-	Kagi                 ProviderConfig
-	Serper               ProviderConfig
-	SerpAPI              ProviderConfig
 	Jina                 ProviderConfig
-	Nimble               ProviderConfig
-	BrightData           ProviderConfig
-	Apify                ProviderConfig
-	NewAPI               ProviderConfig
-	Searxng              ProviderConfig
-	SemanticScholar      ProviderConfig
 	Arxiv                ProviderConfig
-	Pubmed               ProviderConfig
-	BrightDataZone       string
 	JinaKeyless          bool
 	ArxivEnabled         bool
-	PubmedEnabled        bool
-	PubmedTool           string
-	PubmedEmail          string
-	SearxngUsername      string
-	SearxngPassword      string
-	SearxngCategories    []string
-	SearxngLanguage      string
-	SearxngSafeSearch    int
-	SearxngMaxPages      int
 }
 
 func FromEnv() (Config, error) {
@@ -95,20 +72,15 @@ func Load(getenv func(string) string) (Config, error) {
 		AllowPrivateIPs:      false,
 		CacheCapacity:        4096,
 		MaxBodyBytes:         1 << 20,
-		XaiModel:             "grok-4.7",
-		NewAPIModel:          "gpt-6.1-sol",
 		DBPath:               "trellis.db",
 		RequireAuth:          false,
 		TokenRPMLimit:        60,
 		TokenDailyLimit:      0,
 		ExtractMaxTotalChars: 100000,
-		ProviderCosts:        make(map[string]float64, 24),
-		ProviderWeights:      make(map[string]float64, 24),
-		ProviderPriority:     []string{"epochal", "exa", "firecrawl", "parallel", "perplexity", "linkup", "kagi", "serper", "serpapi", "tavily", "brave", "you", "searxng", "arxiv", "semantic_scholar", "pubmed", "jina", "nimble", "brightdata", "apify", "newapi", "xai"},
-		ExtractPriority:      []string{"firecrawl", "parallel", "you", "nimble", "brightdata", "jina", "exa", "epochal", "tavily", "apify", "linkup", "kagi", "perplexity"},
-		PubmedTool:           "trellis",
-		SearxngCategories:    []string{"general"},
-		SearxngMaxPages:      2,
+		ProviderCosts:        make(map[string]float64, 16),
+		ProviderWeights:      make(map[string]float64, 16),
+		ProviderPriority:     provider.SearchPriority(),
+		ExtractPriority:      provider.ExtractPriority(),
 		StateFlushInterval:   10 * time.Second,
 		RequestLogRetention:  720 * time.Hour,
 		RequestLogMaxRows:    100000,
@@ -156,43 +128,6 @@ func Load(getenv func(string) string) (Config, error) {
 	} else {
 		cfg.ArxivEnabled = v
 	}
-	if v, err := parseBool(getenv, "TRELLIS_PUBMED_ENABLED", false); err != nil {
-		return Config{}, err
-	} else {
-		cfg.PubmedEnabled = v
-	}
-	if v := strings.TrimSpace(getenv("TRELLIS_XAI_MODEL")); v != "" {
-		cfg.XaiModel = v
-	}
-	if v := strings.TrimSpace(getenv("TRELLIS_NEWAPI_MODEL")); v != "" {
-		cfg.NewAPIModel = v
-	}
-	if v := strings.TrimSpace(getenv("TRELLIS_BRIGHTDATA_ZONE")); v != "" {
-		cfg.BrightDataZone = v
-	}
-	if v := strings.TrimSpace(getenv("TRELLIS_PUBMED_TOOL")); v != "" {
-		cfg.PubmedTool = v
-	}
-	if v := strings.TrimSpace(getenv("TRELLIS_PUBMED_EMAIL")); v != "" {
-		cfg.PubmedEmail = v
-	}
-	if v := strings.TrimSpace(getenv("TRELLIS_SEARXNG_USERNAME")); v != "" {
-		cfg.SearxngUsername = v
-	}
-	if v := strings.TrimSpace(getenv("TRELLIS_SEARXNG_PASSWORD")); v != "" {
-		cfg.SearxngPassword = v
-	}
-	if v := strings.TrimSpace(getenv("TRELLIS_SEARXNG_LANGUAGE")); v != "" {
-		cfg.SearxngLanguage = v
-	}
-	if v := strings.TrimSpace(getenv("TRELLIS_SEARXNG_CATEGORIES")); v != "" {
-		cfg.SearxngCategories = nil
-		for part := range strings.SplitSeq(v, ",") {
-			if part = strings.ToLower(strings.TrimSpace(part)); part != "" {
-				cfg.SearxngCategories = append(cfg.SearxngCategories, part)
-			}
-		}
-	}
 	if v := strings.TrimSpace(getenv("TRELLIS_CURSOR_SECRET")); v != "" {
 		cfg.CursorSecret = v
 	}
@@ -211,12 +146,16 @@ func Load(getenv func(string) string) (Config, error) {
 			if name == "" {
 				continue
 			}
-			switch name {
-			case "tavily", "firecrawl", "exa", "epochal", "xai", "brave", "parallel", "perplexity", "you",
-				"linkup", "kagi", "serper", "serpapi", "jina", "nimble", "brightdata", "apify",
-				"newapi", "searxng", "arxiv", "semantic_scholar", "pubmed":
-			default:
+			if provider.IsRemoved(name) {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("TRELLIS_PROVIDER_PRIORITY: ignoring removed provider %q", name))
+				continue
+			}
+			info, ok := provider.ProviderInfoByName(name)
+			if !ok {
 				return Config{}, fmt.Errorf("TRELLIS_PROVIDER_PRIORITY: unknown provider %q", name)
+			}
+			if !info.Search {
+				return Config{}, fmt.Errorf("TRELLIS_PROVIDER_PRIORITY: %q is not a search provider", name)
 			}
 			if _, dup := seen[name]; dup {
 				continue
@@ -225,7 +164,7 @@ func Load(getenv func(string) string) (Config, error) {
 			cfg.ProviderPriority = append(cfg.ProviderPriority, name)
 		}
 		if len(cfg.ProviderPriority) == 0 {
-			return Config{}, fmt.Errorf("TRELLIS_PROVIDER_PRIORITY: must list at least one provider")
+			return Config{}, fmt.Errorf("TRELLIS_PROVIDER_PRIORITY: must list at least one supported provider")
 		}
 	}
 
@@ -237,10 +176,13 @@ func Load(getenv func(string) string) (Config, error) {
 			if name == "" {
 				continue
 			}
-			switch name {
-			case "native", "firecrawl", "tavily", "exa", "epochal", "you", "parallel", "nimble", "brightdata", "apify", "jina", "linkup", "kagi", "perplexity":
-			default:
-				return Config{}, fmt.Errorf("TRELLIS_EXTRACT_PRIORITY: unknown provider %q", name)
+			if provider.IsRemoved(name) {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("TRELLIS_EXTRACT_PRIORITY: ignoring removed provider %q", name))
+				continue
+			}
+			info, ok := provider.ProviderInfoByName(name)
+			if !ok || (!info.Extract && name != "native") {
+				return Config{}, fmt.Errorf("TRELLIS_EXTRACT_PRIORITY: unknown extract provider %q", name)
 			}
 			if _, dup := seen[name]; dup {
 				continue
@@ -249,7 +191,7 @@ func Load(getenv func(string) string) (Config, error) {
 			cfg.ExtractPriority = append(cfg.ExtractPriority, name)
 		}
 		if len(cfg.ExtractPriority) == 0 {
-			return Config{}, fmt.Errorf("TRELLIS_EXTRACT_PRIORITY: must list at least one provider")
+			return Config{}, fmt.Errorf("TRELLIS_EXTRACT_PRIORITY: must list at least one supported provider")
 		}
 	}
 
@@ -305,15 +247,6 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.ResearchPageSize > 10 {
 		return Config{}, fmt.Errorf("TRELLIS_RESEARCH_PAGE_SIZE: must be between 1 and 10")
 	}
-	if cfg.SearxngSafeSearch, err = parseInt(getenv, "TRELLIS_SEARXNG_SAFESEARCH", 0, 0); err != nil {
-		return Config{}, err
-	}
-	if cfg.SearxngSafeSearch > 2 {
-		return Config{}, fmt.Errorf("TRELLIS_SEARXNG_SAFESEARCH: must be 0, 1, or 2")
-	}
-	if cfg.SearxngMaxPages, err = parseInt(getenv, "TRELLIS_SEARXNG_MAX_PAGES", 2, 1); err != nil {
-		return Config{}, err
-	}
 
 	for _, p := range []struct {
 		name string
@@ -323,24 +256,10 @@ func Load(getenv func(string) string) (Config, error) {
 		{"FIRECRAWL", &cfg.Firecrawl},
 		{"EXA", &cfg.Exa},
 		{"EPOCHAL", &cfg.Epochal},
-		{"XAI", &cfg.Xai},
-		{"BRAVE", &cfg.Brave},
 		{"PARALLEL", &cfg.Parallel},
-		{"PERPLEXITY", &cfg.Perplexity},
 		{"YOU", &cfg.You},
-		{"LINKUP", &cfg.Linkup},
-		{"KAGI", &cfg.Kagi},
-		{"SERPER", &cfg.Serper},
-		{"SERPAPI", &cfg.SerpAPI},
 		{"JINA", &cfg.Jina},
-		{"NIMBLE", &cfg.Nimble},
-		{"BRIGHTDATA", &cfg.BrightData},
-		{"APIFY", &cfg.Apify},
-		{"NEWAPI", &cfg.NewAPI},
-		{"SEARXNG", &cfg.Searxng},
-		{"SEMANTIC_SCHOLAR", &cfg.SemanticScholar},
 		{"ARXIV", &cfg.Arxiv},
-		{"PUBMED", &cfg.Pubmed},
 	} {
 		p.dst.APIKeys = parseKeys(getenv, "TRELLIS_"+p.name+"_API_KEY", "TRELLIS_"+p.name+"_API_KEYS")
 		p.dst.BaseURL = strings.TrimSpace(getenv("TRELLIS_" + p.name + "_BASE_URL"))
@@ -358,16 +277,6 @@ func Load(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("TRELLIS_%s_WEIGHT: must be greater than zero", p.name)
 		}
 		cfg.ProviderWeights[lower] = weight
-	}
-	if len(cfg.NewAPI.APIKeys) == 0 {
-		if key := strings.TrimSpace(getenv("NEWAPI_API_KEY")); key != "" {
-			cfg.NewAPI.APIKeys = []string{key}
-		}
-	}
-	if cfg.NewAPI.BaseURL == "" {
-		if u := strings.TrimSpace(getenv("NEWAPI_BASE_URL")); u != "" {
-			cfg.NewAPI.BaseURL = u
-		}
 	}
 	return cfg, nil
 }

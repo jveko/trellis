@@ -185,6 +185,13 @@ func tavilyHandler(sharedURL string) func(http.ResponseWriter, *http.Request, []
 					"raw_content": "Tavily extracted content that is long enough to pass the extraction quality gate and prove provider ordering.",
 				}},
 			})
+		case "/map":
+			writeMockJSON(w, map[string]any{
+				"results": []map[string]any{
+					{"url": "https://tavily.example/one", "title": "Tavily Mapped One", "description": "mapped by tavily"},
+					{"url": "https://tavily.example/two", "title": "Tavily Mapped Two"},
+				},
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -274,8 +281,8 @@ func firecrawlHandler(sharedURL, scrapeTitle, scrapeMarkdown string) func(http.R
 			writeMockJSON(w, map[string]any{
 				"success": true,
 				"links": []map[string]any{
-					{"url": "https://mapped.example/one", "title": "Mapped One", "description": "first mapped"},
-					{"url": "https://mapped.example/two", "title": "Mapped Two", "description": "second mapped"},
+					{"url": "https://example.com/one", "title": "Mapped One", "description": "first mapped"},
+					{"url": "https://example.com/two", "title": "Mapped Two", "description": "second mapped"},
 				},
 			})
 		default:
@@ -361,90 +368,6 @@ func exaHandler(sharedURL string) func(http.ResponseWriter, *http.Request, []byt
 	}
 }
 
-func braveHandler() func(http.ResponseWriter, *http.Request, []byte) {
-	return func(w http.ResponseWriter, r *http.Request, _ []byte) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if r.Header.Get("X-Subscription-Token") == "" {
-			http.Error(w, "missing subscription token", http.StatusUnauthorized)
-			return
-		}
-		if r.URL.Path != "/res/v1/web/search" || r.URL.Query().Get("q") == "" ||
-			r.URL.Query().Get("text_decorations") != "false" {
-			http.NotFound(w, r)
-			return
-		}
-		writeMockJSON(w, map[string]any{
-			"web": map[string]any{
-				"results": []map[string]any{
-					{
-						"title":       "Brave Only",
-						"url":         "https://brave.example/only",
-						"description": "brave only description",
-						"page_age":    "2025-01-04",
-					},
-				},
-			},
-		})
-	}
-}
-
-func xaiHandler() func(http.ResponseWriter, *http.Request, []byte) {
-	return func(w http.ResponseWriter, r *http.Request, body []byte) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-			http.Error(w, "missing bearer token", http.StatusUnauthorized)
-			return
-		}
-		var req struct {
-			Model   string   `json:"model"`
-			Include []string `json:"include"`
-			Input   []struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
-			} `json:"input"`
-		}
-		if err := json.Unmarshal(body, &req); err != nil || len(req.Input) == 0 || req.Input[0].Content == "" ||
-			req.Model == "" {
-			http.Error(w, "bad xai request", http.StatusBadRequest)
-			return
-		}
-		if r.URL.Path != "/responses" {
-			http.NotFound(w, r)
-			return
-		}
-		if strings.Contains(req.Input[0].Content, "Answer the research question using ONLY") {
-			writeMockJSON(w, map[string]any{
-				"output_text": "Synthesized research answer [1]",
-			})
-			return
-		}
-		hasNoInlineCitations := false
-		for _, include := range req.Include {
-			if include == "no_inline_citations" {
-				hasNoInlineCitations = true
-				break
-			}
-		}
-		if !hasNoInlineCitations {
-			http.Error(w, "missing no_inline_citations include", http.StatusBadRequest)
-			return
-		}
-		writeMockJSON(w, map[string]any{
-			"output_text": "Social synthesis answer",
-			"citations": []map[string]any{
-				{"url": "https://x.com/alice/status/1", "title": "Alice on X"},
-				{"url": "https://x.com/bob/status/2", "title": "Bob on X"},
-			},
-		})
-	}
-}
-
 func parallelHandler() func(http.ResponseWriter, *http.Request, []byte) {
 	return func(w http.ResponseWriter, r *http.Request, body []byte) {
 		if r.Method != http.MethodPost {
@@ -490,39 +413,6 @@ func parallelHandler() func(http.ResponseWriter, *http.Request, []byte) {
 		default:
 			http.NotFound(w, r)
 		}
-	}
-}
-
-func perplexityHandler() func(http.ResponseWriter, *http.Request, []byte) {
-	return func(w http.ResponseWriter, r *http.Request, body []byte) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if auth := r.Header.Get("Authorization"); !strings.HasPrefix(auth, "Bearer ") ||
-			strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")) == "" {
-			http.Error(w, "missing bearer token", http.StatusUnauthorized)
-			return
-		}
-		if r.URL.Path != "/search" {
-			http.NotFound(w, r)
-			return
-		}
-		var req struct {
-			Query string `json:"query"`
-		}
-		if err := json.Unmarshal(body, &req); err != nil || req.Query == "" {
-			http.Error(w, "bad perplexity search request", http.StatusBadRequest)
-			return
-		}
-		writeMockJSON(w, map[string]any{
-			"results": []map[string]any{{
-				"title":   "Perplexity Only",
-				"url":     "https://perplexity.example/only",
-				"snippet": "perplexity snippet",
-				"date":    "2025-01-05",
-			}},
-		})
 	}
 }
 
@@ -700,7 +590,7 @@ func findHealthStatus(t *testing.T, statuses []provider.HealthStatus, name strin
 	return provider.HealthStatus{}
 }
 
-func allProvidersEnv(tavilyURL, firecrawlURL, exaURL, xaiURL, braveURL string, allowPrivate bool) map[string]string {
+func allProvidersEnv(tavilyURL, firecrawlURL, exaURL string, allowPrivate bool) map[string]string {
 	env := map[string]string{
 		"TRELLIS_TAVILY_API_KEY":     "tav-key-1",
 		"TRELLIS_TAVILY_API_KEYS":    "tav-key-2,tav-key-3",
@@ -710,11 +600,6 @@ func allProvidersEnv(tavilyURL, firecrawlURL, exaURL, xaiURL, braveURL string, a
 		"TRELLIS_FIRECRAWL_BASE_URL": firecrawlURL,
 		"TRELLIS_EXA_API_KEYS":       "exa-key-1,exa-key-2",
 		"TRELLIS_EXA_BASE_URL":       exaURL,
-		"TRELLIS_XAI_API_KEY":        "xai-key-1",
-		"TRELLIS_XAI_BASE_URL":       xaiURL,
-		"TRELLIS_BRAVE_API_KEY":      "brave-key-1",
-		"TRELLIS_BRAVE_API_KEYS":     "brave-key-2",
-		"TRELLIS_BRAVE_BASE_URL":     braveURL,
 	}
 	if allowPrivate {
 		env["TRELLIS_ALLOW_PRIVATE_IPS"] = "true"
@@ -778,9 +663,7 @@ func assertProviderKeysAbsent(t *testing.T, body []byte) {
 		"tav-key-1", "tav-key-2", "tav-key-3",
 		"fc-key-1", "fc-key-2",
 		"exa-key-1", "exa-key-2",
-		"xai-key-1",
-		"brave-key-1", "brave-key-2",
-		"par-key-1", "pplx-key-1", "you-key-1",
+		"par-key-1", "you-key-1",
 	} {
 		if strings.Contains(string(body), key) {
 			t.Errorf("response body leaked API key %q: %s", key, body)
@@ -833,28 +716,14 @@ type providerHealthSpec struct {
 // allProviderHealthSpecs lists every provider health entry in the order the
 // app reports them.
 var allProviderHealthSpecs = []providerHealthSpec{
-	{name: "tavily", search: true, extract: true},
-	{name: "firecrawl", search: true, extract: true},
-	{name: "exa", search: true, extract: true},
 	{name: "epochal", search: true, extract: true},
-	{name: "xai", search: true},
-	{name: "brave", search: true},
+	{name: "exa", search: true, extract: true},
+	{name: "firecrawl", search: true, extract: true},
 	{name: "parallel", search: true, extract: true},
-	{name: "perplexity", search: true, extract: true},
+	{name: "tavily", search: true, extract: true},
 	{name: "you", search: true, extract: true},
-	{name: "linkup", search: true, extract: true},
-	{name: "kagi", search: true, extract: true},
-	{name: "serper", search: true},
-	{name: "serpapi", search: true},
-	{name: "searxng", search: true},
 	{name: "arxiv", search: true},
-	{name: "semantic_scholar", search: true},
-	{name: "pubmed", search: true},
 	{name: "jina", extract: true},
-	{name: "nimble", extract: true},
-	{name: "brightdata", extract: true},
-	{name: "apify", extract: true},
-	{name: "newapi"},
 	{name: "native", extract: true},
 }
 
@@ -881,8 +750,6 @@ func expectedAllProviderHealth() []provider.HealthStatus {
 		"tavily":    3,
 		"firecrawl": 2,
 		"exa":       2,
-		"xai":       1,
-		"brave":     2,
 	}
 	statuses := make([]provider.HealthStatus, 0, len(allProviderHealthSpecs))
 	for _, spec := range allProviderHealthSpecs {
@@ -909,14 +776,12 @@ func expectedAllProviderHealth() []provider.HealthStatus {
 	return statuses
 }
 
-func newAllProviderMocks(t *testing.T, sharedURL string) (tavily, firecrawl, exa, xai, brave *mockUpstream) {
+func newAllProviderMocks(t *testing.T, sharedURL string) (tavily, firecrawl, exa *mockUpstream) {
 	t.Helper()
 	tavily = newMockUpstream(t, tavilyHandler(sharedURL))
 	firecrawl = newMockUpstream(t, firecrawlHandler(sharedURL, fallbackScrapeTitle, fallbackScrapeMarkdown))
 	exa = newMockUpstream(t, exaHandler(sharedURL))
-	xai = newMockUpstream(t, xaiHandler())
-	brave = newMockUpstream(t, braveHandler())
-	return tavily, firecrawl, exa, xai, brave
+	return tavily, firecrawl, exa
 }
 
 func TestAppNoProviders(t *testing.T) {
@@ -978,17 +843,21 @@ func TestAppNoProviders(t *testing.T) {
 		}
 		for _, wantSub := range []string{
 			"no search providers configured",
-			"TRELLIS_TAVILY_API_KEY",
-			"TRELLIS_FIRECRAWL_API_KEY",
+			"TRELLIS_EPOCHAL_API_KEY",
 			"TRELLIS_EXA_API_KEY",
-			"TRELLIS_XAI_API_KEY",
-			"TRELLIS_BRAVE_API_KEY",
+			"TRELLIS_FIRECRAWL_API_KEY",
 			"TRELLIS_PARALLEL_API_KEY",
-			"TRELLIS_PERPLEXITY_API_KEY",
+			"TRELLIS_TAVILY_API_KEY",
 			"TRELLIS_YOU_API_KEY",
+			"TRELLIS_ARXIV_ENABLED",
 		} {
 			if !strings.Contains(got.Message, wantSub) {
 				t.Errorf("message %q missing %q", got.Message, wantSub)
+			}
+		}
+		for _, removed := range []string{"TRELLIS_XAI_API_KEY", "TRELLIS_BRAVE_API_KEY", "TRELLIS_PERPLEXITY_API_KEY"} {
+			if strings.Contains(got.Message, removed) {
+				t.Errorf("message %q still mentions removed provider %q", got.Message, removed)
 			}
 		}
 	})
@@ -1068,18 +937,18 @@ func TestAppNoProviders(t *testing.T) {
 
 func TestAppAllProviders(t *testing.T) {
 	t.Parallel()
-	tavily, firecrawl, exa, xai, brave := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
-	env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, xai.URL, brave.URL, false)
-	env["TRELLIS_PROVIDER_PRIORITY"] = "tavily,firecrawl,exa,xai,brave"
+	tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
+	env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, false)
+	env["TRELLIS_PROVIDER_PRIORITY"] = "tavily,firecrawl,exa"
 	cfg := loadTestConfig(t, env)
 	application := newTestApp(t, cfg, "test")
 	handler := application.Handler()
 
 	t.Run("provider_names_and_health", func(t *testing.T) {
-		if want := []string{"tavily", "firecrawl", "exa", "xai", "brave"}; !reflect.DeepEqual(application.SearchProviderNames(), want) {
+		if want := []string{"tavily", "firecrawl", "exa"}; !reflect.DeepEqual(application.SearchProviderNames(), want) {
 			t.Errorf("search providers = %v, want %v", application.SearchProviderNames(), want)
 		}
-		if want := []string{"native", "firecrawl", "exa", "tavily"}; !reflect.DeepEqual(application.ExtractProviderNames(), want) {
+		if want := []string{"firecrawl", "exa", "tavily", "native"}; !reflect.DeepEqual(application.ExtractProviderNames(), want) {
 			t.Errorf("extract providers = %v, want %v", application.ExtractProviderNames(), want)
 		}
 
@@ -1173,7 +1042,7 @@ func TestAppAllProviders(t *testing.T) {
 		if auth := calls[0].Header.Get("Authorization"); !strings.HasPrefix(auth, "Bearer tav-key-") {
 			t.Errorf("tavily Authorization = %q, want Bearer tavily key", auth)
 		}
-		for name, m := range map[string]*mockUpstream{"firecrawl": firecrawl, "exa": exa, "xai": xai, "brave": brave} {
+		for name, m := range map[string]*mockUpstream{"firecrawl": firecrawl, "exa": exa} {
 			if m.callCount() != 0 {
 				t.Errorf("%s calls = %d, want 0 for explicit tavily", name, m.callCount())
 			}
@@ -1204,7 +1073,7 @@ func TestAppAllProviders(t *testing.T) {
 				t.Errorf("missing result title %q; got %v", wantTitle, titles)
 			}
 		}
-		for _, unwanted := range []string{"Exa Only", "Brave Only"} {
+		for _, unwanted := range []string{"Exa Only"} {
 			if titles[unwanted] {
 				t.Errorf("unexpected result title %q in balanced tavily+firecrawl results", unwanted)
 			}
@@ -1252,8 +1121,8 @@ func TestAppAllProviders(t *testing.T) {
 		if searchCalls := callsForPath(firecrawlCalls, "/v2/search"); len(searchCalls) != 1 {
 			t.Errorf("firecrawl /v2/search calls = %d, want 1", len(searchCalls))
 		}
-		if exa.callCount() != 0 || xai.callCount() != 0 || brave.callCount() != 0 {
-			t.Errorf("unexpected calls exa=%d xai=%d brave=%d", exa.callCount(), xai.callCount(), brave.callCount())
+		if exa.callCount() != 0 {
+			t.Errorf("unexpected calls exa=%d", exa.callCount())
 		}
 	})
 
@@ -1294,37 +1163,38 @@ func TestAppAllProviders(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit_brave", func(t *testing.T) {
-		before := brave.callCount()
-		rec := doJSONRequest(t, handler, http.MethodPost, "/v1/search", map[string]any{
-			"query":          "brave query",
-			"provider":       "brave",
-			"include_answer": false,
-		})
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	t.Run("removed_and_social_providers_rejected", func(t *testing.T) {
+		beforeTotal := tavily.callCount() + firecrawl.callCount() + exa.callCount()
+		for _, tc := range []struct {
+			name string
+			body map[string]any
+			want string
+		}{
+			{
+				name: "removed_brave",
+				body: map[string]any{"query": "brave query", "provider": "brave"},
+				want: `unknown search provider "brave"`,
+			},
+			{
+				name: "social_mode",
+				body: map[string]any{"query": "social query", "mode": "social"},
+				want: `unknown search provider "social"`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := doJSONRequest(t, handler, http.MethodPost, "/v1/search", tc.body)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400; body: %s", rec.Code, rec.Body.Bytes())
+				}
+				var got apiError
+				decodeJSON(t, rec.Body.Bytes(), &got)
+				if got.Error != "invalid_request" || got.Code != "invalid_request" || !strings.Contains(got.Message, tc.want) {
+					t.Errorf("error = %+v, want invalid_request containing %q", got, tc.want)
+				}
+			})
 		}
-		var got search.Response
-		decodeJSON(t, rec.Body.Bytes(), &got)
-		if got.ProviderUsed != "brave" {
-			t.Errorf("provider_used = %q, want brave", got.ProviderUsed)
-		}
-		if !resultTitles(got.Results)["Brave Only"] {
-			t.Errorf("results = %+v, want Brave Only", got.Results)
-		}
-		calls := brave.recordedCalls()
-		if len(calls) != before+1 {
-			t.Fatalf("brave calls = %d, want %d", len(calls), before+1)
-		}
-		call := calls[before]
-		if call.Method != http.MethodGet || call.Path != "/res/v1/web/search" {
-			t.Errorf("brave call = %s %s", call.Method, call.Path)
-		}
-		if q := call.Query.Get("q"); q != "brave query" {
-			t.Errorf("brave q = %q, want brave query", q)
-		}
-		if token := call.Header.Get("X-Subscription-Token"); token == "" {
-			t.Error("brave X-Subscription-Token is empty")
+		if after := tavily.callCount() + firecrawl.callCount() + exa.callCount(); after != beforeTotal {
+			t.Errorf("upstream calls changed from %d to %d for rejected requests", beforeTotal, after)
 		}
 	})
 
@@ -1345,8 +1215,8 @@ func TestAppAllProviders(t *testing.T) {
 			t.Fatalf("map response url=%q provider=%q, want example/firecrawl", got.URL, got.Provider)
 		}
 		want := []provider.MapResult{
-			{URL: "https://mapped.example/one", Title: "Mapped One", Description: "first mapped"},
-			{URL: "https://mapped.example/two", Title: "Mapped Two", Description: "second mapped"},
+			{URL: "https://example.com/one", Title: "Mapped One", Description: "first mapped"},
+			{URL: "https://example.com/two", Title: "Mapped Two", Description: "second mapped"},
 		}
 		if !reflect.DeepEqual(got.Results, want) {
 			t.Fatalf("map results = %+v, want %+v", got.Results, want)
@@ -1375,12 +1245,133 @@ func TestAppAllProviders(t *testing.T) {
 	})
 }
 
+func TestAppMapProvidersIndependentOfExtractPriority(t *testing.T) {
+	t.Parallel()
+
+	tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article")
+	env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, false)
+	env["TRELLIS_EXTRACT_PRIORITY"] = "native"
+	cfg := loadTestConfig(t, env)
+	application := newTestApp(t, cfg, "test")
+	handler := application.Handler()
+
+	if want := []string{"native"}; !reflect.DeepEqual(application.ExtractProviderNames(), want) {
+		t.Fatalf("extract providers = %v, want %v with firecrawl/tavily omitted by extract priority", application.ExtractProviderNames(), want)
+	}
+
+	t.Run("firecrawl_map", func(t *testing.T) {
+		before := len(callsForPath(firecrawl.recordedCalls(), "/v2/map"))
+		rec := doJSONRequest(t, handler, http.MethodPost, "/v1/map", map[string]any{
+			"url":         "https://example.com",
+			"provider":    "firecrawl",
+			"max_results": 2,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("map status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+		}
+		var got extract.MapResponse
+		decodeJSON(t, rec.Body.Bytes(), &got)
+		if got.URL != "https://example.com" || got.Provider != "firecrawl" || len(got.Results) != 2 ||
+			got.Results[0].URL != "https://example.com/one" || got.Results[1].URL != "https://example.com/two" {
+			t.Fatalf("map response = %+v", got)
+		}
+		if calls := len(callsForPath(firecrawl.recordedCalls(), "/v2/map")); calls != before+1 {
+			t.Fatalf("firecrawl /v2/map calls = %d, want %d", calls, before+1)
+		}
+	})
+
+	t.Run("tavily_map", func(t *testing.T) {
+		before := len(callsForPath(tavily.recordedCalls(), "/map"))
+		rec := doJSONRequest(t, handler, http.MethodPost, "/v1/map", map[string]any{
+			"url":         "https://tavily.example",
+			"provider":    "tavily",
+			"max_results": 2,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("map status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+		}
+		var got extract.MapResponse
+		decodeJSON(t, rec.Body.Bytes(), &got)
+		if got.URL != "https://tavily.example" || got.Provider != "tavily" || len(got.Results) != 2 ||
+			got.Results[0].URL != "https://tavily.example/one" || got.Results[1].URL != "https://tavily.example/two" {
+			t.Fatalf("map response = %+v", got)
+		}
+		if calls := len(callsForPath(tavily.recordedCalls(), "/map")); calls != before+1 {
+			t.Fatalf("tavily /map calls = %d, want %d", calls, before+1)
+		}
+	})
+}
+
+func TestAppSearchProviderNamesFallbackToRegistryPriority(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		priority []string
+	}{
+		{name: "nil_priority"},
+		{name: "empty_priority", priority: []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := loadTestConfig(t, map[string]string{
+				"TRELLIS_TAVILY_API_KEY":    "tav-key",
+				"TRELLIS_FIRECRAWL_API_KEY": "fc-key",
+				"TRELLIS_EXA_API_KEY":       "exa-key",
+			})
+			cfg.ProviderPriority = tc.priority
+			application := newTestApp(t, cfg, "test")
+
+			want := []string{"exa", "firecrawl", "tavily"}
+			if got := application.SearchProviderNames(); !reflect.DeepEqual(got, want) {
+				t.Errorf("search providers = %v, want %v in registry SearchPriority order", got, want)
+			}
+		})
+	}
+}
+
+func TestAppHealthJinaKeylessKeysNeeded(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name              string
+		env               map[string]string
+		wantAvailableKeys int
+	}{
+		{
+			name:              "keyless_only_stays_ok",
+			env:               map[string]string{"TRELLIS_JINA_KEYLESS": "true"},
+			wantAvailableKeys: 0,
+		},
+		{
+			name: "keyless_with_configured_key_reports_available_keys",
+			env: map[string]string{
+				"TRELLIS_JINA_KEYLESS": "true",
+				"TRELLIS_JINA_API_KEY": "jina-key-1",
+			},
+			wantAvailableKeys: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := loadTestConfig(t, tc.env)
+			application := newTestApp(t, cfg, "test")
+			status := findHealthStatus(t, application.Health(context.Background()), "jina")
+			if !status.Configured || !status.Extract {
+				t.Errorf("jina health configured=%v extract=%v, want true/true", status.Configured, status.Extract)
+			}
+			if status.Status != provider.HealthOK || status.AvailableKeys != tc.wantAvailableKeys {
+				t.Errorf("jina health status=%q available_keys=%d, want %q/%d",
+					status.Status, status.AvailableKeys, provider.HealthOK, tc.wantAvailableKeys)
+			}
+		})
+	}
+}
+
 func TestAppPriorityRoutingDefaultAndOverride(t *testing.T) {
 	t.Parallel()
 
 	t.Run("default_priority_routes_normal_search_to_exa", func(t *testing.T) {
-		tavily, firecrawl, exa, xai, brave := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
-		cfg := loadTestConfig(t, allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, xai.URL, brave.URL, false))
+		tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
+		cfg := loadTestConfig(t, allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, false))
 		application := newTestApp(t, cfg, "test")
 
 		rec := doJSONRequest(t, application.Handler(), http.MethodPost, "/v1/search", map[string]any{"query": "golang"})
@@ -1398,7 +1389,7 @@ func TestAppPriorityRoutingDefaultAndOverride(t *testing.T) {
 		if gotCalls := len(callsForPath(exa.recordedCalls(), "/search")); gotCalls != 1 {
 			t.Errorf("exa /search calls = %d, want 1", gotCalls)
 		}
-		for name, m := range map[string]*mockUpstream{"tavily": tavily, "firecrawl": firecrawl, "xai": xai, "brave": brave} {
+		for name, m := range map[string]*mockUpstream{"tavily": tavily, "firecrawl": firecrawl} {
 			if m.callCount() != 0 {
 				t.Errorf("%s calls = %d, want 0 under default priority", name, m.callCount())
 			}
@@ -1406,9 +1397,9 @@ func TestAppPriorityRoutingDefaultAndOverride(t *testing.T) {
 	})
 
 	t.Run("explicit_priority_overrides_default_order", func(t *testing.T) {
-		tavily, firecrawl, exa, xai, brave := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
-		env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, xai.URL, brave.URL, false)
-		env["TRELLIS_PROVIDER_PRIORITY"] = "tavily,firecrawl,exa,xai,brave"
+		tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
+		env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, false)
+		env["TRELLIS_PROVIDER_PRIORITY"] = "tavily,firecrawl,exa"
 		cfg := loadTestConfig(t, env)
 		application := newTestApp(t, cfg, "test")
 
@@ -1427,7 +1418,7 @@ func TestAppPriorityRoutingDefaultAndOverride(t *testing.T) {
 		if tavily.callCount() != 1 {
 			t.Errorf("tavily calls = %d, want 1", tavily.callCount())
 		}
-		for name, m := range map[string]*mockUpstream{"firecrawl": firecrawl, "exa": exa, "xai": xai, "brave": brave} {
+		for name, m := range map[string]*mockUpstream{"firecrawl": firecrawl, "exa": exa} {
 			if m.callCount() != 0 {
 				t.Errorf("%s calls = %d, want 0 under explicit priority", name, m.callCount())
 			}
@@ -1437,10 +1428,10 @@ func TestAppPriorityRoutingDefaultAndOverride(t *testing.T) {
 
 func TestAppPartialProviderFailure(t *testing.T) {
 	t.Parallel()
-	tavily, firecrawl, exa, xai, brave := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
+	tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
 	firecrawl.setFailStatus(http.StatusInternalServerError)
-	env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, xai.URL, brave.URL, false)
-	env["TRELLIS_PROVIDER_PRIORITY"] = "tavily,firecrawl,exa,xai,brave"
+	env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, false)
+	env["TRELLIS_PROVIDER_PRIORITY"] = "tavily,firecrawl,exa"
 	cfg := loadTestConfig(t, env)
 	application := newTestApp(t, cfg, "test")
 
@@ -1485,8 +1476,8 @@ func TestAppPartialProviderFailure(t *testing.T) {
 	if firecrawl.callCount() == 0 {
 		t.Error("firecrawl upstream was not called")
 	}
-	if exa.callCount() != 0 || xai.callCount() != 0 || brave.callCount() != 0 {
-		t.Errorf("unexpected calls exa=%d xai=%d brave=%d", exa.callCount(), xai.callCount(), brave.callCount())
+	if exa.callCount() != 0 {
+		t.Errorf("unexpected calls exa=%d", exa.callCount())
 	}
 	assertProviderKeysAbsent(t, rec.Body.Bytes())
 }
@@ -1569,11 +1560,11 @@ func TestAppHealthReportsProviderErrorDetails(t *testing.T) {
 
 func TestAppAllProvidersFail(t *testing.T) {
 	t.Parallel()
-	tavily, firecrawl, exa, xai, brave := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
-	for _, m := range []*mockUpstream{tavily, firecrawl, exa, xai, brave} {
+	tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
+	for _, m := range []*mockUpstream{tavily, firecrawl, exa} {
 		m.setFailStatus(http.StatusInternalServerError)
 	}
-	cfg := loadTestConfig(t, allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, xai.URL, brave.URL, false))
+	cfg := loadTestConfig(t, allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, false))
 	application := newTestApp(t, cfg, "test")
 
 	rec := doJSONRequest(t, application.Handler(), http.MethodPost, "/v1/search", map[string]any{
@@ -1593,13 +1584,13 @@ func TestAppAllProvidersFail(t *testing.T) {
 	if !strings.Contains(got.Hint, "trellis_health") {
 		t.Errorf("hint = %q, want trellis_health guidance", got.Hint)
 	}
-	for _, wantSub := range []string{"all search providers failed", "tavily", "exa", "firecrawl", "brave", "HTTP 500"} {
+	for _, wantSub := range []string{"all search providers failed", "tavily", "exa", "firecrawl", "HTTP 500"} {
 		if !strings.Contains(got.Message, wantSub) {
 			t.Errorf("message %q missing %q", got.Message, wantSub)
 		}
 	}
-	if len(got.ProviderErrors) != 5 {
-		t.Fatalf("provider_errors = %+v, want 5", got.ProviderErrors)
+	if len(got.ProviderErrors) != 3 {
+		t.Fatalf("provider_errors = %+v, want 3", got.ProviderErrors)
 	}
 	seenProviders := make(map[string]bool, len(got.ProviderErrors))
 	for _, pe := range got.ProviderErrors {
@@ -1610,7 +1601,7 @@ func TestAppAllProvidersFail(t *testing.T) {
 			t.Errorf("provider error = %+v, want typed upstream_unavailable HTTP 500", pe)
 		}
 	}
-	for _, name := range []string{"tavily", "firecrawl", "exa", "xai", "brave"} {
+	for _, name := range []string{"tavily", "firecrawl", "exa"} {
 		if !seenProviders[name] {
 			t.Errorf("provider_errors missing %q: %+v", name, got.ProviderErrors)
 		}
@@ -1710,8 +1701,8 @@ func TestAppExtractFallbackForLowQualityPages(t *testing.T) {
 			if !strings.Contains(res.Content, "fallback scraped content from Firecrawl") {
 				t.Errorf("content = %q, want fallback firecrawl content", res.Content)
 			}
-			if pageHits.Load() != 1 {
-				t.Errorf("local page hits = %d, want 1 native attempt", pageHits.Load())
+			if pageHits.Load() != 0 {
+				t.Errorf("local page hits = %d, want 0 (native is last-resort after hosted extractors)", pageHits.Load())
 			}
 			scrapeCalls := callsForPath(firecrawl.recordedCalls(), "/v2/scrape")
 			if len(scrapeCalls) != 1 {
@@ -1765,8 +1756,8 @@ func TestAppExtractProviderOrderFirecrawlBeforeTavily(t *testing.T) {
 		!strings.Contains(res.Content, "fallback scraped content from Firecrawl") {
 		t.Errorf("extract result = %+v, want firecrawl result before tavily", res)
 	}
-	if pageHits.Load() != 1 {
-		t.Errorf("local page hits = %d, want 1 native attempt", pageHits.Load())
+	if pageHits.Load() != 0 {
+		t.Errorf("local page hits = %d, want 0 (native is last-resort after firecrawl)", pageHits.Load())
 	}
 	if calls := callsForPath(firecrawl.recordedCalls(), "/v2/scrape"); len(calls) != 1 {
 		t.Errorf("firecrawl /v2/scrape calls = %d, want 1", len(calls))
@@ -1779,16 +1770,13 @@ func TestAppExtractProviderOrderFirecrawlBeforeTavily(t *testing.T) {
 func TestAppNewProvidersSearchWiringAndExtractFallbackOrder(t *testing.T) {
 	t.Parallel()
 	pageSrv, pageHits := newHTMLPageServer(t, shortPageHTML)
-	tavily, firecrawl, exa, xai, brave := newAllProviderMocks(t, "https://shared.example/article")
+	tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article")
 	parallelMock := newMockUpstream(t, parallelHandler())
-	perplexityMock := newMockUpstream(t, perplexityHandler())
 	youMock := newMockUpstream(t, youHandler())
 
-	env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, xai.URL, brave.URL, true)
+	env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, true)
 	env["TRELLIS_PARALLEL_API_KEY"] = "par-key-1"
 	env["TRELLIS_PARALLEL_BASE_URL"] = parallelMock.URL
-	env["TRELLIS_PERPLEXITY_API_KEY"] = "pplx-key-1"
-	env["TRELLIS_PERPLEXITY_BASE_URL"] = perplexityMock.URL
 	env["TRELLIS_YOU_API_KEY"] = "you-key-1"
 	env["TRELLIS_YOU_BASE_URL"] = youMock.URL
 	cfg := loadTestConfig(t, env)
@@ -1796,10 +1784,10 @@ func TestAppNewProvidersSearchWiringAndExtractFallbackOrder(t *testing.T) {
 	handler := application.Handler()
 
 	t.Run("provider_names_include_new_providers", func(t *testing.T) {
-		if want := []string{"tavily", "firecrawl", "exa", "xai", "brave", "parallel", "perplexity", "you"}; !reflect.DeepEqual(application.SearchProviderNames(), want) {
+		if want := []string{"exa", "firecrawl", "parallel", "tavily", "you"}; !reflect.DeepEqual(application.SearchProviderNames(), want) {
 			t.Errorf("search providers = %v, want %v", application.SearchProviderNames(), want)
 		}
-		if want := []string{"native", "firecrawl", "parallel", "you", "exa", "tavily", "perplexity"}; !reflect.DeepEqual(application.ExtractProviderNames(), want) {
+		if want := []string{"firecrawl", "parallel", "you", "exa", "tavily", "native"}; !reflect.DeepEqual(application.ExtractProviderNames(), want) {
 			t.Errorf("extract providers = %v, want %v", application.ExtractProviderNames(), want)
 		}
 	})
@@ -1820,7 +1808,6 @@ func TestAppNewProvidersSearchWiringAndExtractFallbackOrder(t *testing.T) {
 			extract bool
 		}{
 			{name: "parallel", search: true, extract: true},
-			{name: "perplexity", search: true, extract: true},
 			{name: "you", search: true, extract: true},
 		} {
 			status := findHealthStatus(t, got.Providers, tc.name)
@@ -1845,7 +1832,6 @@ func TestAppNewProvidersSearchWiringAndExtractFallbackOrder(t *testing.T) {
 			path      string
 		}{
 			{provider: "parallel", mock: parallelMock, wantTitle: "Parallel Only", header: "x-api-key", wantKey: "par-key-1", path: "/v1/search"},
-			{provider: "perplexity", mock: perplexityMock, wantTitle: "Perplexity Only", header: "Authorization", wantKey: "Bearer pplx-key-1", path: "/search"},
 			{provider: "you", mock: youMock, wantTitle: "You Only", header: "X-API-Key", wantKey: "you-key-1", path: "/v1/search"},
 		}
 		for _, tc := range cases {
@@ -1959,8 +1945,8 @@ func TestAppNewProvidersSearchWiringAndExtractFallbackOrder(t *testing.T) {
 				if !strings.Contains(res.Content, step.wantContent) {
 					t.Errorf("content = %q, want to contain %q", res.Content, step.wantContent)
 				}
-				if gotHits := pageHits.Load() - hitsBefore; gotHits != 1 {
-					t.Errorf("local page hits delta = %d, want 1 native attempt", gotHits)
+				if gotHits := pageHits.Load() - hitsBefore; gotHits != 0 {
+					t.Errorf("local page hits delta = %d, want 0 (native last-resort not reached)", gotHits)
 				}
 				if gotCalls := extractCalls(step.wantExtract, step.wantPath) - callsBefore; gotCalls != 1 {
 					t.Errorf("%s extract calls delta = %d, want 1", step.wantProvider, gotCalls)
@@ -2090,17 +2076,16 @@ func TestAppResearch(t *testing.T) {
 	t.Parallel()
 	pageSrv, pageHits := newLocalPageServer(t)
 	sharedURL := pageSrv.URL + "/doc"
-	tavily, firecrawl, exa, xai, brave := newAllProviderMocks(t, sharedURL)
-	env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, xai.URL, brave.URL, true)
-	env["TRELLIS_PROVIDER_PRIORITY"] = "tavily,firecrawl,exa,xai,brave"
+	tavily, firecrawl, exa := newAllProviderMocks(t, sharedURL)
+	env := allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, true)
+	env["TRELLIS_PROVIDER_PRIORITY"] = "tavily,firecrawl,exa"
 	cfg := loadTestConfig(t, env)
 	application := newTestApp(t, cfg, "test")
 
 	rec := doJSONRequest(t, application.Handler(), http.MethodPost, "/v1/research", map[string]any{
-		"query":              "golang research",
-		"web_max_results":    5,
-		"social_max_results": 2,
-		"scrape_top_n":       1,
+		"query":           "golang research",
+		"web_max_results": 5,
+		"scrape_top_n":    1,
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
@@ -2118,14 +2103,6 @@ func TestAppResearch(t *testing.T) {
 	if len(got.WebResults) != 3 {
 		t.Errorf("web results = %d, want 3: %+v", len(got.WebResults), got.WebResults)
 	}
-	if len(got.SocialResults) != 2 {
-		t.Fatalf("social results = %d, want 2: %+v", len(got.SocialResults), got.SocialResults)
-	}
-	alice := findResultByURL(t, got.SocialResults, "https://x.com/alice/status/1")
-	if alice.Provider != "xai" || alice.Source != "x" || alice.Title != "Alice on X" {
-		t.Errorf("social result = %+v", alice)
-	}
-
 	if len(got.ScrapedPages) != 1 {
 		t.Fatalf("scraped pages = %d, want 1: %+v", len(got.ScrapedPages), got.ScrapedPages)
 	}
@@ -2133,95 +2110,59 @@ func TestAppResearch(t *testing.T) {
 	if page.URL != sharedURL {
 		t.Errorf("scraped page url = %q, want %q", page.URL, sharedURL)
 	}
-	if page.Title != localPageTitle {
-		t.Errorf("scraped page title = %q, want %q", page.Title, localPageTitle)
+	if page.Title != fallbackScrapeTitle {
+		t.Errorf("scraped page title = %q, want hosted extractor title %q", page.Title, fallbackScrapeTitle)
 	}
 	if page.Error != "" {
 		t.Errorf("scraped page error = %q, want empty", page.Error)
 	}
-	if !strings.Contains(page.Content, "This is local page content served over HTTP") {
-		t.Errorf("scraped page content = %q", page.Content)
+	if !strings.Contains(page.Content, "fallback scraped content from Firecrawl") {
+		t.Errorf("scraped page content = %q, want hosted extractor content", page.Content)
+	}
+	if page.Provider != "firecrawl" {
+		t.Errorf("scraped page provider = %q, want firecrawl", page.Provider)
 	}
 	if page.Excerpt == "" {
 		t.Error("scraped page excerpt is empty")
 	}
-	if pageHits.Load() != 1 {
-		t.Errorf("local page hits = %d, want 1", pageHits.Load())
+	if pageHits.Load() != 0 {
+		t.Errorf("local page hits = %d, want 0 (hosted extractor first)", pageHits.Load())
 	}
 
 	sharedCitations := 0
-	xCitations := 0
 	for _, citation := range got.Citations {
-		switch citation.URL {
-		case sharedURL:
+		if citation.URL == sharedURL {
 			sharedCitations++
-		case "https://x.com/alice/status/1", "https://x.com/bob/status/2":
-			xCitations++
 		}
 	}
 	if sharedCitations != 1 {
 		t.Errorf("shared citation count = %d, want 1; citations: %+v", sharedCitations, got.Citations)
 	}
-	if xCitations != 2 {
-		t.Errorf("x citation count = %d, want 2; citations: %+v", xCitations, got.Citations)
-	}
-	if len(got.Citations) != 5 {
-		t.Errorf("citation count = %d, want 5: %+v", len(got.Citations), got.Citations)
+	if len(got.Citations) != 3 {
+		t.Errorf("citation count = %d, want 3: %+v", len(got.Citations), got.Citations)
 	}
 	if got.Evidence == nil {
 		t.Fatalf("evidence is nil")
 	}
-	for _, wantProvider := range []string{"blended(tavily+firecrawl)", "xai"} {
-		found := false
-		for _, p := range got.Evidence.ProvidersConsulted {
-			if p == wantProvider {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("evidence providers consulted = %v, missing %q", got.Evidence.ProvidersConsulted, wantProvider)
+	foundBlended := false
+	for _, p := range got.Evidence.ProvidersConsulted {
+		if p == "blended(tavily+firecrawl)" {
+			foundBlended = true
+			break
 		}
 	}
+	if !foundBlended {
+		t.Errorf("evidence providers consulted = %v, missing blended(tavily+firecrawl)", got.Evidence.ProvidersConsulted)
+	}
 
-	if exa.callCount() != 0 || brave.callCount() != 0 {
-		t.Errorf("unexpected calls exa=%d brave=%d", exa.callCount(), brave.callCount())
+	if exa.callCount() != 0 {
+		t.Errorf("unexpected calls exa=%d", exa.callCount())
 	}
 	if len(callsForPath(tavily.recordedCalls(), "/search")) != 1 {
 		t.Errorf("tavily /search calls = %d, want 1", len(callsForPath(tavily.recordedCalls(), "/search")))
 	}
 	if len(callsForPath(firecrawl.recordedCalls(), "/v2/search")) != 1 {
 		t.Errorf("firecrawl /v2/search calls = %d, want 1", len(callsForPath(firecrawl.recordedCalls(), "/v2/search")))
-	}
-	xaiCalls := callsForPath(xai.recordedCalls(), "/responses")
-	if len(xaiCalls) != 1 {
-		t.Fatalf("xai /responses calls = %d, want 1", len(xaiCalls))
-	}
-	var xaiReq struct {
-		Model   string   `json:"model"`
-		Include []string `json:"include"`
-		Input   []struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		} `json:"input"`
-	}
-	decodeJSON(t, xaiCalls[0].Body, &xaiReq)
-	if len(xaiReq.Input) == 0 || !strings.Contains(xaiReq.Input[0].Content, "golang research") ||
-		!strings.Contains(xaiReq.Input[0].Content, "Search on X") {
-		t.Errorf("xai request = %+v, want query with X search prompt", xaiReq)
-	}
-	if xaiReq.Model != "grok-4.7" {
-		t.Errorf("xai model = %q, want grok-4.7", xaiReq.Model)
-	}
-	hasNoInlineCitations := false
-	for _, include := range xaiReq.Include {
-		if include == "no_inline_citations" {
-			hasNoInlineCitations = true
-			break
-		}
-	}
-	if !hasNoInlineCitations {
-		t.Errorf("xai include = %v, want no_inline_citations", xaiReq.Include)
 	}
 }
 
@@ -2259,8 +2200,8 @@ func decodeStructuredContent[T any](t *testing.T, res *sdk.CallToolResult) T {
 
 func TestAppMCPOverHTTP(t *testing.T) {
 	t.Parallel()
-	tavily, firecrawl, exa, xai, brave := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
-	cfg := loadTestConfig(t, allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, xai.URL, brave.URL, false))
+	tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
+	cfg := loadTestConfig(t, allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, false))
 	application := newTestApp(t, cfg, "mcp-test")
 
 	httpSrv := httptest.NewServer(application.Handler())
@@ -2339,9 +2280,9 @@ func TestAppMCPOverHTTP(t *testing.T) {
 	if auth := tavilyCalls[0].Header.Get("Authorization"); !strings.HasPrefix(auth, "Bearer tav-key-") {
 		t.Errorf("tavily Authorization = %q, want Bearer tavily key", auth)
 	}
-	if firecrawl.callCount() != 0 || exa.callCount() != 0 || xai.callCount() != 0 || brave.callCount() != 0 {
-		t.Errorf("unexpected calls firecrawl=%d exa=%d xai=%d brave=%d",
-			firecrawl.callCount(), exa.callCount(), xai.callCount(), brave.callCount())
+	if firecrawl.callCount() != 0 || exa.callCount() != 0 {
+		t.Errorf("unexpected calls firecrawl=%d exa=%d",
+			firecrawl.callCount(), exa.callCount())
 	}
 
 	healthRes, err := session.CallTool(ctx, &sdk.CallToolParams{
@@ -2650,7 +2591,8 @@ func TestAppKeyFailureStrikePersistsAndEnvReimportPreserves(t *testing.T) {
 	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "trellis.db")
 	mock := newMockUpstream(t, tavilyHandler("https://shared.example/article"))
-	mock.setFailStatus(http.StatusInternalServerError)
+	// Only credential/auth failures strike keys; provider 5xx faults must not.
+	mock.setFailStatus(http.StatusUnauthorized)
 	cfg := loadTestConfig(t, map[string]string{
 		"TRELLIS_DB_PATH":         dbPath,
 		"TRELLIS_TAVILY_API_KEY":  "tav-key-fail",
@@ -2668,15 +2610,15 @@ func TestAppKeyFailureStrikePersistsAndEnvReimportPreserves(t *testing.T) {
 	}
 	var got apiError
 	decodeJSON(t, rec.Body.Bytes(), &got)
-	if got.Error != "provider_error" || got.Code != "provider_error" || got.Status != http.StatusBadGateway || !got.Retryable || got.Hint == "" {
-		t.Errorf("search error = %+v, want retryable typed provider_error status 502", got)
+	if got.Error != "provider_error" || got.Code != "provider_error" || got.Status != http.StatusBadGateway || got.Hint == "" {
+		t.Errorf("search error = %+v, want typed provider_error status 502", got)
 	}
 	if len(got.ProviderErrors) != 1 {
 		t.Fatalf("provider_errors = %+v, want exactly 1", got.ProviderErrors)
 	}
-	if pe := got.ProviderErrors[0]; pe.Provider != "tavily" || pe.Code != provider.ErrorCodeUpstreamUnavailable ||
-		!pe.Retryable || pe.StatusCode != http.StatusInternalServerError || pe.Hint == "" {
-		t.Errorf("provider error = %+v, want typed tavily upstream_unavailable HTTP 500", pe)
+	if pe := got.ProviderErrors[0]; pe.Provider != "tavily" || pe.Code != provider.ErrorCodeAuthenticationFailed ||
+		pe.StatusCode != http.StatusUnauthorized || pe.Hint == "" {
+		t.Errorf("provider error = %+v, want typed tavily authentication_failed HTTP 401", pe)
 	}
 	if mock.callCount() != 1 {
 		t.Fatalf("upstream calls = %d, want 1", mock.callCount())
@@ -3261,8 +3203,8 @@ func TestAppAuthTokenWiringAndRateLimit(t *testing.T) {
 
 func TestAppRouteEndpointWithConfiguredProviders(t *testing.T) {
 	t.Parallel()
-	tavily, firecrawl, exa, xai, brave := newAllProviderMocks(t, "https://shared.example/article")
-	cfg := loadTestConfig(t, allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, xai.URL, brave.URL, false))
+	tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article")
+	cfg := loadTestConfig(t, allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, false))
 	application := newTestApp(t, cfg, "test")
 	handler := application.Handler()
 
@@ -3282,12 +3224,12 @@ func TestAppRouteEndpointWithConfiguredProviders(t *testing.T) {
 		if !got.IncludeContent {
 			t.Error("include_content = false, want true for max strategy")
 		}
-		wantBlend := []string{"exa", "firecrawl", "tavily", "brave", "xai"}
+		wantBlend := []string{"exa", "firecrawl", "tavily"}
 		if !reflect.DeepEqual(got.BlendProviders, wantBlend) {
 			t.Errorf("blend_providers = %v, want %v", got.BlendProviders, wantBlend)
 		}
-		if len(got.Providers) != 5 {
-			t.Fatalf("providers = %d, want 5: %+v", len(got.Providers), got.Providers)
+		if len(got.Providers) != 3 {
+			t.Fatalf("providers = %d, want 3: %+v", len(got.Providers), got.Providers)
 		}
 		for _, p := range got.Providers {
 			if !p.Search || !p.Eligible {
@@ -3420,53 +3362,10 @@ func TestAppNativeAllowedDomains(t *testing.T) {
 	})
 }
 
-func TestAppResearchSynthesis(t *testing.T) {
+func TestAppResearchSynthesisUnavailable(t *testing.T) {
 	t.Parallel()
 
-	t.Run("with_xai_returns_cited_answer", func(t *testing.T) {
-		pageSrv, _ := newLocalPageServer(t)
-		sharedURL := pageSrv.URL + "/doc"
-		tavily, firecrawl, exa, xai, brave := newAllProviderMocks(t, sharedURL)
-		cfg := loadTestConfig(t, allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, xai.URL, brave.URL, true))
-		application := newTestApp(t, cfg, "test")
-		rec := doJSONRequest(t, application.Handler(), http.MethodPost, "/v1/research", map[string]any{
-			"query":              "golang synthesis",
-			"web_max_results":    5,
-			"social_max_results": 0,
-			"scrape_top_n":       1,
-			"synthesize":         true,
-		})
-		if rec.Code != http.StatusOK {
-			t.Fatalf("research status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
-		}
-		var got research.Response
-		decodeJSON(t, rec.Body.Bytes(), &got)
-		if got.Answer != "Synthesized research answer [1]" {
-			t.Errorf("answer = %q, want Synthesized research answer [1]", got.Answer)
-		}
-		if len(got.Citations) == 0 {
-			t.Error("citations empty, want cited sources for synthesis")
-		}
-		if len(got.ScrapedPages) != 1 {
-			t.Errorf("scraped pages = %d, want 1", len(got.ScrapedPages))
-		}
-		xaiCalls := callsForPath(xai.recordedCalls(), "/responses")
-		if len(xaiCalls) != 1 {
-			t.Fatalf("xai /responses calls = %d, want 1 synthesis call", len(xaiCalls))
-		}
-		var xaiReq struct {
-			Input []struct {
-				Content string `json:"content"`
-			} `json:"input"`
-		}
-		decodeJSON(t, xaiCalls[0].Body, &xaiReq)
-		if len(xaiReq.Input) == 0 || !strings.Contains(xaiReq.Input[0].Content, "Answer the research question using ONLY") ||
-			!strings.Contains(xaiReq.Input[0].Content, "golang synthesis") {
-			t.Errorf("xai synthesis request = %+v, want synthesis prompt with query", xaiReq)
-		}
-	})
-
-	t.Run("without_xai_returns_503", func(t *testing.T) {
+	t.Run("synthesize_true_returns_503_configuration_unavailable", func(t *testing.T) {
 		pageSrv, _ := newLocalPageServer(t)
 		tavily := newMockUpstream(t, tavilyHandler(pageSrv.URL+"/doc"))
 		cfg := loadTestConfig(t, map[string]string{
@@ -3476,7 +3375,7 @@ func TestAppResearchSynthesis(t *testing.T) {
 		})
 		application := newTestApp(t, cfg, "test")
 		rec := doJSONRequest(t, application.Handler(), http.MethodPost, "/v1/research", map[string]any{
-			"query":        "no xai synthesis",
+			"query":        "research synthesis",
 			"scrape_top_n": 1,
 			"synthesize":   true,
 		})
@@ -3486,14 +3385,18 @@ func TestAppResearchSynthesis(t *testing.T) {
 		var got apiError
 		decodeJSON(t, rec.Body.Bytes(), &got)
 		if got.Error != "synthesis_unavailable" || got.Code != "synthesis_unavailable" ||
-			got.Status != http.StatusServiceUnavailable || !got.Retryable || got.Hint == "" {
-			t.Errorf("typed error = %+v, want retryable synthesis_unavailable 503 with hint", got)
+			got.Status != http.StatusServiceUnavailable || !got.Retryable {
+			t.Errorf("typed error = %+v, want retryable synthesis_unavailable 503", got)
 		}
-		if !strings.Contains(got.Message, "research synthesis unavailable") || !strings.Contains(got.Message, "configure xAI") {
-			t.Errorf("error message = %q, want synthesis unavailable guidance", got.Message)
+		if !strings.Contains(got.Message, "research synthesis unavailable") ||
+			!strings.Contains(got.Message, "configuration") && !strings.Contains(got.Message, "not configured") {
+			t.Errorf("error message = %q, want unavailable/configuration guidance", got.Message)
 		}
-		if !strings.Contains(got.Hint, "TRELLIS_XAI_API_KEY") {
-			t.Errorf("hint = %q, want xAI key guidance", got.Hint)
+		if got.Hint != "research synthesis is not configured; set synthesize=false" {
+			t.Errorf("hint = %q, want configuration unavailable guidance", got.Hint)
+		}
+		if strings.Contains(got.Message, "xAI") || strings.Contains(got.Hint, "XAI") {
+			t.Errorf("synthesis error still references removed xAI: message=%q hint=%q", got.Message, got.Hint)
 		}
 	})
 
@@ -3514,8 +3417,8 @@ func TestAppResearchSynthesis(t *testing.T) {
 		var got apiError
 		decodeJSON(t, rec.Body.Bytes(), &got)
 		if got.Error != "provider_error" || got.Code != "provider_error" || got.Status != http.StatusBadGateway ||
-			got.Retryable || !strings.Contains(got.Message, "all search providers unavailable") {
-			t.Errorf("research error = %+v, want typed provider_error status 502 all providers unavailable", got)
+			!strings.Contains(got.Message, "all search providers failed") {
+			t.Errorf("research error = %+v, want typed provider_error status 502 all providers failed", got)
 		}
 		if mockCalls := tavily.callCount(); mockCalls != 1 {
 			t.Errorf("tavily upstream calls = %d, want 1", mockCalls)
@@ -3626,5 +3529,21 @@ func TestAppMaxStrategyEndToEnd(t *testing.T) {
 	}
 	if gotCount := len(callsForPath(firecrawlMock.recordedCalls(), "/v2/search")); gotCount != 1 {
 		t.Errorf("firecrawl /v2/search calls = %d, want 1", gotCount)
+	}
+}
+
+func TestAppMCPRejectsInvalidOrigin(t *testing.T) {
+	t.Parallel()
+	cfg := loadTestConfig(t, nil)
+	application := newTestApp(t, cfg, "origin-test")
+	handler := application.Handler()
+
+	for _, origin := range []string{"https://evil.example", "null"} {
+		rec := doJSONRequestWithHeaders(t, handler, http.MethodPost, "/mcp", map[string]any{}, map[string]string{
+			"Origin": origin,
+		})
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("POST /mcp with Origin %q status = %d, want 403; body: %s", origin, rec.Code, rec.Body.Bytes())
+		}
 	}
 }
