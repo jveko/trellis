@@ -40,7 +40,7 @@ func (s *stubProvider) Search(ctx context.Context, q provider.SearchQuery) (prov
 	if s.fn != nil {
 		return s.fn(ctx, q)
 	}
-	return provider.SearchOutput{Results: []provider.SearchResult{}}, nil
+	return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://"+s.name+".test/default", s.name)}}, nil
 }
 
 func (s *stubProvider) Queries() []provider.SearchQuery {
@@ -101,10 +101,10 @@ func waitForSearchSingleflightWaiters(t *testing.T, marker string, want int) {
 		count := 0
 		for _, block := range strings.Split(string(buf[:n]), "\n\n") {
 			if strings.Contains(block, marker) &&
-				strings.Contains(block, "sync.(*WaitGroup).Wait") &&
-				strings.Contains(block, "singleflight.(*Group).Do") &&
 				strings.Contains(block, "(*Aggregator).fetch") &&
-				!strings.Contains(block, "(*stubProvider).Search") {
+				strings.Contains(block, " [select") &&
+				!strings.Contains(block, "(*stubProvider).Search") &&
+				!strings.Contains(block, "singleflight.(*Group).doCall") {
 				count++
 			}
 		}
@@ -601,22 +601,15 @@ func TestSearchValidationAndUnknownProviders(t *testing.T) {
 		if resp != nil {
 			t.Fatalf("response = %+v, want nil", resp)
 		}
-		var allFailed *search.AllFailedError
-		if !errors.As(err, &allFailed) {
-			t.Fatalf("error = %v, want *AllFailedError", err)
-		}
-		want := search.ProviderError{
-			Provider: "unknown",
-			Message:  "no search provider is available for this request",
-			Error:    "no search provider is available for this request",
-			Code:     provider.ErrorCodeNotConfigured,
-			Hint:     "call trellis_health to inspect provider status; configure a provider API key, use strategy=fast, or specify a configured provider",
-		}
-		if len(allFailed.Errors) != 1 || allFailed.Errors[0] != want {
-			t.Fatalf("errors = %+v, want %+v", allFailed.Errors, want)
+		if !errors.Is(err, search.ErrNoProviders) {
+			t.Fatalf("error = %v, want ErrNoProviders", err)
 		}
 		if calls.Load() != 0 {
 			t.Fatalf("calls = %d, want 0", calls.Load())
+		}
+		exp, err := agg.Explain(context.Background(), search.Request{Query: "q"})
+		if exp != nil || !errors.Is(err, search.ErrNoProviders) {
+			t.Fatalf("Explain() = %+v, %v; want ErrNoProviders", exp, err)
 		}
 	})
 }
@@ -668,9 +661,6 @@ func TestSearchDefaultsAndAnswerHandling(t *testing.T) {
 			if q.MaxResults != tc.wantMax {
 				t.Fatalf("query MaxResults = %d, want %d", q.MaxResults, tc.wantMax)
 			}
-			if !slices.Equal(q.Sources, []string{"web"}) {
-				t.Fatalf("query Sources = %v, want [web]", q.Sources)
-			}
 			if q.IncludeAnswer != tc.wantAnswerFlag {
 				t.Fatalf("query IncludeAnswer = %v, want %v", q.IncludeAnswer, tc.wantAnswerFlag)
 			}
@@ -684,32 +674,267 @@ func TestSearchDefaultsAndAnswerHandling(t *testing.T) {
 	}
 }
 
+func TestSearchAnswerEnrichment(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auto primary enriches answer and merges deduped citations", func(t *testing.T) {
+		t.Parallel()
+		epochal := &stubProvider{name: "epochal", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{
+				{URL: "https://a.test/page?utm_source=epochal", Title: "Primary A", Snippet: "primary a"},
+				{URL: "https://b.test/page", Title: "Primary B", Snippet: "primary b"},
+			}}, nil
+		}}
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://exa-result.test/page", "Exa Result")},
+				Answer:  "exa synthesized answer",
+				Citations: []provider.Citation{
+					{Title: "Exa A Duplicate", URL: "https://A.test/page/", Snippet: "dup a"},
+					{Title: "Exa C", URL: "https://c.test/page", Snippet: "exa c"},
+					{Title: "Exa D", URL: "https://d.test/page", Snippet: "exa d"},
+				},
+			}, nil
+		}}
+		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://tavily.test/page", "Tavily")},
+				Answer:  "tavily answer",
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, epochal, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"epochal", "exa", "tavily"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "epochal" {
+			t.Fatalf("ProviderUsed = %q, want epochal", resp.ProviderUsed)
+		}
+		if resp.Answer != "exa synthesized answer" {
+			t.Fatalf("Answer = %q, want exa synthesized answer", resp.Answer)
+		}
+		if len(resp.Results) != 2 || resp.Results[0].URL != "https://a.test/page?utm_source=epochal" ||
+			resp.Results[1].URL != "https://b.test/page" {
+			t.Fatalf("results = %+v, want primary epochal results unchanged", resp.Results)
+		}
+		wantCitations := []provider.Citation{
+			{Title: "Primary A", URL: "https://a.test/page?utm_source=epochal", Snippet: "primary a"},
+			{Title: "Primary B", URL: "https://b.test/page", Snippet: "primary b"},
+			{Title: "Exa C", URL: "https://c.test/page", Snippet: "exa c"},
+			{Title: "Exa D", URL: "https://d.test/page", Snippet: "exa d"},
+		}
+		if !slices.Equal(resp.Citations, wantCitations) {
+			t.Fatalf("citations = %+v, want %+v", resp.Citations, wantCitations)
+		}
+		if len(resp.ProviderErrors) != 0 {
+			t.Fatalf("ProviderErrors = %+v, want none", resp.ProviderErrors)
+		}
+		epochalQueries := epochal.Queries()
+		if len(epochalQueries) != 1 || epochalQueries[0].IncludeAnswer {
+			t.Fatalf("epochal queries = %+v, want one query with IncludeAnswer false", epochalQueries)
+		}
+		exaQueries := exa.Queries()
+		if len(exaQueries) != 1 || !exaQueries[0].IncludeAnswer || exaQueries[0].IncludeContent {
+			t.Fatalf("exa queries = %+v, want one answer query without content", exaQueries)
+		}
+		if tavily.Calls() != 0 {
+			t.Fatalf("tavily calls = %d, want 0 when earlier priority exa answers", tavily.Calls())
+		}
+	})
+
+	t.Run("unhealthy answer provider skipped for next healthy provider", func(t *testing.T) {
+		t.Parallel()
+		tracker := health.NewTracker()
+		for range 5 {
+			tracker.Record("exa", false, 5*time.Second)
+		}
+		if tracker.Healthy("exa") {
+			t.Fatal("exa should be unhealthy")
+		}
+		epochal := &stubProvider{name: "epochal", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://epochal.test/page", "Epochal")}}, nil
+		}}
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Answer: "exa answer"}, nil
+		}}
+		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results:   []provider.SearchResult{fullResult("https://tavily.test/page", "Tavily")},
+				Answer:    "tavily answer",
+				Citations: []provider.Citation{{Title: "Tavily Cite", URL: "https://tavily.test/cite"}},
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{epochal, exa, tavily}, search.Options{
+			Timeout:  time.Second,
+			Health:   tracker,
+			Priority: []string{"epochal", "exa", "tavily"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "epochal" || resp.Answer != "tavily answer" {
+			t.Fatalf("response provider/answer = %q/%q, want epochal/tavily answer", resp.ProviderUsed, resp.Answer)
+		}
+		if epochal.Calls() != 1 || exa.Calls() != 0 || tavily.Calls() != 1 {
+			t.Fatalf("calls epochal=%d exa=%d tavily=%d, want 1/0/1",
+				epochal.Calls(), exa.Calls(), tavily.Calls())
+		}
+		if queries := tavily.Queries(); len(queries) != 1 || !queries[0].IncludeAnswer {
+			t.Fatalf("tavily queries = %+v, want one answer query", queries)
+		}
+	})
+
+	t.Run("explicit singular and plural selections skip enrichment", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name         string
+			req          search.Request
+			wantProvider string
+		}{
+			{name: "explicit singular", req: search.Request{Query: "q", Provider: "epochal"}, wantProvider: "epochal"},
+			{name: "explicit plural", req: search.Request{Query: "q", Providers: []string{"epochal"}}, wantProvider: "blended(epochal)"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				epochal := &stubProvider{name: "epochal"}
+				exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+					return provider.SearchOutput{Answer: "exa answer"}, nil
+				}}
+				agg := search.NewAggregator([]provider.SearchProvider{epochal, exa}, search.Options{
+					Timeout:  time.Second,
+					Priority: []string{"epochal", "exa"},
+				})
+				resp, err := agg.Search(context.Background(), tc.req)
+				if err != nil {
+					t.Fatalf("Search() error = %v", err)
+				}
+				if resp.ProviderUsed != tc.wantProvider || resp.Answer != "" {
+					t.Fatalf("response provider/answer = %q/%q, want %q/empty", resp.ProviderUsed, resp.Answer, tc.wantProvider)
+				}
+				if epochal.Calls() != 1 || exa.Calls() != 0 {
+					t.Fatalf("calls epochal=%d exa=%d, want 1/0", epochal.Calls(), exa.Calls())
+				}
+			})
+		}
+	})
+
+	t.Run("enrichment failure keeps primary results with empty answer", func(t *testing.T) {
+		t.Parallel()
+		epochal := &stubProvider{name: "epochal", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://epochal.test/page", "Epochal")}}, nil
+		}}
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{}, errors.New("exa enrichment down")
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{epochal, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"epochal", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "epochal" || resp.Answer != "" {
+			t.Fatalf("response provider/answer = %q/%q, want epochal/empty", resp.ProviderUsed, resp.Answer)
+		}
+		if len(resp.Results) != 1 || resp.Results[0].URL != "https://epochal.test/page" {
+			t.Fatalf("results = %+v, want primary epochal result preserved", resp.Results)
+		}
+		if len(resp.ProviderErrors) != 0 {
+			t.Fatalf("ProviderErrors = %+v, want none for enrichment failure", resp.ProviderErrors)
+		}
+		if epochal.Calls() != 1 || exa.Calls() != 1 {
+			t.Fatalf("calls epochal=%d exa=%d, want 1/1", epochal.Calls(), exa.Calls())
+		}
+	})
+
+	t.Run("concise response skips enrichment", func(t *testing.T) {
+		t.Parallel()
+		epochal := &stubProvider{name: "epochal", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://epochal.test/page", "Epochal")}}, nil
+		}}
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Answer: "exa answer"}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{epochal, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"epochal", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{
+			Query:          "population of Tokyo",
+			ResponseFormat: "concise",
+			IncludeAnswer:  new(true),
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "epochal" || resp.Answer != "" {
+			t.Fatalf("response provider/answer = %q/%q, want epochal/empty", resp.ProviderUsed, resp.Answer)
+		}
+		if epochal.Calls() != 1 || exa.Calls() != 0 {
+			t.Fatalf("calls epochal=%d exa=%d, want 1/0", epochal.Calls(), exa.Calls())
+		}
+		if queries := epochal.Queries(); len(queries) != 1 || queries[0].IncludeAnswer {
+			t.Fatalf("epochal queries = %+v, want one query with IncludeAnswer false", queries)
+		}
+	})
+
+	t.Run("primary answer prevents enrichment", func(t *testing.T) {
+		t.Parallel()
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://exa.test/page", "Exa")},
+				Answer:  "primary answer",
+			}, nil
+		}}
+		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Answer: "tavily answer"}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{exa, tavily}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"exa", "tavily"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "exa" || resp.Answer != "primary answer" {
+			t.Fatalf("response provider/answer = %q/%q, want exa/primary answer", resp.ProviderUsed, resp.Answer)
+		}
+		if exa.Calls() != 1 || tavily.Calls() != 0 {
+			t.Fatalf("calls exa=%d tavily=%d, want 1/0", exa.Calls(), tavily.Calls())
+		}
+	})
+}
+
 func TestSearchParamsPropagationToProviderQuery(t *testing.T) {
 	t.Parallel()
 	stub := &stubProvider{name: "tavily"}
 	agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{Timeout: time.Second})
 	resp, err := agg.Search(context.Background(), search.Request{
-		Query:            "  spaced query  ",
-		Mode:             "news",
-		Intent:           "comparison",
-		Strategy:         "verify",
-		Providers:        []string{"tavily"},
-		Sources:          provider.StringList{"web", "docs"},
-		MaxResults:       7,
-		IncludeDomains:   provider.StringList{"include.test"},
-		ExcludeDomains:   provider.StringList{"exclude.test"},
-		AllowedXHandles:  provider.StringList{"@allowed"},
-		ExcludedXHandles: provider.StringList{"@excluded"},
-		FromDate:         "2025-01-01",
-		ToDate:           "2025-12-31",
-		TimeRange:        "week",
-		Country:          "US",
-		ExactMatch:       true,
-		SearchDepth:      "advanced",
-		IncludeContent:   true,
-		IncludeAnswer:    new(false),
-		ResponseFormat:   "json",
-		ForceFresh:       true,
+		Query:          "  spaced query  ",
+		Mode:           "news",
+		Intent:         "comparison",
+		Strategy:       "verify",
+		Providers:      []string{"tavily"},
+		MaxResults:     7,
+		IncludeDomains: provider.StringList{"include.test"},
+		ExcludeDomains: provider.StringList{"exclude.test"},
+		FromDate:       "2025-01-01",
+		ToDate:         "2025-12-31",
+		TimeRange:      "week",
+		Country:        "US",
+		ExactMatch:     true,
+		SearchDepth:    "advanced",
+		IncludeContent: true,
+		IncludeAnswer:  new(false),
+		ResponseFormat: "json",
+		ForceFresh:     true,
 	})
 	if err != nil {
 		t.Fatalf("Search() error = %v", err)
@@ -726,15 +951,10 @@ func TestSearchParamsPropagationToProviderQuery(t *testing.T) {
 		q.Intent != "comparison" || q.Strategy != "verify" {
 		t.Fatalf("query basics = %+v", q)
 	}
-	if !slices.Equal(q.Sources, []string{"docs", "web"}) {
-		t.Fatalf("Sources = %v, want sorted deduped [docs web]", q.Sources)
-	}
 	if !slices.Equal(q.IncludeDomains, []string{"include.test"}) ||
-		!slices.Equal(q.ExcludeDomains, []string{"exclude.test"}) ||
-		!slices.Equal(q.AllowedXHandles, []string{"@allowed"}) ||
-		!slices.Equal(q.ExcludedXHandles, []string{"@excluded"}) {
-		t.Fatalf("filters = include:%v exclude:%v allowedX:%v excludedX:%v",
-			q.IncludeDomains, q.ExcludeDomains, q.AllowedXHandles, q.ExcludedXHandles)
+		!slices.Equal(q.ExcludeDomains, []string{"exclude.test"}) {
+		t.Fatalf("filters = include:%v exclude:%v",
+			q.IncludeDomains, q.ExcludeDomains)
 	}
 	if q.FromDate != "2025-01-01" || q.ToDate != "2025-12-31" || q.TimeRange != "week" ||
 		q.Country != "US" || !q.ExactMatch || q.SearchDepth != "advanced" {
@@ -783,11 +1003,14 @@ func TestSearchIncludeContentPropagation(t *testing.T) {
 		}
 	})
 
-	t.Run("blend legs still request no content", func(t *testing.T) {
+	t.Run("blend legs request content for capable providers", func(t *testing.T) {
 		t.Parallel()
 		tavily := &stubProvider{name: "tavily"}
 		firecrawl := &stubProvider{name: "firecrawl"}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "firecrawl"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{
 			Query:          "population of Tokyo",
 			Mode:           "docs",
@@ -804,9 +1027,32 @@ func TestSearchIncludeContentPropagation(t *testing.T) {
 			if len(queries) != 1 {
 				t.Fatalf("%s queries = %d, want 1", stub.Name(), len(queries))
 			}
-			if queries[0].IncludeContent {
-				t.Fatalf("%s query IncludeContent = true, want false for blend leg", stub.Name())
+			if !queries[0].IncludeContent {
+				t.Fatalf("%s query IncludeContent = false, want true for capable blend leg", stub.Name())
 			}
+		}
+	})
+
+	t.Run("blend legs skip content for incapable providers", func(t *testing.T) {
+		t.Parallel()
+		tavily := &stubProvider{name: "tavily"}
+		arxiv := &stubProvider{name: "arxiv"}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, arxiv}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "arxiv"},
+		})
+		if _, err := agg.Search(context.Background(), search.Request{
+			Query:          "population of Tokyo",
+			Providers:      []string{"tavily", "arxiv"},
+			IncludeContent: true,
+		}); err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if qs := tavily.Queries(); len(qs) != 1 || !qs[0].IncludeContent {
+			t.Fatalf("tavily queries = %+v, want IncludeContent true", qs)
+		}
+		if qs := arxiv.Queries(); len(qs) != 1 || qs[0].IncludeContent {
+			t.Fatalf("arxiv queries = %+v, want IncludeContent false", qs)
 		}
 	})
 }
@@ -819,7 +1065,6 @@ func TestSearchRoutingIntentAndStrategy(t *testing.T) {
 		mode         string
 		intent       string
 		strategy     string
-		sources      provider.StringList
 		providers    []string
 		wantIntent   string
 		wantStrategy string
@@ -841,7 +1086,6 @@ func TestSearchRoutingIntentAndStrategy(t *testing.T) {
 		{name: "mode github", query: "population of Tokyo", mode: "github", providers: []string{"tavily"}, wantIntent: "resource", wantStrategy: "balanced", wantProvider: "tavily", wantTopic: "general", wantCats: []string{"developer"}},
 		{name: "mode pdf", query: "population of Tokyo", mode: "pdf", providers: []string{"tavily"}, wantIntent: "resource", wantStrategy: "balanced", wantProvider: "tavily", wantTopic: "general", wantCats: []string{"pdf"}},
 		{name: "mode research deep", query: "population of Tokyo", mode: "research", providers: []string{"tavily"}, wantIntent: "exploratory", wantStrategy: "deep", wantProvider: "tavily", wantTopic: "general"},
-		{name: "single x source status", query: "any query", sources: provider.StringList{"x"}, providers: []string{"xai"}, wantIntent: "status", wantStrategy: "fast", wantProvider: "xai", wantTopic: "general"},
 		{name: "explicit intent wins", query: "latest AI news", intent: "tutorial", providers: []string{"tavily"}, wantIntent: "tutorial", wantStrategy: "balanced", wantProvider: "tavily", wantTopic: "general"},
 		{name: "explicit strategy wins", query: "population of Tokyo", strategy: "deep", providers: []string{"tavily"}, wantIntent: "factual", wantStrategy: "deep", wantProvider: "tavily", wantTopic: "general"},
 	}
@@ -861,7 +1105,6 @@ func TestSearchRoutingIntentAndStrategy(t *testing.T) {
 				Mode:     tc.mode,
 				Intent:   tc.intent,
 				Strategy: tc.strategy,
-				Sources:  tc.sources,
 			})
 			if err != nil {
 				t.Fatalf("Search() error = %v", err)
@@ -896,7 +1139,7 @@ func TestSearchRoutingIntentAndStrategy(t *testing.T) {
 	}
 }
 
-func TestSearchRouteTableAndContentRouting(t *testing.T) {
+func TestSearchContentRoutingAndFields(t *testing.T) {
 	t.Parallel()
 
 	t.Run("only firecrawl selects firecrawl with categories", func(t *testing.T) {
@@ -1023,9 +1266,9 @@ func TestSearchFallbackWhenTavilyUnconfigured(t *testing.T) {
 	}{
 		{name: "exa only", providers: []string{"exa"}, want: "exa"},
 		{name: "firecrawl only", providers: []string{"firecrawl"}, want: "firecrawl"},
-		{name: "brave only", providers: []string{"brave"}, want: "brave"},
-		{name: "candidate order prefers exa", providers: []string{"brave", "firecrawl", "exa"}, want: "exa"},
-		{name: "candidate order prefers firecrawl over brave", providers: []string{"brave", "firecrawl"}, want: "firecrawl"},
+		{name: "candidate order prefers epochal", providers: []string{"exa", "epochal"}, want: "epochal"},
+		{name: "candidate order prefers exa over firecrawl", providers: []string{"firecrawl", "exa"}, want: "exa"},
+		{name: "candidate order prefers firecrawl over parallel", providers: []string{"parallel", "firecrawl"}, want: "firecrawl"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1038,7 +1281,7 @@ func TestSearchFallbackWhenTavilyUnconfigured(t *testing.T) {
 				provs = append(provs, stub)
 			}
 			agg := search.NewAggregator(provs, search.Options{Timeout: time.Second})
-			resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+			resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 			if err != nil {
 				t.Fatalf("Search() error = %v", err)
 			}
@@ -1057,20 +1300,20 @@ func TestSearchFallbackWhenTavilyUnconfigured(t *testing.T) {
 		})
 	}
 
-	t.Run("default query prefers configured tavily over registered exa", func(t *testing.T) {
+	t.Run("default query follows registry priority order", func(t *testing.T) {
 		t.Parallel()
 		exa := &stubProvider{name: "exa"}
 		tavily := &stubProvider{name: "tavily"}
 		agg := search.NewAggregator([]provider.SearchProvider{exa, tavily}, search.Options{Timeout: time.Second})
-		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
-		if resp.ProviderUsed != "tavily" {
-			t.Fatalf("ProviderUsed = %q, want tavily", resp.ProviderUsed)
+		if resp.ProviderUsed != "exa" {
+			t.Fatalf("ProviderUsed = %q, want exa", resp.ProviderUsed)
 		}
-		if tavily.Calls() != 1 || exa.Calls() != 0 {
-			t.Fatalf("calls tavily=%d exa=%d, want 1 and 0", tavily.Calls(), exa.Calls())
+		if exa.Calls() != 1 || tavily.Calls() != 0 {
+			t.Fatalf("calls exa=%d tavily=%d, want 1 and 0", exa.Calls(), tavily.Calls())
 		}
 	})
 }
@@ -1089,9 +1332,8 @@ func TestSearchExplicitProviderSelection(t *testing.T) {
 		{name: "tavily", provider: "tavily", stubName: "tavily", wantProvider: "tavily", wantTopic: "general"},
 		{name: "firecrawl", provider: "firecrawl", stubName: "firecrawl", mode: "docs", wantProvider: "firecrawl", wantTopic: "general"},
 		{name: "exa", provider: "exa", stubName: "exa", wantProvider: "exa", wantTopic: "general"},
-		{name: "xai", provider: "xai", stubName: "xai", wantProvider: "xai", wantTopic: "general"},
-		{name: "brave", provider: "brave", stubName: "brave", wantProvider: "brave", wantTopic: "general"},
-		{name: "social alias maps to xai", provider: "social", stubName: "xai", wantProvider: "xai", wantTopic: "general"},
+		{name: "epochal", provider: "epochal", stubName: "epochal", wantProvider: "epochal", wantTopic: "general"},
+		{name: "you", provider: "you", stubName: "you", wantProvider: "you", wantTopic: "general"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1143,8 +1385,11 @@ func TestSearchExplicitProvidersFanOut(t *testing.T) {
 				{URL: "https://f-only.test/y", Title: "F Only", Snippet: fullQualitySnippet},
 			}}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{Timeout: time.Second})
-		// Request order differs from registration order; registration order drives weight/order.
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "firecrawl"},
+		})
+		// Request order differs from priority order; priority order drives weight/order.
 		resp, err := agg.Search(context.Background(), search.Request{
 			Query:     "q",
 			Providers: []string{"firecrawl", "tavily"},
@@ -1229,7 +1474,10 @@ func TestSearchExplicitProvidersFanOut(t *testing.T) {
 		firecrawl := &stubProvider{name: "firecrawl", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 			return provider.SearchOutput{}, errors.New("f\tfail")
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "firecrawl"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{
 			Query:     "q",
 			Providers: []string{"tavily", "firecrawl"},
@@ -1249,191 +1497,35 @@ func TestSearchExplicitProvidersFanOut(t *testing.T) {
 	})
 }
 
-func TestSearchHybridWebAndSocial(t *testing.T) {
+func TestSearchSocialModeRejected(t *testing.T) {
 	t.Parallel()
+	var calls atomic.Int32
+	tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+		calls.Add(1)
+		return provider.SearchOutput{}, nil
+	}}
+	agg := search.NewAggregator([]provider.SearchProvider{tavily}, search.Options{Timeout: time.Second})
+	req := search.Request{Query: "q", Mode: "social"}
 
-	t.Run("merges weighted results answers and deduped citations", func(t *testing.T) {
-		t.Parallel()
-		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{
-				Results: []provider.SearchResult{
-					{URL: "https://shared.test/a", Title: "Web Shared", Snippet: fullQualitySnippet, Content: strings.Repeat("w", 60)},
-					{URL: "https://web.test/w", Title: "Web Only", Snippet: "Marine biology studies coral reef ecosystems in tropical waters."},
-				},
-				Answer: "web answer",
-				Citations: []provider.Citation{
-					{Title: "Web Cite", URL: "https://cite.test/page?utm_source=web", Snippet: "ws"},
-				},
-			}, nil
-		}}
-		xai := &stubProvider{name: "xai", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{
-				Results: []provider.SearchResult{
-					{URL: "https://shared.test/a/", Title: "Social Shared", Snippet: fullQualitySnippet},
-					{URL: "https://social.test/s", Title: "Social Only", Snippet: "Medieval architecture features stone vaults and flying buttresses."},
-				},
-				Answer: "social answer",
-				Citations: []provider.Citation{
-					{Title: "Social Cite Dup", URL: "https://cite.test/page/", Snippet: "dup"},
-					{Title: "Social Cite Unique", URL: "https://social.test/cite", Snippet: "ss"},
-				},
-			}, nil
-		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, xai}, search.Options{Timeout: time.Second})
-		resp, err := agg.Search(context.Background(), search.Request{
-			Query:      "test hybrid",
-			Sources:    provider.StringList{"web", "x"},
-			MaxResults: 10,
-		})
-		if err != nil {
-			t.Fatalf("Search() error = %v", err)
-		}
-		if resp.ProviderUsed != "hybrid" {
-			t.Fatalf("ProviderUsed = %q, want hybrid", resp.ProviderUsed)
-		}
-		if resp.RouteDebug == nil || resp.RouteDebug.Intent != "factual" || resp.RouteDebug.Strategy != "balanced" {
-			t.Fatalf("RouteDebug = %+v, want factual/balanced", resp.RouteDebug)
-		}
-		if resp.Answer != "web answer" {
-			t.Fatalf("Answer = %q, want web answer", resp.Answer)
-		}
-		if len(resp.ProviderErrors) != 0 {
-			t.Fatalf("ProviderErrors = %+v, want none", resp.ProviderErrors)
-		}
-		if len(resp.Results) != 3 {
-			t.Fatalf("results = %+v, want 3", resp.Results)
-		}
-		if resp.Results[0].Title != "Web Shared" || resp.Results[0].Corroboration != 2 ||
-			!slices.Equal(resp.Results[0].CorroboratedBy, []string{"tavily", "xai"}) {
-			t.Fatalf("shared result = %+v", resp.Results[0])
-		}
-		assertScore(t, "hybrid shared", resp.Results[0].Score, 1.70/60)
-		if resp.Results[1].Title != "Web Only" || resp.Results[2].Title != "Social Only" {
-			t.Fatalf("order = [%s %s %s], want Web Only then Social Only",
-				resp.Results[0].Title, resp.Results[1].Title, resp.Results[2].Title)
-		}
-		assertScore(t, "hybrid web only", resp.Results[1].Score, 1.0/61)
-		assertScore(t, "hybrid social only", resp.Results[2].Score, 0.7/61)
-		wantCites := []string{"Web Cite", "Social Cite Unique"}
-		gotCites := make([]string, len(resp.Citations))
-		for i := range resp.Citations {
-			gotCites[i] = resp.Citations[i].Title
-		}
-		if !slices.Equal(gotCites, wantCites) {
-			t.Fatalf("citations = %v, want %v", gotCites, wantCites)
-		}
-		tavilyQueries := tavily.Queries()
-		xaiQueries := xai.Queries()
-		if len(tavilyQueries) != 1 || len(xaiQueries) != 1 {
-			t.Fatalf("queries tavily=%d xai=%d", len(tavilyQueries), len(xaiQueries))
-		}
-		if !slices.Equal(tavilyQueries[0].Sources, []string{"web"}) || tavilyQueries[0].MaxResults != 10 {
-			t.Fatalf("tavily query = %+v", tavilyQueries[0])
-		}
-		if !slices.Equal(xaiQueries[0].Sources, []string{"x"}) || xaiQueries[0].Mode != "social" ||
-			xaiQueries[0].Intent != "status" || xaiQueries[0].Strategy != "fast" ||
-			xaiQueries[0].MaxResults != 5 {
-			t.Fatalf("xai query = %+v", xaiQueries[0])
-		}
-	})
+	resp, err := agg.Search(context.Background(), req)
+	if resp != nil {
+		t.Fatalf("Search() response = %+v, want nil", resp)
+	}
+	var unknown *search.UnknownProviderError
+	if !errors.As(err, &unknown) || unknown.Name != "social" {
+		t.Fatalf("Search() error = %v, want UnknownProviderError social", err)
+	}
 
-	t.Run("health affects web and social weights", func(t *testing.T) {
-		t.Parallel()
-		tracker := health.NewTracker()
-		for range 5 {
-			tracker.Record("tavily", false, 5000*time.Millisecond)
-		}
-		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{Results: []provider.SearchResult{
-				fullResult("https://web.test/x", "Web X"),
-			}, Answer: "web answer"}, nil
-		}}
-		xai := &stubProvider{name: "xai", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{Results: []provider.SearchResult{
-				fullResult("https://social.test/y", "Social Y"),
-			}}, nil
-		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, xai}, search.Options{
-			Timeout: time.Second,
-			Health:  tracker,
-		})
-		resp, err := agg.Search(context.Background(), search.Request{
-			Query:   "hybrid health",
-			Sources: provider.StringList{"web", "x"},
-		})
-		if err != nil {
-			t.Fatalf("Search() error = %v", err)
-		}
-		if resp.ProviderUsed != "hybrid" {
-			t.Fatalf("ProviderUsed = %q, want hybrid", resp.ProviderUsed)
-		}
-		if len(resp.Results) != 2 || resp.Results[0].URL != "https://social.test/y" || resp.Results[1].URL != "https://web.test/x" {
-			t.Fatalf("order = %+v, want social first after web health drop", resp.Results)
-		}
-		if resp.Answer != "web answer" {
-			t.Fatalf("Answer = %q, want web answer", resp.Answer)
-		}
-	})
-
-	t.Run("all legs fail error", func(t *testing.T) {
-		t.Parallel()
-		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{}, errors.New("web\nfail")
-		}}
-		xai := &stubProvider{name: "xai", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{}, errors.New("social\tfail")
-		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, xai}, search.Options{Timeout: time.Second})
-		resp, err := agg.Search(context.Background(), search.Request{
-			Query:   "q",
-			Sources: provider.StringList{"web", "x"},
-		})
-		if resp != nil {
-			t.Fatalf("response = %+v, want nil", resp)
-		}
-		var allFailed *search.AllFailedError
-		if !errors.As(err, &allFailed) {
-			t.Fatalf("error = %v, want *AllFailedError", err)
-		}
-		if len(allFailed.Errors) != 2 ||
-			allFailed.Errors[0] != (search.ProviderError{Provider: "tavily", Message: "web fail", Error: "web fail", Code: provider.ErrorCodeUnknown, DocsURL: provider.ErrorsDocsURL + "#unknown"}) ||
-			allFailed.Errors[1] != (search.ProviderError{Provider: "xai", Message: "social fail", Error: "social fail", Code: provider.ErrorCodeUnknown, DocsURL: provider.ErrorsDocsURL + "#unknown"}) {
-			t.Fatalf("errors = %+v", allFailed.Errors)
-		}
-		if strings.ContainsAny(err.Error(), "\r\n\t") {
-			t.Fatalf("error not single-line: %q", err.Error())
-		}
-	})
-
-	t.Run("partial leg failure returns surviving results and error", func(t *testing.T) {
-		t.Parallel()
-		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{}, errors.New("web down")
-		}}
-		xai := &stubProvider{name: "xai", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{Results: []provider.SearchResult{
-				fullResult("https://social.test/only", "Social Only"),
-			}}, nil
-		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, xai}, search.Options{Timeout: time.Second})
-		resp, err := agg.Search(context.Background(), search.Request{
-			Query:   "q",
-			Sources: provider.StringList{"web", "x"},
-		})
-		if err != nil {
-			t.Fatalf("Search() error = %v", err)
-		}
-		if resp.ProviderUsed != "hybrid" || len(resp.Results) != 1 || resp.Results[0].URL != "https://social.test/only" {
-			t.Fatalf("response = %+v", resp)
-		}
-		if len(resp.ProviderErrors) != 1 ||
-			resp.ProviderErrors[0] != (search.ProviderError{Provider: "tavily", Message: "web down", Error: "web down", Code: provider.ErrorCodeUnknown, DocsURL: provider.ErrorsDocsURL + "#unknown"}) {
-			t.Fatalf("ProviderErrors = %+v", resp.ProviderErrors)
-		}
-		if resp.Answer != "" {
-			t.Fatalf("Answer = %q, want empty when web leg failed", resp.Answer)
-		}
-	})
+	exp, err := agg.Explain(context.Background(), req)
+	if exp != nil {
+		t.Fatalf("Explain() = %+v, want nil", exp)
+	}
+	if !errors.As(err, &unknown) || unknown.Name != "social" {
+		t.Fatalf("Explain() error = %v, want UnknownProviderError social", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("provider calls = %d, want 0", calls.Load())
+	}
 }
 
 func TestSearchBalancedBlend(t *testing.T) {
@@ -1466,7 +1558,10 @@ func TestSearchBalancedBlend(t *testing.T) {
 				},
 			}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "firecrawl"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{
 			Query: "population of Tokyo",
 			Mode:  "docs",
@@ -1481,7 +1576,7 @@ func TestSearchBalancedBlend(t *testing.T) {
 			t.Fatalf("RouteDebug = %+v, want resource/balanced", resp.RouteDebug)
 		}
 		if resp.Answer != "tavily answer" {
-			t.Fatalf("Answer = %q, want first leg answer", resp.Answer)
+			t.Fatalf("Answer = %q, want first capable leg answer", resp.Answer)
 		}
 		if len(resp.ProviderErrors) != 0 {
 			t.Fatalf("ProviderErrors = %+v, want none", resp.ProviderErrors)
@@ -1506,8 +1601,12 @@ func TestSearchBalancedBlend(t *testing.T) {
 		for _, stub := range []*stubProvider{tavily, firecrawl} {
 			queries := stub.Queries()
 			if len(queries) != 1 || queries[0].Mode != "docs" || queries[0].Intent != "resource" ||
-				queries[0].Strategy != "balanced" || !queries[0].IncludeAnswer || queries[0].IncludeContent {
+				queries[0].Strategy != "balanced" || queries[0].IncludeContent {
 				t.Fatalf("%s query = %+v", stub.Name(), queries)
+			}
+			wantAnswer := stub.Name() == "tavily"
+			if queries[0].IncludeAnswer != wantAnswer {
+				t.Fatalf("%s query IncludeAnswer = %v, want %v", stub.Name(), queries[0].IncludeAnswer, wantAnswer)
 			}
 		}
 	})
@@ -1523,7 +1622,10 @@ func TestSearchBalancedBlend(t *testing.T) {
 		firecrawl := &stubProvider{name: "firecrawl", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 			return provider.SearchOutput{}, errors.New("fc\nfailed")
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "firecrawl"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", Mode: "docs"})
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
@@ -1551,7 +1653,10 @@ func TestSearchBalancedBlend(t *testing.T) {
 		firecrawl := &stubProvider{name: "firecrawl", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 			return provider.SearchOutput{}, errors.New("f down")
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "firecrawl"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", Mode: "docs"})
 		if resp != nil {
 			t.Fatalf("response = %+v, want nil", resp)
@@ -1597,7 +1702,10 @@ func TestSearchVerifyCorroboration(t *testing.T) {
 			Answer: "exa answer",
 		}, nil
 	}}
-	agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, exa}, search.Options{Timeout: time.Second})
+	agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, exa}, search.Options{
+		Timeout:  time.Second,
+		Priority: []string{"tavily", "firecrawl", "exa"},
+	})
 	resp, err := agg.Search(context.Background(), search.Request{Query: "React vs Vue"})
 	if err != nil {
 		t.Fatalf("Search() error = %v", err)
@@ -1721,25 +1829,6 @@ func TestSearchVerifySuppressesAnswerAcrossRoutes(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit verify hybrid web and x", func(t *testing.T) {
-		t.Parallel()
-		tavily := answering("tavily")
-		xai := answering("xai")
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, xai}, search.Options{Timeout: time.Second})
-		resp, err := agg.Search(context.Background(), search.Request{
-			Query:    "React vs Vue",
-			Strategy: "verify",
-			Sources:  provider.StringList{"web", "x"},
-		})
-		if err != nil {
-			t.Fatalf("Search() error = %v", err)
-		}
-		if resp.ProviderUsed != "hybrid" {
-			t.Fatalf("ProviderUsed = %q, want hybrid", resp.ProviderUsed)
-		}
-		assertNoAnswer(t, resp, tavily, xai)
-	})
-
 	t.Run("auto resolved verify single route", func(t *testing.T) {
 		t.Parallel()
 		tavily := answering("tavily")
@@ -1814,6 +1903,7 @@ func TestSearchDeepEnrichment(t *testing.T) {
 		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
 			Timeout:   time.Second,
 			Extractor: extractor,
+			Priority:  []string{"tavily", "firecrawl"},
 		})
 		resp, err := agg.Search(context.Background(), search.Request{
 			Query: "distributed systems trends",
@@ -1886,7 +1976,10 @@ func TestSearchDeepEnrichment(t *testing.T) {
 				fullResult("https://exa.test/b", "Exa B"),
 			}}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", Mode: "research"})
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
@@ -1903,7 +1996,7 @@ func TestSearchDeepEnrichment(t *testing.T) {
 	})
 }
 
-func TestSearchSingleFallbackAndHedge(t *testing.T) {
+func TestSearchSingleFallback(t *testing.T) {
 	t.Parallel()
 
 	t.Run("primary fails fast starts secondary", func(t *testing.T) {
@@ -1914,8 +2007,11 @@ func TestSearchSingleFallbackAndHedge(t *testing.T) {
 		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://exa.test/result", "Exa")}}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{Timeout: time.Second})
-		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
@@ -1939,8 +2035,11 @@ func TestSearchSingleFallbackAndHedge(t *testing.T) {
 			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://tavily.test/result", "Tavily")}}, nil
 		}}
 		exa := &stubProvider{name: "exa"}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{Timeout: time.Second})
-		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
@@ -1949,33 +2048,6 @@ func TestSearchSingleFallbackAndHedge(t *testing.T) {
 		}
 		if exa.Calls() != 0 {
 			t.Fatalf("secondary calls = %d, want 0", exa.Calls())
-		}
-	})
-
-	t.Run("hedge starts secondary after delay while primary hangs", func(t *testing.T) {
-		t.Parallel()
-		tavily := &stubProvider{name: "tavily", fn: func(ctx context.Context, _ provider.SearchQuery) (provider.SearchOutput, error) {
-			<-ctx.Done()
-			return provider.SearchOutput{}, ctx.Err()
-		}}
-		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://exa.test/hedged", "Exa")}}, nil
-		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{Timeout: 2 * time.Second})
-		start := time.Now()
-		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
-		elapsed := time.Since(start)
-		if err != nil {
-			t.Fatalf("Search() error = %v", err)
-		}
-		if resp.ProviderUsed != "exa" {
-			t.Fatalf("ProviderUsed = %q, want exa", resp.ProviderUsed)
-		}
-		if elapsed < 400*time.Millisecond || elapsed >= 1500*time.Millisecond {
-			t.Fatalf("elapsed = %v, want hedge after ~500ms and well before 2s primary timeout", elapsed)
-		}
-		if exa.Calls() != 1 {
-			t.Fatalf("exa calls = %d, want 1", exa.Calls())
 		}
 	})
 
@@ -1995,8 +2067,11 @@ func TestSearchSingleFallbackAndHedge(t *testing.T) {
 		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://exa.test/timeout-fallback", "Exa")}}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{Timeout: 25 * time.Millisecond})
-		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  25 * time.Millisecond,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
@@ -2006,29 +2081,6 @@ func TestSearchSingleFallbackAndHedge(t *testing.T) {
 		remaining := <-deadlineRemaining
 		if remaining <= 0 || remaining > 200*time.Millisecond {
 			t.Fatalf("attempt deadline remaining = %v, want short timeout option", remaining)
-		}
-	})
-
-	t.Run("xai never falls back", func(t *testing.T) {
-		t.Parallel()
-		xai := &stubProvider{name: "xai", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{}, errors.New("xai down")
-		}}
-		tavily := &stubProvider{name: "tavily"}
-		agg := search.NewAggregator([]provider.SearchProvider{xai, tavily}, search.Options{Timeout: time.Second})
-		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Mode: "social"})
-		if resp != nil {
-			t.Fatalf("response = %+v, want nil", resp)
-		}
-		var allFailed *search.AllFailedError
-		if !errors.As(err, &allFailed) {
-			t.Fatalf("error = %v, want *AllFailedError", err)
-		}
-		if len(allFailed.Errors) != 1 || allFailed.Errors[0].Provider != "xai" {
-			t.Fatalf("errors = %+v, want only xai", allFailed.Errors)
-		}
-		if xai.Calls() != 1 || tavily.Calls() != 0 {
-			t.Fatalf("calls xai=%d tavily=%d, want xai=1 tavily=0", xai.Calls(), tavily.Calls())
 		}
 	})
 
@@ -2042,8 +2094,11 @@ func TestSearchSingleFallbackAndHedge(t *testing.T) {
 			<-ctx.Done()
 			return provider.SearchOutput{}, ctx.Err()
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{Timeout: 30 * time.Millisecond})
-		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  30 * time.Millisecond,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if resp != nil {
 			t.Fatalf("response = %+v, want nil", resp)
 		}
@@ -2120,7 +2175,10 @@ func TestSearchHealthTrackerAndWeights(t *testing.T) {
 		run := func(degradeTavily bool) []string {
 			tracker := health.NewTracker()
 			if degradeTavily {
-				for range 5 {
+				for range 2 {
+					tracker.Record("tavily", true, 100*time.Millisecond)
+				}
+				for range 3 {
 					tracker.Record("tavily", false, 5000*time.Millisecond)
 				}
 			}
@@ -2135,8 +2193,9 @@ func TestSearchHealthTrackerAndWeights(t *testing.T) {
 				}}}, nil
 			}}
 			agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
-				Timeout: time.Second,
-				Health:  tracker,
+				Timeout:  time.Second,
+				Health:   tracker,
+				Priority: []string{"tavily", "firecrawl"},
 			})
 			resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", Mode: "docs"})
 			if err != nil {
@@ -2186,7 +2245,7 @@ func TestSearchFallbackDegradedPicksHighestScore(t *testing.T) {
 		Timeout: time.Second,
 		Health:  tracker,
 	})
-	resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+	resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 	if err != nil {
 		t.Fatalf("Search() error = %v", err)
 	}
@@ -2296,7 +2355,7 @@ func TestSearchCacheAndForceFresh(t *testing.T) {
 	})
 }
 
-func TestSearchCacheClearsStaleProviderRetryHints(t *testing.T) {
+func TestSearchPartialFailureNotCached(t *testing.T) {
 	t.Parallel()
 	var calls atomic.Int32
 	tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
@@ -2319,6 +2378,7 @@ func TestSearchCacheClearsStaleProviderRetryHints(t *testing.T) {
 		Timeout:       time.Second,
 		CacheTTL:      time.Minute,
 		CacheCapacity: 16,
+		Priority:      []string{"tavily", "firecrawl"},
 	})
 	req := search.Request{Query: "cache partial", Providers: []string{"tavily", "firecrawl"}}
 
@@ -2335,20 +2395,18 @@ func TestSearchCacheClearsStaleProviderRetryHints(t *testing.T) {
 		t.Fatalf("fresh ProviderError = %+v, want retryable firecrawl 429 with RetryAfterSeconds 30", pe)
 	}
 
-	cached, err := agg.Search(context.Background(), req)
+	again, err := agg.Search(context.Background(), req)
 	if err != nil {
-		t.Fatalf("cached Search() error = %v", err)
+		t.Fatalf("second Search() error = %v", err)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("calls = %d, want 2 (one per provider, second call served from cache)", calls.Load())
+	if calls.Load() != 4 {
+		t.Fatalf("calls = %d, want 4 (partial-failure responses must not be cached)", calls.Load())
 	}
-	if len(cached.ProviderErrors) != 1 {
-		t.Fatalf("cached ProviderErrors = %+v, want 1", cached.ProviderErrors)
+	if len(again.ProviderErrors) != 1 {
+		t.Fatalf("second ProviderErrors = %+v, want 1", again.ProviderErrors)
 	}
-	if pe := cached.ProviderErrors[0]; pe.Provider != "firecrawl" || pe.Code != provider.ErrorCodeRateLimited ||
-		pe.StatusCode != http.StatusTooManyRequests || pe.Retryable || pe.RetryAfterSeconds != 0 ||
-		pe.DocsURL != provider.ErrorsDocsURL+"#rate_limited" {
-		t.Fatalf("cached ProviderError = %+v, want stale RetryAfterSeconds/Retryable cleared", pe)
+	if pe := again.ProviderErrors[0]; !pe.Retryable || pe.RetryAfterSeconds != 30 {
+		t.Fatalf("second ProviderError = %+v, want fresh retry hints preserved", pe)
 	}
 
 	freshAgain, err := agg.Search(context.Background(), search.Request{
@@ -2359,8 +2417,8 @@ func TestSearchCacheClearsStaleProviderRetryHints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("force fresh Search() error = %v", err)
 	}
-	if calls.Load() != 4 {
-		t.Fatalf("calls after force fresh = %d, want 4", calls.Load())
+	if calls.Load() != 6 {
+		t.Fatalf("calls after force fresh = %d, want 6", calls.Load())
 	}
 	if pe := freshAgain.ProviderErrors[0]; !pe.Retryable || pe.RetryAfterSeconds != 30 {
 		t.Fatalf("force fresh ProviderError = %+v, want original retry hints preserved", pe)
@@ -2416,7 +2474,9 @@ func TestSearchSingleflightCoalesces(t *testing.T) {
 			followerOut[i] = outcome{resp, err}
 		}(i)
 	}
-	waitForSearchSingleflightWaiters(t, "TestSearchSingleflightCoalesces", followers)
+	// The leader's caller goroutine also waits on the singleflight channel, so
+	// wait for it plus every follower before releasing the provider.
+	waitForSearchSingleflightWaiters(t, "TestSearchSingleflightCoalesces", followers+1)
 	releaseFn()
 
 	leader := <-leaderDone
@@ -2496,27 +2556,28 @@ func TestSearchStrategyMaxFansOutAllSearchProviders(t *testing.T) {
 			Answer:  "firecrawl answer",
 		}, nil
 	}}
-	xai := &stubProvider{name: "xai", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+	you := &stubProvider{name: "you", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 		return provider.SearchOutput{
-			Results: []provider.SearchResult{{URL: "https://x.test/c", Title: "Xai", Snippet: "Medieval architecture features stone vaults and flying buttresses."}},
-			Answer:  "xai answer",
+			Results: []provider.SearchResult{{URL: "https://you.test/c", Title: "You", Snippet: "Medieval architecture features stone vaults and flying buttresses."}},
+			Answer:  "you answer",
 		}, nil
 	}}
-	agg := search.NewAggregator([]provider.SearchProvider{tavily, limited, firecrawl, xai}, search.Options{
-		Timeout: time.Second,
-		Health:  tracker,
+	agg := search.NewAggregator([]provider.SearchProvider{tavily, limited, firecrawl, you}, search.Options{
+		Timeout:  time.Second,
+		Health:   tracker,
+		Priority: []string{"tavily", "firecrawl", "you"},
 	})
 	resp, err := agg.Search(context.Background(), search.Request{
 		Query:          "latest AI news",
-		Mode:           "social",
+		Mode:           "news",
 		Strategy:       "maximum",
 		IncludeDomains: provider.StringList{"include.test"},
 	})
 	if err != nil {
 		t.Fatalf("Search() error = %v", err)
 	}
-	if resp.ProviderUsed != "max(tavily+firecrawl+xai)" {
-		t.Fatalf("ProviderUsed = %q, want max(tavily+firecrawl+xai)", resp.ProviderUsed)
+	if resp.ProviderUsed != "max(tavily+firecrawl+you)" {
+		t.Fatalf("ProviderUsed = %q, want max(tavily+firecrawl+you)", resp.ProviderUsed)
 	}
 	if resp.RouteDebug == nil || resp.RouteDebug.Intent != "news" || resp.RouteDebug.Strategy != "max" ||
 		!strings.Contains(resp.RouteDebug.Reason, "Maximum") {
@@ -2528,21 +2589,21 @@ func TestSearchStrategyMaxFansOutAllSearchProviders(t *testing.T) {
 	if limitedCalls.Load() != 0 {
 		t.Fatalf("limited provider calls = %d, want 0 for non-search provider", limitedCalls.Load())
 	}
-	for _, stub := range []*stubProvider{tavily, firecrawl, xai} {
+	for _, stub := range []*stubProvider{tavily, firecrawl, you} {
 		if stub.Calls() != 1 {
 			t.Fatalf("%s calls = %d, want 1", stub.Name(), stub.Calls())
 		}
 		q := stub.Queries()[0]
-		if q.Query != "latest AI news" || q.Mode != "social" || q.Intent != "news" ||
+		if q.Query != "latest AI news" || q.Mode != "news" || q.Intent != "news" ||
 			q.Strategy != "max" || q.MaxResults != search.DefaultMaxResults {
 			t.Fatalf("%s query basics = %+v", stub.Name(), q)
 		}
-		if !q.IncludeContent || !q.IncludeAnswer {
-			t.Fatalf("%s IncludeContent=%v IncludeAnswer=%v, want true true", stub.Name(), q.IncludeContent, q.IncludeAnswer)
+		wantAnswer := stub.Name() == "tavily"
+		if !q.IncludeContent || q.IncludeAnswer != wantAnswer {
+			t.Fatalf("%s IncludeContent=%v IncludeAnswer=%v, want true %v", stub.Name(), q.IncludeContent, q.IncludeAnswer, wantAnswer)
 		}
-		if !slices.Equal(q.Sources, []string{"web"}) ||
-			!slices.Equal(q.IncludeDomains, []string{"include.test"}) {
-			t.Fatalf("%s sources/domains = %v/%v", stub.Name(), q.Sources, q.IncludeDomains)
+		if !slices.Equal(q.IncludeDomains, []string{"include.test"}) {
+			t.Fatalf("%s domains = %v", stub.Name(), q.IncludeDomains)
 		}
 		if q.TavilyTopic != "news" || !slices.Equal(q.FirecrawlSources, []string{"news"}) ||
 			len(q.FirecrawlCategories) != 0 {
@@ -2552,7 +2613,7 @@ func TestSearchStrategyMaxFansOutAllSearchProviders(t *testing.T) {
 	if len(resp.Results) != 3 {
 		t.Fatalf("results = %+v, want 3", resp.Results)
 	}
-	wantOrder := []string{"https://f.test/b", "https://x.test/c", "https://t.test/a"}
+	wantOrder := []string{"https://f.test/b", "https://you.test/c", "https://t.test/a"}
 	if got := resultURLs(resp.Results); !slices.Equal(got, wantOrder) {
 		t.Fatalf("result order = %v, want %v", got, wantOrder)
 	}
@@ -2617,26 +2678,23 @@ func TestSearchStrategyMaxPropagatesRequestFields(t *testing.T) {
 	stub := &stubProvider{name: "tavily"}
 	agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{Timeout: time.Second})
 	_, err := agg.Search(context.Background(), search.Request{
-		Query:            "  spaced query  ",
-		Mode:             "docs",
-		Intent:           "comparison",
-		Strategy:         "maximum",
-		Sources:          provider.StringList{"web", "docs"},
-		MaxResults:       7,
-		IncludeDomains:   provider.StringList{"include.test"},
-		ExcludeDomains:   provider.StringList{"exclude.test"},
-		AllowedXHandles:  provider.StringList{"@allowed"},
-		ExcludedXHandles: provider.StringList{"@excluded"},
-		FromDate:         "2025-01-01",
-		ToDate:           "2025-12-31",
-		TimeRange:        "week",
-		Country:          "US",
-		ExactMatch:       true,
-		SearchDepth:      "advanced",
-		IncludeContent:   false,
-		IncludeAnswer:    new(false),
-		ResponseFormat:   "json",
-		ForceFresh:       true,
+		Query:          "  spaced query  ",
+		Mode:           "docs",
+		Intent:         "comparison",
+		Strategy:       "maximum",
+		MaxResults:     7,
+		IncludeDomains: provider.StringList{"include.test"},
+		ExcludeDomains: provider.StringList{"exclude.test"},
+		FromDate:       "2025-01-01",
+		ToDate:         "2025-12-31",
+		TimeRange:      "week",
+		Country:        "US",
+		ExactMatch:     true,
+		SearchDepth:    "advanced",
+		IncludeContent: false,
+		IncludeAnswer:  new(false),
+		ResponseFormat: "json",
+		ForceFresh:     true,
 	})
 	if err != nil {
 		t.Fatalf("Search() error = %v", err)
@@ -2646,13 +2704,8 @@ func TestSearchStrategyMaxPropagatesRequestFields(t *testing.T) {
 		q.Intent != "comparison" || q.Strategy != "max" {
 		t.Fatalf("query basics = %+v", q)
 	}
-	if !slices.Equal(q.Sources, []string{"docs", "web"}) {
-		t.Fatalf("Sources = %v, want [docs web]", q.Sources)
-	}
 	if !slices.Equal(q.IncludeDomains, []string{"include.test"}) ||
-		!slices.Equal(q.ExcludeDomains, []string{"exclude.test"}) ||
-		!slices.Equal(q.AllowedXHandles, []string{"@allowed"}) ||
-		!slices.Equal(q.ExcludedXHandles, []string{"@excluded"}) {
+		!slices.Equal(q.ExcludeDomains, []string{"exclude.test"}) {
 		t.Fatalf("filters = %+v", q)
 	}
 	if q.FromDate != "2025-01-01" || q.ToDate != "2025-12-31" || q.TimeRange != "week" ||
@@ -2677,7 +2730,10 @@ func TestSearchStrategyMaxProviderSelection(t *testing.T) {
 		tavily := &stubProvider{name: "tavily"}
 		firecrawl := &stubProvider{name: "firecrawl"}
 		exa := &stubProvider{name: "exa"}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, exa}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "firecrawl", "exa"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{
 			Query:     "q",
 			Strategy:  "max",
@@ -2701,7 +2757,10 @@ func TestSearchStrategyMaxProviderSelection(t *testing.T) {
 		tavily := &stubProvider{name: "tavily"}
 		firecrawl := &stubProvider{name: "firecrawl"}
 		exa := &stubProvider{name: "exa"}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, exa}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "firecrawl", "exa"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{
 			Query:    "q",
 			Strategy: "max",
@@ -2818,7 +2877,10 @@ func TestSearchStrategyMaxCorroborationAndLimit(t *testing.T) {
 			{URL: "https://f-uniq.test/c", Title: "Firecrawl Unique", Snippet: "Medieval architecture features stone vaults and flying buttresses."},
 		}}, nil
 	}}
-	agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl}, search.Options{Timeout: time.Second})
+	agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl}, search.Options{
+		Timeout:  time.Second,
+		Priority: []string{"tavily", "exa", "firecrawl"},
+	})
 	resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "max"})
 	if err != nil {
 		t.Fatalf("Search() error = %v", err)
@@ -2884,7 +2946,10 @@ func TestSearchStrategyMaxAnswerHandling(t *testing.T) {
 				Answer:  "firecrawl answer",
 			}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa", "firecrawl"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "max"})
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
@@ -2900,8 +2965,10 @@ func TestSearchStrategyMaxAnswerHandling(t *testing.T) {
 			t.Fatalf("results = %+v, want 2", resp.Results)
 		}
 		for _, stub := range []*stubProvider{exa, firecrawl} {
-			if queries := stub.Queries(); len(queries) != 1 || !queries[0].IncludeAnswer {
-				t.Fatalf("%s queries = %+v, want IncludeAnswer true", stub.Name(), queries)
+			queries := stub.Queries()
+			wantAnswer := stub.Name() == "exa"
+			if len(queries) != 1 || queries[0].IncludeAnswer != wantAnswer {
+				t.Fatalf("%s queries = %+v, want IncludeAnswer %v", stub.Name(), queries, wantAnswer)
 			}
 		}
 	})
@@ -2992,7 +3059,10 @@ func TestSearchStrategyMaxCitationsAndScrape(t *testing.T) {
 				{Title: "Dup B", URL: "https://cite.test/b/", Snippet: "dup"},
 			}}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa", "firecrawl"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "max"})
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
@@ -3104,7 +3174,10 @@ func TestSearchStrategyMaxAllFailAndOuterContext(t *testing.T) {
 		firecrawl := &stubProvider{name: "firecrawl", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 			return provider.SearchOutput{}, errors.New("f fail")
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl}, search.Options{Timeout: time.Second})
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa", "firecrawl"},
+		})
 		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "max"})
 		if resp != nil {
 			t.Fatalf("response = %+v, want nil", resp)
@@ -3204,7 +3277,6 @@ func TestSearchProviderWeights(t *testing.T) {
 		"beta":      "Marine biology studies coral reef ecosystems in tropical waters.",
 		"tavily":    "Medieval architecture features stone vaults and flying buttresses.",
 		"firecrawl": "Ancient Roman aqueducts transported water across long distances.",
-		"xai":       "Renaissance painters developed perspective techniques in Florence.",
 		"exa":       "Quantum computing experiments explore error correction techniques.",
 	}
 	newStub := func(name, url string) *stubProvider {
@@ -3246,8 +3318,9 @@ func TestSearchProviderWeights(t *testing.T) {
 			tavily := newStub("tavily", "https://tavily.test/only")
 			firecrawl := newStub("firecrawl", "https://firecrawl.test/only")
 			agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
-				Timeout: time.Second,
-				Weights: weights,
+				Timeout:  time.Second,
+				Weights:  weights,
+				Priority: []string{"tavily", "firecrawl"},
 			})
 			resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", Mode: "docs"})
 			if err != nil {
@@ -3266,35 +3339,6 @@ func TestSearchProviderWeights(t *testing.T) {
 			map[string]float64{"https://tavily.test/only": 1.0 / 60, "https://firecrawl.test/only": 1.4 / 60})
 	})
 
-	t.Run("hybrid multiplies base weights", func(t *testing.T) {
-		t.Parallel()
-		run := func(weights map[string]float64) *search.Response {
-			tavily := newStub("tavily", "https://web.test/only")
-			xai := newStub("xai", "https://social.test/only")
-			agg := search.NewAggregator([]provider.SearchProvider{tavily, xai}, search.Options{
-				Timeout: time.Second,
-				Weights: weights,
-			})
-			resp, err := agg.Search(context.Background(), search.Request{
-				Query:   "q",
-				Sources: provider.StringList{"web", "x"},
-			})
-			if err != nil {
-				t.Fatalf("Search() error = %v", err)
-			}
-			if resp.ProviderUsed != "hybrid" {
-				t.Fatalf("ProviderUsed = %q, want hybrid", resp.ProviderUsed)
-			}
-			return resp
-		}
-		check(t, run(nil),
-			[]string{"https://web.test/only", "https://social.test/only"},
-			map[string]float64{"https://web.test/only": 1.0 / 60, "https://social.test/only": 0.7 / 60})
-		check(t, run(map[string]float64{"xai": 2}),
-			[]string{"https://social.test/only", "https://web.test/only"},
-			map[string]float64{"https://web.test/only": 1.0 / 60, "https://social.test/only": 1.4 / 60})
-	})
-
 	t.Run("max multiplies base weights", func(t *testing.T) {
 		t.Parallel()
 		run := func(weights map[string]float64) *search.Response {
@@ -3302,8 +3346,9 @@ func TestSearchProviderWeights(t *testing.T) {
 			exa := newStub("exa", "https://exa.test/only")
 			firecrawl := newStub("firecrawl", "https://firecrawl.test/only")
 			agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl}, search.Options{
-				Timeout: time.Second,
-				Weights: weights,
+				Timeout:  time.Second,
+				Weights:  weights,
+				Priority: []string{"tavily", "exa", "firecrawl"},
 			})
 			resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "max"})
 			if err != nil {
@@ -3514,29 +3559,29 @@ func TestSearchExplainSingleRoute(t *testing.T) {
 		tavily := &stubProvider{name: "tavily"}
 		exa := &stubProvider{name: "exa"}
 		firecrawl := &stubProvider{name: "firecrawl"}
-		brave := &stubProvider{name: "brave"}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl, brave}, search.Options{Timeout: time.Second})
-		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo"})
+		you := &stubProvider{name: "you"}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa, firecrawl, you}, search.Options{Timeout: time.Second})
+		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if err != nil {
 			t.Fatalf("Explain() error = %v", err)
 		}
 		if exp.Query != "population of Tokyo" || exp.Intent != "factual" || exp.Strategy != "fast" ||
-			exp.Provider != "tavily" || exp.Reason != "AI answer" {
+			exp.Provider != "exa" || exp.Reason != "Benchmark priority provider" {
 			t.Fatalf("explanation = %+v", exp)
 		}
-		if !slices.Equal(exp.Sources, []string{"web"}) || exp.IncludeContent {
-			t.Fatalf("sources/includeContent = %v/%v", exp.Sources, exp.IncludeContent)
+		if exp.IncludeContent {
+			t.Fatalf("IncludeContent = %v, want false", exp.IncludeContent)
 		}
 		if len(exp.BlendProviders) != 0 {
 			t.Fatalf("BlendProviders = %v, want nil", exp.BlendProviders)
 		}
-		if !slices.Equal(exp.FallbackChain, []string{"tavily", "exa", "firecrawl", "brave"}) {
-			t.Fatalf("FallbackChain = %v, want [tavily exa firecrawl brave]", exp.FallbackChain)
+		if !slices.Equal(exp.FallbackChain, []string{"exa", "firecrawl", "tavily", "you"}) {
+			t.Fatalf("FallbackChain = %v, want [exa firecrawl tavily you]", exp.FallbackChain)
 		}
 		if len(exp.Providers) != 4 {
 			t.Fatalf("Providers = %+v, want 4 entries", exp.Providers)
 		}
-		wantNames := []string{"tavily", "exa", "firecrawl", "brave"}
+		wantNames := []string{"exa", "firecrawl", "tavily", "you"}
 		for i, name := range wantNames {
 			entry := exp.Providers[i]
 			if entry.Name != name || !entry.Search || entry.Extract || !entry.Healthy ||
@@ -3545,7 +3590,7 @@ func TestSearchExplainSingleRoute(t *testing.T) {
 				t.Fatalf("provider entry[%d] = %+v, want default explanation", i, entry)
 			}
 		}
-		for _, stub := range []*stubProvider{tavily, exa, firecrawl, brave} {
+		for _, stub := range []*stubProvider{tavily, exa, firecrawl, you} {
 			if stub.Calls() != 0 {
 				t.Fatalf("%s calls = %d, want 0", stub.Name(), stub.Calls())
 			}
@@ -3568,8 +3613,8 @@ func TestSearchExplainSingleRoute(t *testing.T) {
 			exp.Intent != "factual" || exp.Strategy != "fast" || !exp.IncludeContent {
 			t.Fatalf("explanation = %+v", exp)
 		}
-		if !slices.Equal(exp.Sources, []string{"web"}) || !slices.Equal(exp.FallbackChain, []string{"tavily"}) {
-			t.Fatalf("sources/fallback = %v/%v", exp.Sources, exp.FallbackChain)
+		if !slices.Equal(exp.FallbackChain, []string{"tavily"}) {
+			t.Fatalf("fallback = %v, want [tavily]", exp.FallbackChain)
 		}
 		if stub.Calls() != 0 {
 			t.Fatalf("provider calls = %d, want 0", stub.Calls())
@@ -3599,7 +3644,7 @@ func TestSearchExplainSingleRoute(t *testing.T) {
 			{name: "tavily"},
 			{name: "exa"},
 			{name: "firecrawl"},
-			{name: "brave"},
+			{name: "you"},
 		}
 		provs := make([]provider.SearchProvider, len(stubs))
 		for i, stub := range stubs {
@@ -3613,8 +3658,8 @@ func TestSearchExplainSingleRoute(t *testing.T) {
 		if exp.Provider != "exa" {
 			t.Fatalf("Provider = %q, want exa", exp.Provider)
 		}
-		if !slices.Equal(exp.FallbackChain, []string{"exa", "firecrawl", "tavily", "brave"}) {
-			t.Fatalf("FallbackChain = %v, want [exa firecrawl tavily brave]", exp.FallbackChain)
+		if !slices.Equal(exp.FallbackChain, []string{"exa", "firecrawl", "tavily", "you"}) {
+			t.Fatalf("FallbackChain = %v, want [exa firecrawl tavily you]", exp.FallbackChain)
 		}
 	})
 }
@@ -3632,13 +3677,12 @@ func TestSearchExplainBlendAndMaxRoutes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Explain() error = %v", err)
 		}
-		if exp.Intent != "resource" || exp.Strategy != "balanced" || exp.Provider != "tavily" ||
-			exp.Reason != "Blended tavily+firecrawl" || exp.IncludeContent {
+		if exp.Intent != "resource" || exp.Strategy != "balanced" || exp.Provider != "firecrawl" ||
+			exp.Reason != "Blended firecrawl+tavily" || exp.IncludeContent {
 			t.Fatalf("explanation = %+v", exp)
 		}
-		if !slices.Equal(exp.BlendProviders, []string{"tavily", "firecrawl"}) ||
-			!slices.Equal(exp.Sources, []string{"web"}) {
-			t.Fatalf("blend/sources = %v/%v", exp.BlendProviders, exp.Sources)
+		if !slices.Equal(exp.BlendProviders, []string{"firecrawl", "tavily"}) {
+			t.Fatalf("BlendProviders = %v, want [firecrawl tavily]", exp.BlendProviders)
 		}
 		if len(exp.FallbackChain) != 0 {
 			t.Fatalf("FallbackChain = %v, want nil", exp.FallbackChain)
@@ -3656,12 +3700,12 @@ func TestSearchExplainBlendAndMaxRoutes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Explain() error = %v", err)
 		}
-		if exp.Intent != "comparison" || exp.Strategy != "verify" || exp.Provider != "tavily" ||
-			exp.Reason != "Verify tavily+firecrawl+exa — corroboration counts attached" {
+		if exp.Intent != "comparison" || exp.Strategy != "verify" || exp.Provider != "exa" ||
+			exp.Reason != "Verify exa+firecrawl+tavily — corroboration counts attached" {
 			t.Fatalf("explanation = %+v", exp)
 		}
-		if !slices.Equal(exp.BlendProviders, []string{"tavily", "firecrawl", "exa"}) {
-			t.Fatalf("BlendProviders = %v, want [tavily firecrawl exa]", exp.BlendProviders)
+		if !slices.Equal(exp.BlendProviders, []string{"exa", "firecrawl", "tavily"}) {
+			t.Fatalf("BlendProviders = %v, want [exa firecrawl tavily]", exp.BlendProviders)
 		}
 	})
 
@@ -3676,11 +3720,11 @@ func TestSearchExplainBlendAndMaxRoutes(t *testing.T) {
 			t.Fatalf("Explain() error = %v", err)
 		}
 		if exp.Intent != "exploratory" || exp.Strategy != "deep" || exp.Provider != "firecrawl" ||
-			!exp.IncludeContent || exp.Reason != "Deep tavily+firecrawl + content scrape" {
+			!exp.IncludeContent || exp.Reason != "Deep firecrawl+tavily + content scrape" {
 			t.Fatalf("explanation = %+v", exp)
 		}
-		if !slices.Equal(exp.BlendProviders, []string{"tavily", "firecrawl"}) {
-			t.Fatalf("BlendProviders = %v, want [tavily firecrawl]", exp.BlendProviders)
+		if !slices.Equal(exp.BlendProviders, []string{"firecrawl", "tavily"}) {
+			t.Fatalf("BlendProviders = %v, want [firecrawl tavily]", exp.BlendProviders)
 		}
 	})
 
@@ -3696,37 +3740,11 @@ func TestSearchExplainBlendAndMaxRoutes(t *testing.T) {
 			t.Fatalf("Explain() error = %v", err)
 		}
 		if exp.Intent != "exploratory" || exp.Strategy != "deep" || exp.Provider != "firecrawl" ||
-			!exp.IncludeContent || exp.Reason != "Deep tavily+exa + content scrape" {
+			!exp.IncludeContent || exp.Reason != "Deep exa+firecrawl + content scrape" {
 			t.Fatalf("explanation = %+v", exp)
 		}
-		if !slices.Equal(exp.BlendProviders, []string{"tavily", "exa"}) {
-			t.Fatalf("BlendProviders = %v, want [tavily exa]", exp.BlendProviders)
-		}
-	})
-
-	t.Run("hybrid web and social", func(t *testing.T) {
-		t.Parallel()
-		agg := search.NewAggregator([]provider.SearchProvider{
-			&stubProvider{name: "tavily"},
-			&stubProvider{name: "xai"},
-		}, search.Options{Timeout: time.Second})
-		exp, err := agg.Explain(context.Background(), search.Request{
-			Query:   "q",
-			Sources: provider.StringList{"x", "web"},
-		})
-		if err != nil {
-			t.Fatalf("Explain() error = %v", err)
-		}
-		if exp.Provider != "hybrid" || exp.Reason != "Request both web and X results" ||
-			exp.Intent != "factual" || exp.Strategy != "balanced" || exp.IncludeContent {
-			t.Fatalf("explanation = %+v", exp)
-		}
-		if !slices.Equal(exp.Sources, []string{"web", "x"}) ||
-			len(exp.BlendProviders) != 0 || len(exp.FallbackChain) != 0 {
-			t.Fatalf("sources/blend/fallback = %v/%v/%v", exp.Sources, exp.BlendProviders, exp.FallbackChain)
-		}
-		if len(exp.Providers) != 2 {
-			t.Fatalf("Providers = %+v, want 2", exp.Providers)
+		if !slices.Equal(exp.BlendProviders, []string{"exa", "firecrawl"}) {
+			t.Fatalf("BlendProviders = %v, want [exa firecrawl]", exp.BlendProviders)
 		}
 	})
 
@@ -3744,12 +3762,12 @@ func TestSearchExplainBlendAndMaxRoutes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Explain() error = %v", err)
 		}
-		if exp.Provider != "blended(tavily+exa)" || exp.Reason != "Explicit providers" ||
+		if exp.Provider != "blended(exa+tavily)" || exp.Reason != "Explicit providers" ||
 			exp.Intent != "factual" || exp.Strategy != "fast" || exp.IncludeContent {
 			t.Fatalf("explanation = %+v", exp)
 		}
-		if !slices.Equal(exp.BlendProviders, []string{"tavily", "exa"}) {
-			t.Fatalf("BlendProviders = %v, want [tavily exa]", exp.BlendProviders)
+		if !slices.Equal(exp.BlendProviders, []string{"exa", "tavily"}) {
+			t.Fatalf("BlendProviders = %v, want [exa tavily]", exp.BlendProviders)
 		}
 		if len(exp.Providers) != 3 {
 			t.Fatalf("Providers = %+v, want 3 entries", exp.Providers)
@@ -3781,7 +3799,7 @@ func TestSearchExplainBlendAndMaxRoutes(t *testing.T) {
 			exp.Reason != "Maximum: all providers + corroboration + content scrape" || !exp.IncludeContent {
 			t.Fatalf("explanation = %+v", exp)
 		}
-		if !slices.Equal(exp.BlendProviders, []string{"tavily", "exa", "firecrawl"}) {
+		if !slices.Equal(exp.BlendProviders, []string{"exa", "firecrawl", "tavily"}) {
 			t.Fatalf("BlendProviders = %v, want all search providers", exp.BlendProviders)
 		}
 		if len(exp.Providers) != 4 {
@@ -3805,8 +3823,8 @@ func TestSearchExplainBlendAndMaxRoutes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("subset Explain() error = %v", err)
 		}
-		if !slices.Equal(subset.BlendProviders, []string{"tavily", "exa"}) {
-			t.Fatalf("subset BlendProviders = %v, want [tavily exa]", subset.BlendProviders)
+		if !slices.Equal(subset.BlendProviders, []string{"exa", "tavily"}) {
+			t.Fatalf("subset BlendProviders = %v, want [exa tavily]", subset.BlendProviders)
 		}
 		if !findProviderExplanation(t, subset.Providers, "tavily").Eligible ||
 			!findProviderExplanation(t, subset.Providers, "exa").Eligible ||
@@ -3923,20 +3941,20 @@ func TestSearchProviderPriorityOrdering(t *testing.T) {
 			{name: "tavily"},
 			{name: "firecrawl"},
 			{name: "exa"},
-			{name: "brave"},
+			{name: "you"},
 		}
 		agg := search.NewAggregator([]provider.SearchProvider{stubs[0], stubs[1], stubs[2], stubs[3]}, search.Options{
 			Timeout:  time.Second,
-			Priority: []string{"brave", "exa"},
+			Priority: []string{"you", "exa"},
 		})
-		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo"})
+		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if err != nil {
 			t.Fatalf("Explain() error = %v", err)
 		}
-		if exp.Provider != "brave" || exp.Reason != "Benchmark priority provider" {
-			t.Fatalf("explanation = %+v, want brave benchmark priority route", exp)
+		if exp.Provider != "you" || exp.Reason != "Benchmark priority provider" {
+			t.Fatalf("explanation = %+v, want you benchmark priority route", exp)
 		}
-		wantNames := []string{"brave", "exa", "tavily", "firecrawl"}
+		wantNames := []string{"you", "exa", "tavily", "firecrawl"}
 		if len(exp.Providers) != len(wantNames) {
 			t.Fatalf("Providers = %+v, want %d entries", exp.Providers, len(wantNames))
 		}
@@ -3965,40 +3983,40 @@ func TestSearchProviderPriorityOrdering(t *testing.T) {
 		}}
 		firecrawl := &stubProvider{name: "firecrawl"}
 		exa := &stubProvider{name: "exa"}
-		brave := &stubProvider{name: "brave", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+		you := &stubProvider{name: "you", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 			return provider.SearchOutput{Results: []provider.SearchResult{{
-				URL: "https://brave.test/x", Title: "Brave",
+				URL: "https://you.test/x", Title: "You",
 				Snippet: "Distributed consensus protocols coordinate replicated state across servers safely.",
 			}}}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, exa, brave}, search.Options{
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, exa, you}, search.Options{
 			Timeout:  time.Second,
-			Priority: []string{"brave", "exa"},
+			Priority: []string{"you", "exa"},
 		})
-		req := search.Request{Query: "q", Providers: []string{"tavily", "brave"}}
+		req := search.Request{Query: "q", Providers: []string{"tavily", "you"}}
 		exp, err := agg.Explain(context.Background(), req)
 		if err != nil {
 			t.Fatalf("Explain() error = %v", err)
 		}
-		if exp.Provider != "blended(brave+tavily)" || exp.Reason != "Explicit providers" ||
-			!slices.Equal(exp.BlendProviders, []string{"brave", "tavily"}) {
-			t.Fatalf("explanation = %+v, want blended(brave+tavily)", exp)
+		if exp.Provider != "blended(you+tavily)" || exp.Reason != "Explicit providers" ||
+			!slices.Equal(exp.BlendProviders, []string{"you", "tavily"}) {
+			t.Fatalf("explanation = %+v, want blended(you+tavily)", exp)
 		}
 		resp, err := agg.Search(context.Background(), req)
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
-		if resp.ProviderUsed != "blended(brave+tavily)" {
-			t.Fatalf("ProviderUsed = %q, want blended(brave+tavily)", resp.ProviderUsed)
+		if resp.ProviderUsed != "blended(you+tavily)" {
+			t.Fatalf("ProviderUsed = %q, want blended(you+tavily)", resp.ProviderUsed)
 		}
-		if got := resultURLs(resp.Results); !slices.Equal(got, []string{"https://brave.test/x", "https://tavily.test/x"}) {
-			t.Fatalf("result order = %v, want brave then tavily", got)
+		if got := resultURLs(resp.Results); !slices.Equal(got, []string{"https://you.test/x", "https://tavily.test/x"}) {
+			t.Fatalf("result order = %v, want you then tavily", got)
 		}
-		assertScore(t, "brave explicit", resp.Results[0].Score, 1.0/60)
+		assertScore(t, "you explicit", resp.Results[0].Score, 1.0/60)
 		assertScore(t, "tavily explicit", resp.Results[1].Score, 0.7/60)
-		if brave.Calls() != 1 || tavily.Calls() != 1 || firecrawl.Calls() != 0 || exa.Calls() != 0 {
-			t.Fatalf("calls brave=%d tavily=%d firecrawl=%d exa=%d, want 1/1/0/0",
-				brave.Calls(), tavily.Calls(), firecrawl.Calls(), exa.Calls())
+		if you.Calls() != 1 || tavily.Calls() != 1 || firecrawl.Calls() != 0 || exa.Calls() != 0 {
+			t.Fatalf("calls you=%d tavily=%d firecrawl=%d exa=%d, want 1/1/0/0",
+				you.Calls(), tavily.Calls(), firecrawl.Calls(), exa.Calls())
 		}
 	})
 
@@ -4008,13 +4026,13 @@ func TestSearchProviderPriorityOrdering(t *testing.T) {
 			{name: "tavily"},
 			{name: "firecrawl"},
 			{name: "exa"},
-			{name: "brave"},
+			{name: "you"},
 		}
 		agg := search.NewAggregator([]provider.SearchProvider{stubs[0], stubs[1], stubs[2], stubs[3]}, search.Options{
 			Timeout:  time.Second,
-			Priority: []string{"brave", "exa"},
+			Priority: []string{"you", "exa"},
 		})
-		wantNames := []string{"brave", "exa", "tavily", "firecrawl"}
+		wantNames := []string{"you", "exa", "tavily", "firecrawl"}
 		exp, err := agg.Explain(context.Background(), search.Request{Query: "q", Strategy: "max"})
 		if err != nil {
 			t.Fatalf("Explain() error = %v", err)
@@ -4031,8 +4049,8 @@ func TestSearchProviderPriorityOrdering(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
-		if resp.ProviderUsed != "max(brave+exa+tavily+firecrawl)" {
-			t.Fatalf("ProviderUsed = %q, want max(brave+exa+tavily+firecrawl)", resp.ProviderUsed)
+		if resp.ProviderUsed != "max(you+exa+tavily+firecrawl)" {
+			t.Fatalf("ProviderUsed = %q, want max(you+exa+tavily+firecrawl)", resp.ProviderUsed)
 		}
 		for _, stub := range stubs {
 			if stub.Calls() != 1 {
@@ -4044,39 +4062,39 @@ func TestSearchProviderPriorityOrdering(t *testing.T) {
 
 func TestSearchPriorityAutoRoute(t *testing.T) {
 	t.Parallel()
-	brave := &stubProvider{name: "brave", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-		return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://brave.test/answer", "Brave")}}, nil
+	you := &stubProvider{name: "you", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+		return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://you.test/answer", "You")}}, nil
 	}}
 	tavily := &stubProvider{name: "tavily"}
-	agg := search.NewAggregator([]provider.SearchProvider{tavily, brave}, search.Options{
+	agg := search.NewAggregator([]provider.SearchProvider{tavily, you}, search.Options{
 		Timeout:  time.Second,
-		Priority: []string{"brave", "tavily"},
+		Priority: []string{"you", "tavily"},
 	})
-	exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo"})
+	exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 	if err != nil {
 		t.Fatalf("Explain() error = %v", err)
 	}
-	if exp.Provider != "brave" || exp.Reason != "Benchmark priority provider" ||
+	if exp.Provider != "you" || exp.Reason != "Benchmark priority provider" ||
 		exp.Intent != "factual" || exp.Strategy != "fast" {
-		t.Fatalf("explanation = %+v, want brave/factual/fast benchmark priority route", exp)
+		t.Fatalf("explanation = %+v, want you/factual/fast benchmark priority route", exp)
 	}
-	if !slices.Equal(exp.FallbackChain, []string{"brave", "tavily"}) {
-		t.Fatalf("FallbackChain = %v, want [brave tavily]", exp.FallbackChain)
+	if !slices.Equal(exp.FallbackChain, []string{"you", "tavily"}) {
+		t.Fatalf("FallbackChain = %v, want [you tavily]", exp.FallbackChain)
 	}
-	resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+	resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 	if err != nil {
 		t.Fatalf("Search() error = %v", err)
 	}
-	if resp.ProviderUsed != "brave" || resp.RouteDebug == nil ||
+	if resp.ProviderUsed != "you" || resp.RouteDebug == nil ||
 		resp.RouteDebug.Reason != "Benchmark priority provider" || resp.RouteDebug.Fallback {
-		t.Fatalf("response = %+v, want brave benchmark priority route", resp)
+		t.Fatalf("response = %+v, want you benchmark priority route", resp)
 	}
-	if brave.Calls() != 1 || tavily.Calls() != 0 {
-		t.Fatalf("calls brave=%d tavily=%d, want brave=1 tavily=0", brave.Calls(), tavily.Calls())
+	if you.Calls() != 1 || tavily.Calls() != 0 {
+		t.Fatalf("calls you=%d tavily=%d, want you=1 tavily=0", you.Calls(), tavily.Calls())
 	}
 }
 
-func TestSearchPriorityDisablesHedge(t *testing.T) {
+func TestSearchPriorityDoesNotRaceLowerPriorityProvider(t *testing.T) {
 	t.Parallel()
 	alpha := &stubProvider{name: "alpha", fn: func(ctx context.Context, _ provider.SearchQuery) (provider.SearchOutput, error) {
 		timer := time.NewTimer(700 * time.Millisecond)
@@ -4095,7 +4113,7 @@ func TestSearchPriorityDisablesHedge(t *testing.T) {
 		Timeout:  2 * time.Second,
 		Priority: []string{"alpha", "beta"},
 	})
-	resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+	resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 	if err != nil {
 		t.Fatalf("Search() error = %v", err)
 	}
@@ -4119,19 +4137,19 @@ func TestSearchPriorityFallback(t *testing.T) {
 		order = append(order, name)
 		mu.Unlock()
 	}
-	brave := &stubProvider{name: "brave", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-		record("brave")
-		return provider.SearchOutput{}, errors.New("brave down")
+	you := &stubProvider{name: "you", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+		record("you")
+		return provider.SearchOutput{}, errors.New("you down")
 	}}
 	tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 		record("tavily")
 		return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://tavily.test/fallback", "Tavily")}}, nil
 	}}
-	agg := search.NewAggregator([]provider.SearchProvider{tavily, brave}, search.Options{
+	agg := search.NewAggregator([]provider.SearchProvider{tavily, you}, search.Options{
 		Timeout:  time.Second,
-		Priority: []string{"brave", "tavily"},
+		Priority: []string{"you", "tavily"},
 	})
-	resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+	resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 	if err != nil {
 		t.Fatalf("Search() error = %v", err)
 	}
@@ -4148,61 +4166,18 @@ func TestSearchPriorityFallback(t *testing.T) {
 	mu.Lock()
 	gotOrder := append([]string(nil), order...)
 	mu.Unlock()
-	if !slices.Equal(gotOrder, []string{"brave", "tavily"}) {
-		t.Fatalf("call order = %v, want brave then tavily", gotOrder)
+	if !slices.Equal(gotOrder, []string{"you", "tavily"}) {
+		t.Fatalf("call order = %v, want you then tavily", gotOrder)
 	}
-	if brave.Calls() != 1 || tavily.Calls() != 1 {
-		t.Fatalf("calls brave=%d tavily=%d, want 1 each", brave.Calls(), tavily.Calls())
+	if you.Calls() != 1 || tavily.Calls() != 1 {
+		t.Fatalf("calls you=%d tavily=%d, want 1 each", you.Calls(), tavily.Calls())
 	}
 }
 
 func TestSearchPriorityCapabilityGates(t *testing.T) {
 	t.Parallel()
 
-	t.Run("social and x sources still route xai", func(t *testing.T) {
-		t.Parallel()
-		requests := []struct {
-			name string
-			req  search.Request
-		}{
-			{name: "x source", req: search.Request{Query: "population of Tokyo", Sources: provider.StringList{"x"}}},
-			{name: "social mode", req: search.Request{Query: "population of Tokyo", Mode: "social"}},
-		}
-		for _, tc := range requests {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				brave := &stubProvider{name: "brave"}
-				tavily := &stubProvider{name: "tavily"}
-				xai := &stubProvider{name: "xai", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-					return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://x.test/result", "X")}}, nil
-				}}
-				agg := search.NewAggregator([]provider.SearchProvider{brave, tavily, xai}, search.Options{
-					Timeout:  time.Second,
-					Priority: []string{"brave", "tavily", "xai"},
-				})
-				exp, err := agg.Explain(context.Background(), tc.req)
-				if err != nil {
-					t.Fatalf("Explain() error = %v", err)
-				}
-				if exp.Provider != "xai" {
-					t.Fatalf("Explanation.Provider = %q, want xai", exp.Provider)
-				}
-				resp, err := agg.Search(context.Background(), tc.req)
-				if err != nil {
-					t.Fatalf("Search() error = %v", err)
-				}
-				if resp.ProviderUsed != "xai" {
-					t.Fatalf("ProviderUsed = %q, want xai", resp.ProviderUsed)
-				}
-				if xai.Calls() != 1 || brave.Calls() != 0 || tavily.Calls() != 0 {
-					t.Fatalf("calls xai=%d brave=%d tavily=%d, want xai=1 others=0",
-						xai.Calls(), brave.Calls(), tavily.Calls())
-				}
-			})
-		}
-	})
-
-	t.Run("content needs still prefer firecrawl then exa", func(t *testing.T) {
+	t.Run("content needs prefer firecrawl then healthy priority content provider", func(t *testing.T) {
 		t.Parallel()
 		cases := []struct {
 			name       string
@@ -4219,9 +4194,16 @@ func TestSearchPriorityCapabilityGates(t *testing.T) {
 				wantReason: "Request needs content, prefer Firecrawl search + scrape",
 			},
 			{
-				name:       "exa fallback when firecrawl absent",
+				name:       "priority content provider when firecrawl absent",
 				providers:  []string{"tavily", "exa"},
 				priority:   []string{"tavily", "exa"},
+				want:       "tavily",
+				wantReason: "Firecrawl not configured, content query falls back to Tavily",
+			},
+			{
+				name:       "configured priority picks exa when listed first",
+				providers:  []string{"tavily", "exa"},
+				priority:   []string{"exa", "tavily"},
 				want:       "exa",
 				wantReason: "Firecrawl not configured, content query falls back to Exa",
 			},
@@ -4239,7 +4221,7 @@ func TestSearchPriorityCapabilityGates(t *testing.T) {
 					provs = append(provs, stub)
 				}
 				agg := search.NewAggregator(provs, search.Options{Timeout: time.Second, Priority: tc.priority})
-				req := search.Request{Query: "population of Tokyo", IncludeContent: true}
+				req := search.Request{Query: "population of Tokyo", IncludeContent: true, IncludeAnswer: new(false)}
 				exp, err := agg.Explain(context.Background(), req)
 				if err != nil {
 					t.Fatalf("Explain() error = %v", err)
@@ -4282,17 +4264,17 @@ func TestSearchPriorityCapabilityGates(t *testing.T) {
 		}{
 			{
 				name:         "firecrawl content provider replaces second priority slot",
-				providers:    []string{"brave", "tavily", "firecrawl"},
-				priority:     []string{"brave", "tavily", "firecrawl"},
+				providers:    []string{"you", "tavily", "firecrawl"},
+				priority:     []string{"you", "tavily", "firecrawl"},
 				wantProvider: "firecrawl",
-				wantBlend:    []string{"brave", "firecrawl"},
+				wantBlend:    []string{"you", "firecrawl"},
 			},
 			{
-				name:         "exa fallback content provider replaces second priority slot",
-				providers:    []string{"brave", "tavily", "exa"},
-				priority:     []string{"brave", "tavily", "exa"},
-				wantProvider: "exa",
-				wantBlend:    []string{"brave", "exa"},
+				name:         "priority content provider leads blend when firecrawl absent",
+				providers:    []string{"you", "tavily", "exa"},
+				priority:     []string{"you", "tavily", "exa"},
+				wantProvider: "you",
+				wantBlend:    []string{"you", "tavily"},
 			},
 		}
 		for _, tc := range cases {
@@ -4338,8 +4320,8 @@ func TestSearchPriorityCapabilityGates(t *testing.T) {
 
 	t.Run("verify strategy follows priority order up to three providers", func(t *testing.T) {
 		t.Parallel()
-		brave := &stubProvider{name: "brave", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://brave.test/x", "Brave")}}, nil
+		you := &stubProvider{name: "you", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://you.test/x", "You")}}, nil
 		}}
 		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 			return provider.SearchOutput{
@@ -4358,33 +4340,33 @@ func TestSearchPriorityCapabilityGates(t *testing.T) {
 				Answer: "firecrawl answer",
 			}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, brave}, search.Options{
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, you}, search.Options{
 			Timeout:  time.Second,
-			Priority: []string{"brave", "tavily"},
+			Priority: []string{"you", "tavily"},
 		})
 		req := search.Request{Query: "React vs Vue"}
 		exp, err := agg.Explain(context.Background(), req)
 		if err != nil {
 			t.Fatalf("Explain() error = %v", err)
 		}
-		if exp.Intent != "comparison" || exp.Strategy != "verify" || exp.Provider != "tavily" ||
-			exp.Reason != "Verify brave+tavily+firecrawl — corroboration counts attached" ||
-			!slices.Equal(exp.BlendProviders, []string{"brave", "tavily", "firecrawl"}) || len(exp.FallbackChain) != 0 {
-			t.Fatalf("explanation = %+v, want verify blend brave+tavily+firecrawl", exp)
+		if exp.Intent != "comparison" || exp.Strategy != "verify" || exp.Provider != "you" ||
+			exp.Reason != "Verify you+tavily+firecrawl — corroboration counts attached" ||
+			!slices.Equal(exp.BlendProviders, []string{"you", "tavily", "firecrawl"}) || len(exp.FallbackChain) != 0 {
+			t.Fatalf("explanation = %+v, want verify blend you+tavily+firecrawl", exp)
 		}
 		resp, err := agg.Search(context.Background(), req)
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
-		if resp.ProviderUsed != "verify(brave+tavily+firecrawl)" {
-			t.Fatalf("ProviderUsed = %q, want verify(brave+tavily+firecrawl)", resp.ProviderUsed)
+		if resp.ProviderUsed != "verify(you+tavily+firecrawl)" {
+			t.Fatalf("ProviderUsed = %q, want verify(you+tavily+firecrawl)", resp.ProviderUsed)
 		}
 		if resp.Answer != "" {
 			t.Fatalf("Answer = %q, want suppressed in verify", resp.Answer)
 		}
-		if brave.Calls() != 1 || tavily.Calls() != 1 || firecrawl.Calls() != 1 {
-			t.Fatalf("calls brave=%d tavily=%d firecrawl=%d, want 1/1/1",
-				brave.Calls(), tavily.Calls(), firecrawl.Calls())
+		if you.Calls() != 1 || tavily.Calls() != 1 || firecrawl.Calls() != 1 {
+			t.Fatalf("calls you=%d tavily=%d firecrawl=%d, want 1/1/1",
+				you.Calls(), tavily.Calls(), firecrawl.Calls())
 		}
 		var shared provider.SearchResult
 		found := false
@@ -4405,13 +4387,13 @@ func TestSearchPriorityCapabilityGates(t *testing.T) {
 
 	t.Run("explicit provider remains selected despite priority", func(t *testing.T) {
 		t.Parallel()
-		brave := &stubProvider{name: "brave"}
+		you := &stubProvider{name: "you"}
 		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://tavily.test/explicit", "Tavily")}}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, brave}, search.Options{
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, you}, search.Options{
 			Timeout:  time.Second,
-			Priority: []string{"brave", "tavily"},
+			Priority: []string{"you", "tavily"},
 		})
 		req := search.Request{Query: "population of Tokyo", Provider: "tavily"}
 		exp, err := agg.Explain(context.Background(), req)
@@ -4428,8 +4410,8 @@ func TestSearchPriorityCapabilityGates(t *testing.T) {
 		if resp.ProviderUsed != "tavily" {
 			t.Fatalf("ProviderUsed = %q, want tavily", resp.ProviderUsed)
 		}
-		if tavily.Calls() != 1 || brave.Calls() != 0 {
-			t.Fatalf("calls tavily=%d brave=%d, want tavily=1 brave=0", tavily.Calls(), brave.Calls())
+		if tavily.Calls() != 1 || you.Calls() != 0 {
+			t.Fatalf("calls tavily=%d you=%d, want tavily=1 you=0", tavily.Calls(), you.Calls())
 		}
 	})
 }
@@ -4461,15 +4443,15 @@ func TestSearchPriorityInfluencedBlends(t *testing.T) {
 		}{
 			{
 				name:      "priority selects first three providers",
-				providers: []string{"tavily", "firecrawl", "exa", "brave"},
-				priority:  []string{"tavily", "firecrawl", "exa", "brave"},
+				providers: []string{"tavily", "firecrawl", "exa", "you"},
+				priority:  []string{"tavily", "firecrawl", "exa", "you"},
 				wantBlend: []string{"tavily", "firecrawl", "exa"},
 			},
 			{
 				name:      "changed priority changes blend order and selection",
-				providers: []string{"tavily", "firecrawl", "exa", "brave"},
-				priority:  []string{"brave", "exa", "firecrawl", "tavily"},
-				wantBlend: []string{"brave", "exa", "firecrawl"},
+				providers: []string{"tavily", "firecrawl", "exa", "you"},
+				priority:  []string{"you", "exa", "firecrawl", "tavily"},
+				wantBlend: []string{"you", "exa", "firecrawl"},
 			},
 		}
 		for _, tc := range tests {
@@ -4517,24 +4499,24 @@ func TestSearchPriorityInfluencedBlends(t *testing.T) {
 		}{
 			{
 				name:         "priority pair includes content provider",
-				providers:    []string{"tavily", "firecrawl", "brave", "exa"},
-				priority:     []string{"tavily", "firecrawl", "brave", "exa"},
+				providers:    []string{"tavily", "firecrawl", "you", "exa"},
+				priority:     []string{"tavily", "firecrawl", "you", "exa"},
 				wantProvider: "firecrawl",
 				wantBlend:    []string{"tavily", "firecrawl"},
 			},
 			{
 				name:         "changed priority changes order and retains content provider",
-				providers:    []string{"tavily", "firecrawl", "brave", "exa"},
-				priority:     []string{"brave", "exa", "tavily", "firecrawl"},
+				providers:    []string{"tavily", "firecrawl", "you", "exa"},
+				priority:     []string{"you", "exa", "tavily", "firecrawl"},
 				wantProvider: "firecrawl",
-				wantBlend:    []string{"brave", "firecrawl"},
+				wantBlend:    []string{"you", "firecrawl"},
 			},
 			{
-				name:         "exa fallback content provider is retained",
-				providers:    []string{"tavily", "brave", "exa"},
-				priority:     []string{"tavily", "brave", "exa"},
-				wantProvider: "exa",
-				wantBlend:    []string{"tavily", "exa"},
+				name:         "priority content provider leads pair when firecrawl absent",
+				providers:    []string{"tavily", "you", "exa"},
+				priority:     []string{"tavily", "you", "exa"},
+				wantProvider: "tavily",
+				wantBlend:    []string{"tavily", "you"},
 			},
 		}
 		for _, tc := range tests {
@@ -4576,10 +4558,10 @@ func TestSearchPriorityInfluencedBlends(t *testing.T) {
 		t.Parallel()
 		t.Run("decision provider among top two", func(t *testing.T) {
 			t.Parallel()
-			provs, stubs := newStubs("tavily", "firecrawl", "brave")
+			provs, stubs := newStubs("tavily", "firecrawl", "you")
 			agg := search.NewAggregator(provs, search.Options{
 				Timeout:  time.Second,
-				Priority: []string{"tavily", "firecrawl", "brave"},
+				Priority: []string{"tavily", "firecrawl", "you"},
 			})
 			req := search.Request{Query: "population of Tokyo", Mode: "docs"}
 			exp, err := agg.Explain(context.Background(), req)
@@ -4598,20 +4580,20 @@ func TestSearchPriorityInfluencedBlends(t *testing.T) {
 			if resp.ProviderUsed != "blended(tavily+firecrawl)" {
 				t.Fatalf("ProviderUsed = %q, want blended(tavily+firecrawl)", resp.ProviderUsed)
 			}
-			if stubs["tavily"].Calls() != 1 || stubs["firecrawl"].Calls() != 1 || stubs["brave"].Calls() != 0 {
-				t.Fatalf("calls tavily=%d firecrawl=%d brave=%d, want 1/1/0",
-					stubs["tavily"].Calls(), stubs["firecrawl"].Calls(), stubs["brave"].Calls())
+			if stubs["tavily"].Calls() != 1 || stubs["firecrawl"].Calls() != 1 || stubs["you"].Calls() != 0 {
+				t.Fatalf("calls tavily=%d firecrawl=%d you=%d, want 1/1/0",
+					stubs["tavily"].Calls(), stubs["firecrawl"].Calls(), stubs["you"].Calls())
 			}
 		})
 
 		t.Run("content decision provider outside top two stays single", func(t *testing.T) {
 			t.Parallel()
-			provs, stubs := newStubs("tavily", "firecrawl", "brave")
+			provs, stubs := newStubs("tavily", "firecrawl", "you")
 			agg := search.NewAggregator(provs, search.Options{
 				Timeout:  time.Second,
-				Priority: []string{"tavily", "brave", "firecrawl"},
+				Priority: []string{"tavily", "you", "firecrawl"},
 			})
-			req := search.Request{Query: "population of Tokyo", Mode: "docs", IncludeContent: true}
+			req := search.Request{Query: "population of Tokyo", Mode: "docs", IncludeContent: true, IncludeAnswer: new(false)}
 			exp, err := agg.Explain(context.Background(), req)
 			if err != nil {
 				t.Fatalf("Explain() error = %v", err)
@@ -4628,9 +4610,9 @@ func TestSearchPriorityInfluencedBlends(t *testing.T) {
 			if resp.ProviderUsed != "firecrawl" {
 				t.Fatalf("ProviderUsed = %q, want firecrawl", resp.ProviderUsed)
 			}
-			if stubs["firecrawl"].Calls() != 1 || stubs["tavily"].Calls() != 0 || stubs["brave"].Calls() != 0 {
-				t.Fatalf("calls firecrawl=%d tavily=%d brave=%d, want 1/0/0",
-					stubs["firecrawl"].Calls(), stubs["tavily"].Calls(), stubs["brave"].Calls())
+			if stubs["firecrawl"].Calls() != 1 || stubs["tavily"].Calls() != 0 || stubs["you"].Calls() != 0 {
+				t.Fatalf("calls firecrawl=%d tavily=%d you=%d, want 1/0/0",
+					stubs["firecrawl"].Calls(), stubs["tavily"].Calls(), stubs["you"].Calls())
 			}
 		})
 	})
@@ -4681,8 +4663,8 @@ func TestSearchPriorityBlendOrdering(t *testing.T) {
 		resp.RouteDebug.Intent != "resource" || resp.RouteDebug.Strategy != "balanced" {
 		t.Fatalf("RouteDebug = %+v, want resource/balanced blended firecrawl+tavily", resp.RouteDebug)
 	}
-	if resp.Answer != "firecrawl answer" {
-		t.Fatalf("Answer = %q, want firecrawl first-leg answer", resp.Answer)
+	if resp.Answer != "tavily answer" {
+		t.Fatalf("Answer = %q, want first capable non-empty leg answer (tavily)", resp.Answer)
 	}
 	if got := resultURLs(resp.Results); !slices.Equal(got, []string{"https://firecrawl.test/only", "https://tavily.test/only"}) {
 		t.Fatalf("result order = %v, want firecrawl then tavily", got)
@@ -4691,65 +4673,11 @@ func TestSearchPriorityBlendOrdering(t *testing.T) {
 	assertScore(t, "tavily blend", resp.Results[1].Score, 0.7/60)
 	for _, stub := range []*stubProvider{tavily, firecrawl} {
 		queries := stub.Queries()
+		wantAnswer := stub.Name() == "tavily"
 		if len(queries) != 1 || queries[0].Mode != "docs" || queries[0].Intent != "resource" ||
-			queries[0].Strategy != "balanced" {
-			t.Fatalf("%s queries = %+v", stub.Name(), queries)
+			queries[0].Strategy != "balanced" || queries[0].IncludeAnswer != wantAnswer {
+			t.Fatalf("%s queries = %+v, want IncludeAnswer %v", stub.Name(), queries, wantAnswer)
 		}
-	}
-}
-
-func TestSearchPriorityHybridWebLeg(t *testing.T) {
-	t.Parallel()
-	tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-		return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://tavily.test/web", "Tavily")}}, nil
-	}}
-	firecrawl := &stubProvider{name: "firecrawl", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-		return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://firecrawl.test/web", "Firecrawl")}}, nil
-	}}
-	xai := &stubProvider{name: "xai", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-		return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://xai.test/social", "Xai")}}, nil
-	}}
-	agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl, xai}, search.Options{
-		Timeout:  time.Second,
-		Priority: []string{"firecrawl", "tavily", "xai"},
-	})
-	req := search.Request{Query: "test hybrid", Sources: provider.StringList{"web", "x"}}
-	exp, err := agg.Explain(context.Background(), req)
-	if err != nil {
-		t.Fatalf("Explain() error = %v", err)
-	}
-	if exp.Provider != "hybrid" || exp.Reason != "Request both web and X results" ||
-		exp.Intent != "factual" || exp.Strategy != "balanced" || exp.IncludeContent {
-		t.Fatalf("explanation = %+v, want hybrid factual/balanced", exp)
-	}
-	if !slices.Equal(exp.Sources, []string{"web", "x"}) || len(exp.BlendProviders) != 0 || len(exp.FallbackChain) != 0 {
-		t.Fatalf("sources/blend/fallback = %v/%v/%v", exp.Sources, exp.BlendProviders, exp.FallbackChain)
-	}
-	wantNames := []string{"firecrawl", "tavily", "xai"}
-	if len(exp.Providers) != len(wantNames) {
-		t.Fatalf("Providers = %+v, want %d entries", exp.Providers, len(wantNames))
-	}
-	for i, want := range wantNames {
-		if exp.Providers[i].Name != want {
-			t.Fatalf("provider[%d] = %q, want %q", i, exp.Providers[i].Name, want)
-		}
-	}
-	resp, err := agg.Search(context.Background(), req)
-	if err != nil {
-		t.Fatalf("Search() error = %v", err)
-	}
-	if resp.ProviderUsed != "hybrid" {
-		t.Fatalf("ProviderUsed = %q, want hybrid", resp.ProviderUsed)
-	}
-	if firecrawl.Calls() != 1 || xai.Calls() != 1 || tavily.Calls() != 0 {
-		t.Fatalf("calls firecrawl=%d xai=%d tavily=%d, want firecrawl=1 xai=1 tavily=0",
-			firecrawl.Calls(), xai.Calls(), tavily.Calls())
-	}
-	if q := firecrawl.Queries()[0]; !slices.Equal(q.Sources, []string{"web"}) {
-		t.Fatalf("firecrawl query sources = %v, want [web]", q.Sources)
-	}
-	if q := xai.Queries()[0]; !slices.Equal(q.Sources, []string{"x"}) {
-		t.Fatalf("xai query sources = %v, want [x]", q.Sources)
 	}
 }
 
@@ -4760,43 +4688,43 @@ func TestSearchPriorityHealthFallback(t *testing.T) {
 		t.Parallel()
 		tracker := health.NewTracker()
 		for range 5 {
-			tracker.Record("brave", false, 5000*time.Millisecond)
+			tracker.Record("you", false, 5000*time.Millisecond)
 		}
-		if tracker.Healthy("brave") {
-			t.Fatal("brave should be unhealthy")
+		if tracker.Healthy("you") {
+			t.Fatal("you should be unhealthy")
 		}
-		brave := &stubProvider{name: "brave"}
+		you := &stubProvider{name: "you"}
 		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
 			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://tavily.test/healthy", "Tavily")}}, nil
 		}}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, brave}, search.Options{
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, you}, search.Options{
 			Timeout:  time.Second,
 			Health:   tracker,
-			Priority: []string{"brave", "tavily"},
+			Priority: []string{"you", "tavily"},
 		})
-		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo"})
+		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if err != nil {
 			t.Fatalf("Explain() error = %v", err)
 		}
 		if exp.Provider != "tavily" || exp.Reason != "Benchmark priority provider" {
 			t.Fatalf("explanation = %+v, want healthy tavily benchmark priority route", exp)
 		}
-		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
 		if resp.ProviderUsed != "tavily" {
 			t.Fatalf("ProviderUsed = %q, want tavily", resp.ProviderUsed)
 		}
-		if tavily.Calls() != 1 || brave.Calls() != 0 {
-			t.Fatalf("calls tavily=%d brave=%d, want tavily=1 brave=0", tavily.Calls(), brave.Calls())
+		if tavily.Calls() != 1 || you.Calls() != 0 {
+			t.Fatalf("calls tavily=%d you=%d, want tavily=1 you=0", tavily.Calls(), you.Calls())
 		}
 	})
 
 	t.Run("degraded fallback ties follow priority order", func(t *testing.T) {
 		t.Parallel()
 		tracker := health.NewTracker()
-		for _, name := range []string{"brave", "tavily"} {
+		for _, name := range []string{"you", "tavily"} {
 			for range 5 {
 				tracker.Record(name, false, 5000*time.Millisecond)
 			}
@@ -4804,36 +4732,930 @@ func TestSearchPriorityHealthFallback(t *testing.T) {
 				t.Fatalf("%s should be unhealthy", name)
 			}
 		}
-		if tracker.Score("brave") != tracker.Score("tavily") {
-			t.Fatalf("scores brave=%v tavily=%v, want tie", tracker.Score("brave"), tracker.Score("tavily"))
+		if tracker.Score("you") != tracker.Score("tavily") {
+			t.Fatalf("scores you=%v tavily=%v, want tie", tracker.Score("you"), tracker.Score("tavily"))
 		}
-		brave := &stubProvider{name: "brave", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
-			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://brave.test/fallback", "Brave")}}, nil
+		you := &stubProvider{name: "you", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://you.test/fallback", "You")}}, nil
 		}}
 		tavily := &stubProvider{name: "tavily"}
-		agg := search.NewAggregator([]provider.SearchProvider{tavily, brave}, search.Options{
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, you}, search.Options{
 			Timeout:  time.Second,
 			Health:   tracker,
-			Priority: []string{"brave", "tavily"},
+			Priority: []string{"you", "tavily"},
 		})
-		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo"})
+		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if err != nil {
 			t.Fatalf("Explain() error = %v", err)
 		}
-		if exp.Provider != "brave" || exp.Reason != "Fallback — degraded mode, highest health score" {
-			t.Fatalf("explanation = %+v, want brave degraded fallback", exp)
+		if exp.Provider != "you" || exp.Reason != "Fallback — degraded mode, highest health score" {
+			t.Fatalf("explanation = %+v, want you degraded fallback", exp)
 		}
-		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
-		if resp.ProviderUsed != "brave" {
-			t.Fatalf("ProviderUsed = %q, want brave", resp.ProviderUsed)
+		if resp.ProviderUsed != "you" {
+			t.Fatalf("ProviderUsed = %q, want you", resp.ProviderUsed)
 		}
-		if brave.Calls() != 1 || tavily.Calls() != 0 {
-			t.Fatalf("calls brave=%d tavily=%d, want brave=1 tavily=0", brave.Calls(), tavily.Calls())
+		if you.Calls() != 1 || tavily.Calls() != 0 {
+			t.Fatalf("calls you=%d tavily=%d, want you=1 tavily=0", you.Calls(), tavily.Calls())
 		}
 	})
+}
+
+func TestSearchDefaultPriorityPlannerAndArxivExclusion(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default priority selects registry winner regardless of registration order", func(t *testing.T) {
+		t.Parallel()
+		exa := &stubProvider{name: "exa"}
+		epochal := &stubProvider{name: "epochal"}
+		firecrawl := &stubProvider{name: "firecrawl"}
+		agg := search.NewAggregator([]provider.SearchProvider{exa, epochal, firecrawl}, search.Options{Timeout: time.Second})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "epochal" {
+			t.Fatalf("ProviderUsed = %q, want epochal", resp.ProviderUsed)
+		}
+		if epochal.Calls() != 1 || exa.Calls() != 0 || firecrawl.Calls() != 0 {
+			t.Fatalf("calls epochal=%d exa=%d firecrawl=%d, want 1/0/0",
+				epochal.Calls(), exa.Calls(), firecrawl.Calls())
+		}
+		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
+		if err != nil {
+			t.Fatalf("Explain() error = %v", err)
+		}
+		if exp.Provider != "epochal" || exp.Reason != "Benchmark priority provider" ||
+			!slices.Equal(exp.FallbackChain, []string{"epochal", "exa", "firecrawl"}) {
+			t.Fatalf("explanation = %+v, want epochal priority route", exp)
+		}
+	})
+
+	t.Run("arxiv excluded from automatic fallback and cannot mask outage", func(t *testing.T) {
+		t.Parallel()
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{}, errors.New("exa down")
+		}}
+		arxiv := &stubProvider{name: "arxiv"}
+		agg := search.NewAggregator([]provider.SearchProvider{exa, arxiv}, search.Options{Timeout: time.Second})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		var allFailed *search.AllFailedError
+		if !errors.As(err, &allFailed) {
+			t.Fatalf("error = %v, want AllFailedError", err)
+		}
+		if len(allFailed.Errors) != 1 || allFailed.Errors[0].Provider != "exa" {
+			t.Fatalf("errors = %+v, want only exa failure", allFailed.Errors)
+		}
+		if arxiv.Calls() != 0 {
+			t.Fatalf("arxiv calls = %d, want 0 when another search provider is configured", arxiv.Calls())
+		}
+		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
+		if err != nil {
+			t.Fatalf("Explain() error = %v", err)
+		}
+		if !slices.Equal(exp.FallbackChain, []string{"exa"}) {
+			t.Fatalf("FallbackChain = %v, want [exa]", exp.FallbackChain)
+		}
+	})
+
+	t.Run("arxiv sole configured search provider may be selected", func(t *testing.T) {
+		t.Parallel()
+		arxiv := &stubProvider{name: "arxiv"}
+		agg := search.NewAggregator([]provider.SearchProvider{arxiv}, search.Options{Timeout: time.Second})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "arxiv" {
+			t.Fatalf("ProviderUsed = %q, want arxiv", resp.ProviderUsed)
+		}
+		if arxiv.Calls() != 1 {
+			t.Fatalf("arxiv calls = %d, want 1", arxiv.Calls())
+		}
+		exp, err := agg.Explain(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
+		if err != nil {
+			t.Fatalf("Explain() error = %v", err)
+		}
+		if exp.Provider != "arxiv" || !slices.Equal(exp.FallbackChain, []string{"arxiv"}) {
+			t.Fatalf("explanation = %+v, want arxiv route", exp)
+		}
+	})
+
+	t.Run("arxiv excluded from max unless explicitly requested", func(t *testing.T) {
+		t.Parallel()
+		newStubs := func() ([]provider.SearchProvider, map[string]*stubProvider) {
+			exa := &stubProvider{name: "exa"}
+			tavily := &stubProvider{name: "tavily"}
+			arxiv := &stubProvider{name: "arxiv"}
+			return []provider.SearchProvider{exa, tavily, arxiv}, map[string]*stubProvider{
+				"exa": exa, "tavily": tavily, "arxiv": arxiv,
+			}
+		}
+
+		t.Run("default max excludes arxiv", func(t *testing.T) {
+			t.Parallel()
+			provs, stubs := newStubs()
+			agg := search.NewAggregator(provs, search.Options{Timeout: time.Second})
+			exp, err := agg.Explain(context.Background(), search.Request{Query: "q", Strategy: "max"})
+			if err != nil {
+				t.Fatalf("Explain() error = %v", err)
+			}
+			if !slices.Equal(exp.BlendProviders, []string{"exa", "tavily"}) {
+				t.Fatalf("BlendProviders = %v, want [exa tavily]", exp.BlendProviders)
+			}
+			resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "max"})
+			if err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			if resp.ProviderUsed != "max(exa+tavily)" {
+				t.Fatalf("ProviderUsed = %q, want max(exa+tavily)", resp.ProviderUsed)
+			}
+			if stubs["arxiv"].Calls() != 0 || stubs["exa"].Calls() != 1 || stubs["tavily"].Calls() != 1 {
+				t.Fatalf("calls exa=%d tavily=%d arxiv=%d, want 1/1/0",
+					stubs["exa"].Calls(), stubs["tavily"].Calls(), stubs["arxiv"].Calls())
+			}
+		})
+
+		t.Run("singular provider arxiv includes arxiv in max", func(t *testing.T) {
+			t.Parallel()
+			provs, stubs := newStubs()
+			agg := search.NewAggregator(provs, search.Options{Timeout: time.Second})
+			resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "max", Provider: "arxiv"})
+			if err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			if resp.ProviderUsed != "max(exa+tavily+arxiv)" {
+				t.Fatalf("ProviderUsed = %q, want max(exa+tavily+arxiv)", resp.ProviderUsed)
+			}
+			if stubs["arxiv"].Calls() != 1 || stubs["exa"].Calls() != 1 || stubs["tavily"].Calls() != 1 {
+				t.Fatalf("calls exa=%d tavily=%d arxiv=%d, want 1/1/1",
+					stubs["exa"].Calls(), stubs["tavily"].Calls(), stubs["arxiv"].Calls())
+			}
+		})
+
+		t.Run("explicit plural subset including arxiv selects arxiv", func(t *testing.T) {
+			t.Parallel()
+			provs, stubs := newStubs()
+			agg := search.NewAggregator(provs, search.Options{Timeout: time.Second})
+			resp, err := agg.Search(context.Background(), search.Request{
+				Query:     "q",
+				Strategy:  "max",
+				Providers: []string{"arxiv", "exa"},
+			})
+			if err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			if resp.ProviderUsed != "max(exa+arxiv)" {
+				t.Fatalf("ProviderUsed = %q, want max(exa+arxiv)", resp.ProviderUsed)
+			}
+			if stubs["arxiv"].Calls() != 1 || stubs["exa"].Calls() != 1 || stubs["tavily"].Calls() != 0 {
+				t.Fatalf("calls exa=%d tavily=%d arxiv=%d, want 1/0/1",
+					stubs["exa"].Calls(), stubs["tavily"].Calls(), stubs["arxiv"].Calls())
+			}
+		})
+	})
+
+	t.Run("explicit singular arxiv selected despite others configured", func(t *testing.T) {
+		t.Parallel()
+		exa := &stubProvider{name: "exa"}
+		arxiv := &stubProvider{name: "arxiv"}
+		agg := search.NewAggregator([]provider.SearchProvider{exa, arxiv}, search.Options{Timeout: time.Second})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Provider: "arxiv"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "arxiv" {
+			t.Fatalf("ProviderUsed = %q, want arxiv", resp.ProviderUsed)
+		}
+		if arxiv.Calls() != 1 || exa.Calls() != 0 {
+			t.Fatalf("calls arxiv=%d exa=%d, want 1/0", arxiv.Calls(), exa.Calls())
+		}
+	})
+}
+
+func TestSearchBlendAndExplicitAnswerSelection(t *testing.T) {
+	t.Parallel()
+
+	resultAnswer := func(name, answer string) *stubProvider {
+		snippets := map[string]string{
+			"epochal":   "Distributed consensus protocols coordinate replicated state across servers.",
+			"exa":       "Marine biology studies coral reef ecosystems in tropical waters.",
+			"tavily":    "Medieval architecture features stone vaults and flying buttresses.",
+			"firecrawl": "Ancient Roman aqueducts transported water across long distances.",
+		}
+		snippet := snippets[name]
+		if snippet == "" {
+			snippet = fullQualitySnippet
+		}
+		return &stubProvider{name: name, fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{{URL: "https://" + name + ".test/page", Title: name, Snippet: snippet}},
+				Answer:  answer,
+			}, nil
+		}}
+	}
+
+	t.Run("blend leg0 empty answer leg1 answered", func(t *testing.T) {
+		t.Parallel()
+		tavily := resultAnswer("tavily", "")
+		exa := resultAnswer("exa", "exa answer")
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", Mode: "docs"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "blended(tavily+exa)" {
+			t.Fatalf("ProviderUsed = %q, want blended(tavily+exa)", resp.ProviderUsed)
+		}
+		if resp.Answer != "exa answer" {
+			t.Fatalf("Answer = %q, want exa answer", resp.Answer)
+		}
+		for _, stub := range []*stubProvider{tavily, exa} {
+			queries := stub.Queries()
+			if len(queries) != 1 || !queries[0].IncludeAnswer {
+				t.Fatalf("%s queries = %+v, want IncludeAnswer true", stub.Name(), queries)
+			}
+		}
+	})
+
+	t.Run("epochal-first blend ignores incapable leg answer", func(t *testing.T) {
+		t.Parallel()
+		epochal := resultAnswer("epochal", "epochal answer")
+		exa := resultAnswer("exa", "exa answer")
+		agg := search.NewAggregator([]provider.SearchProvider{epochal, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"epochal", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", Mode: "docs"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "blended(epochal+exa)" {
+			t.Fatalf("ProviderUsed = %q, want blended(epochal+exa)", resp.ProviderUsed)
+		}
+		if resp.Answer != "exa answer" {
+			t.Fatalf("Answer = %q, want exa answer", resp.Answer)
+		}
+		if got := resultURLs(resp.Results); !slices.Equal(got, []string{"https://epochal.test/page", "https://exa.test/page"}) {
+			t.Fatalf("result order = %v, want epochal then exa", got)
+		}
+		epochalQueries := epochal.Queries()
+		exaQueries := exa.Queries()
+		if len(epochalQueries) != 1 || epochalQueries[0].IncludeAnswer {
+			t.Fatalf("epochal queries = %+v, want IncludeAnswer false", epochalQueries)
+		}
+		if len(exaQueries) != 1 || !exaQueries[0].IncludeAnswer {
+			t.Fatalf("exa queries = %+v, want IncludeAnswer true", exaQueries)
+		}
+	})
+
+	t.Run("explicit plural leg0 empty leg1 answered", func(t *testing.T) {
+		t.Parallel()
+		tavily := resultAnswer("tavily", "")
+		exa := resultAnswer("exa", "exa answer")
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{
+			Query:     "q",
+			Providers: []string{"tavily", "exa"},
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "blended(tavily+exa)" {
+			t.Fatalf("ProviderUsed = %q, want blended(tavily+exa)", resp.ProviderUsed)
+		}
+		if resp.Answer != "exa answer" {
+			t.Fatalf("Answer = %q, want exa answer", resp.Answer)
+		}
+	})
+
+	t.Run("single incapable provider answer ignored", func(t *testing.T) {
+		t.Parallel()
+		firecrawl := resultAnswer("firecrawl", "firecrawl answer")
+		agg := search.NewAggregator([]provider.SearchProvider{firecrawl}, search.Options{Timeout: time.Second})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Provider: "firecrawl"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.Answer != "" {
+			t.Fatalf("Answer = %q, want empty for incapable provider", resp.Answer)
+		}
+		queries := firecrawl.Queries()
+		if len(queries) != 1 || queries[0].IncludeAnswer {
+			t.Fatalf("firecrawl queries = %+v, want IncludeAnswer false", queries)
+		}
+	})
+
+	t.Run("explain and search agree on blend include_content", func(t *testing.T) {
+		t.Parallel()
+		tavily := &stubProvider{name: "tavily"}
+		firecrawl := &stubProvider{name: "firecrawl"}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "firecrawl"},
+		})
+		req := search.Request{Query: "population of Tokyo", Mode: "docs", IncludeContent: true}
+		exp, err := agg.Explain(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Explain() error = %v", err)
+		}
+		if !exp.IncludeContent || !slices.Equal(exp.BlendProviders, []string{"tavily", "firecrawl"}) ||
+			exp.Reason != "Blended tavily+firecrawl" {
+			t.Fatalf("explanation = %+v, want truthful blend with include_content", exp)
+		}
+		resp, err := agg.Search(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "blended(tavily+firecrawl)" {
+			t.Fatalf("ProviderUsed = %q, want blended(tavily+firecrawl)", resp.ProviderUsed)
+		}
+		for _, stub := range []*stubProvider{tavily, firecrawl} {
+			queries := stub.Queries()
+			if len(queries) != 1 || !queries[0].IncludeContent {
+				t.Fatalf("%s queries = %+v, want IncludeContent true", stub.Name(), queries)
+			}
+		}
+	})
+}
+
+func TestSearchFusionDedupesBeforeTruncatingMaxResults(t *testing.T) {
+	t.Parallel()
+	dupSnippet := "Identical long snippet about distributed consensus protocols coordinating replicated state across servers."
+	results := []provider.SearchResult{
+		{URL: "https://dup1.test/story", Title: "Duplicate Story", Snippet: dupSnippet},
+		{URL: "https://dup2.test/story", Title: "Duplicate Story", Snippet: dupSnippet},
+		{URL: "https://unique1.test/a", Title: "Unique One", Snippet: "Marine biology studies coral reef ecosystems in tropical waters and currents."},
+		{URL: "https://unique2.test/b", Title: "Unique Two", Snippet: "Medieval architecture features stone vaults and flying buttresses in cathedrals."},
+		{URL: "https://unique3.test/c", Title: "Unique Three", Snippet: "Ancient Roman aqueducts transported water across long distances between cities."},
+	}
+	newProvider := func() *stubProvider {
+		return &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: results}, nil
+		}}
+	}
+	cases := []struct {
+		name string
+		req  search.Request
+	}{
+		{name: "max", req: search.Request{Query: "q", Strategy: "max", MaxResults: 3}},
+		{name: "explicit plural", req: search.Request{Query: "q", Providers: []string{"tavily"}, MaxResults: 3}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stub := newProvider()
+			agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{Timeout: time.Second})
+			resp, err := agg.Search(context.Background(), tc.req)
+			if err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			if len(resp.Results) != 3 {
+				t.Fatalf("results = %d (%v), want 3 after dedupe before truncation", len(resp.Results), resultURLs(resp.Results))
+			}
+			want := []string{"https://dup1.test/story", "https://unique1.test/a", "https://unique2.test/b"}
+			if got := resultURLs(resp.Results); !slices.Equal(got, want) {
+				t.Fatalf("result order = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestSearchEmptyResultsAreFailures(t *testing.T) {
+	t.Parallel()
+
+	empty := func(name string) *stubProvider {
+		return &stubProvider{name: name, fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{}, nil
+		}}
+	}
+	wantNoResults := func(name string) search.ProviderError {
+		return search.ProviderError{
+			Provider: name,
+			Message:  "provider returned no results",
+			Error:    "provider returned no results",
+			Code:     provider.ErrorCode("no_results"),
+			DocsURL:  provider.ErrorsDocsURL + "#no_results",
+		}
+	}
+
+	t.Run("fallback continues past empty results", func(t *testing.T) {
+		t.Parallel()
+		tavily := empty("tavily")
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://exa.test/ok", "Exa")}}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", IncludeAnswer: new(false)})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "exa" || resp.RouteDebug == nil || !resp.RouteDebug.Fallback {
+			t.Fatalf("response = %+v, want exa fallback", resp)
+		}
+		if len(resp.Results) != 1 || resp.Results[0].URL != "https://exa.test/ok" {
+			t.Fatalf("results = %+v", resp.Results)
+		}
+		if tavily.Calls() != 1 || exa.Calls() != 1 {
+			t.Fatalf("calls tavily=%d exa=%d, want 1/1", tavily.Calls(), exa.Calls())
+		}
+	})
+
+	t.Run("all empty providers return no_results failures", func(t *testing.T) {
+		t.Parallel()
+		tavily := empty("tavily")
+		exa := empty("exa")
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q"})
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		var allFailed *search.AllFailedError
+		if !errors.As(err, &allFailed) {
+			t.Fatalf("error = %v, want AllFailedError", err)
+		}
+		want := []search.ProviderError{wantNoResults("tavily"), wantNoResults("exa")}
+		if !slices.Equal(allFailed.Errors, want) {
+			t.Fatalf("errors = %+v, want %+v", allFailed.Errors, want)
+		}
+	})
+
+	t.Run("blend reports empty leg as no_results", func(t *testing.T) {
+		t.Parallel()
+		tavily := empty("tavily")
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://exa.test/ok", "Exa")}}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", Mode: "docs"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "blended(tavily+exa)" {
+			t.Fatalf("ProviderUsed = %q, want blended(tavily+exa)", resp.ProviderUsed)
+		}
+		if len(resp.ProviderErrors) != 1 || resp.ProviderErrors[0] != wantNoResults("tavily") {
+			t.Fatalf("ProviderErrors = %+v, want tavily no_results", resp.ProviderErrors)
+		}
+		if len(resp.Results) != 1 || resp.Results[0].URL != "https://exa.test/ok" {
+			t.Fatalf("results = %+v, want exa result", resp.Results)
+		}
+	})
+
+	t.Run("arxiv empty does not mask provider error", func(t *testing.T) {
+		t.Parallel()
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{}, errors.New("exa outage")
+		}}
+		arxiv := empty("arxiv")
+		agg := search.NewAggregator([]provider.SearchProvider{exa, arxiv}, search.Options{Timeout: time.Second})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q"})
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		var allFailed *search.AllFailedError
+		if !errors.As(err, &allFailed) {
+			t.Fatalf("error = %v, want AllFailedError", err)
+		}
+		if len(allFailed.Errors) != 1 || allFailed.Errors[0].Provider != "exa" {
+			t.Fatalf("errors = %+v, want only exa failure", allFailed.Errors)
+		}
+		if arxiv.Calls() != 0 {
+			t.Fatalf("arxiv calls = %d, want 0", arxiv.Calls())
+		}
+	})
+
+	t.Run("max all empty returns no_results failures", func(t *testing.T) {
+		t.Parallel()
+		exa := empty("exa")
+		tavily := empty("tavily")
+		agg := search.NewAggregator([]provider.SearchProvider{exa, tavily}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"exa", "tavily"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "max"})
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		var allFailed *search.AllFailedError
+		if !errors.As(err, &allFailed) {
+			t.Fatalf("error = %v, want AllFailedError", err)
+		}
+		want := []search.ProviderError{wantNoResults("exa"), wantNoResults("tavily")}
+		if !slices.Equal(allFailed.Errors, want) {
+			t.Fatalf("errors = %+v, want %+v", allFailed.Errors, want)
+		}
+	})
+}
+
+func TestSearchPerLegTopicAndCategoryDerivation(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		query       string
+		mode        string
+		wantTopic   string
+		wantSources []string
+		wantCats    []string
+	}{
+		{name: "mode news blend", query: "q", mode: "news", wantTopic: "news", wantSources: []string{"news"}},
+		{name: "mode github blend", query: "q", mode: "github", wantTopic: "general", wantSources: []string{"web"}, wantCats: []string{"developer"}},
+		{name: "mode pdf blend", query: "q", mode: "pdf", wantTopic: "general", wantSources: []string{"web"}, wantCats: []string{"pdf"}},
+		{name: "finance query blend", query: "stock market today", mode: "docs", wantTopic: "finance", wantSources: []string{"web"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			epochal := &stubProvider{name: "epochal"}
+			exa := &stubProvider{name: "exa"}
+			agg := search.NewAggregator([]provider.SearchProvider{epochal, exa}, search.Options{
+				Timeout:  time.Second,
+				Priority: []string{"epochal", "exa"},
+			})
+			resp, err := agg.Search(context.Background(), search.Request{
+				Query:    tc.query,
+				Mode:     tc.mode,
+				Strategy: "balanced",
+			})
+			if err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			if resp.ProviderUsed != "blended(epochal+exa)" {
+				t.Fatalf("ProviderUsed = %q, want blended(epochal+exa)", resp.ProviderUsed)
+			}
+			for _, stub := range []*stubProvider{epochal, exa} {
+				queries := stub.Queries()
+				if len(queries) != 1 {
+					t.Fatalf("%s queries = %d, want 1", stub.Name(), len(queries))
+				}
+				q := queries[0]
+				if q.Mode != tc.mode || q.Strategy != "balanced" {
+					t.Fatalf("%s query mode/strategy = %q/%q, want %q/balanced", stub.Name(), q.Mode, q.Strategy, tc.mode)
+				}
+				if q.TavilyTopic != tc.wantTopic {
+					t.Fatalf("%s TavilyTopic = %q, want %q", stub.Name(), q.TavilyTopic, tc.wantTopic)
+				}
+				if !slices.Equal(q.FirecrawlSources, tc.wantSources) {
+					t.Fatalf("%s FirecrawlSources = %v, want %v", stub.Name(), q.FirecrawlSources, tc.wantSources)
+				}
+				if !slices.Equal(q.FirecrawlCategories, tc.wantCats) {
+					t.Fatalf("%s FirecrawlCategories = %v, want %v", stub.Name(), q.FirecrawlCategories, tc.wantCats)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchCacheKeyNormalizesProviderSelection(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	newStub := func(name string) *stubProvider {
+		return &stubProvider{name: name, fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			calls.Add(1)
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://"+name+".test/page", name)}}, nil
+		}}
+	}
+	tavily := newStub("tavily")
+	exa := newStub("exa")
+	agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+		Timeout:       time.Second,
+		CacheTTL:      time.Minute,
+		CacheCapacity: 16,
+		Priority:      []string{"tavily", "exa"},
+	})
+	resp1, err := agg.Search(context.Background(), search.Request{
+		Query:     "case cache",
+		Providers: []string{"Tavily", "exa"},
+	})
+	if err != nil {
+		t.Fatalf("first Search() error = %v", err)
+	}
+	resp2, err := agg.Search(context.Background(), search.Request{
+		Query:     "case cache",
+		Providers: []string{"exa", "TAVILY", "tavily"},
+	})
+	if err != nil {
+		t.Fatalf("second Search() error = %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("provider calls = %d, want 2 (one per provider, second request cache hit)", calls.Load())
+	}
+	if resp1.ProviderUsed != resp2.ProviderUsed {
+		t.Fatalf("ProviderUsed first=%q second=%q, want identical cached response", resp1.ProviderUsed, resp2.ProviderUsed)
+	}
+
+	singular1, err := agg.Search(context.Background(), search.Request{Query: "singular case", Provider: "TAVILY"})
+	if err != nil {
+		t.Fatalf("singular first Search() error = %v", err)
+	}
+	singular2, err := agg.Search(context.Background(), search.Request{Query: "singular case", Provider: "tavily"})
+	if err != nil {
+		t.Fatalf("singular second Search() error = %v", err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("provider calls = %d, want 3 after singular cache reuse", calls.Load())
+	}
+	if singular1.ProviderUsed != "tavily" || singular2.ProviderUsed != "tavily" {
+		t.Fatalf("singular ProviderUsed = %q/%q, want tavily", singular1.ProviderUsed, singular2.ProviderUsed)
+	}
+}
+
+func TestSearchSingularProviderPrecedenceAndMaxValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("non-auto singular wins over plural and caches consistently", func(t *testing.T) {
+		t.Parallel()
+		tavily := &stubProvider{name: "tavily"}
+		firecrawl := &stubProvider{name: "firecrawl"}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, firecrawl}, search.Options{
+			Timeout:       time.Second,
+			CacheTTL:      time.Minute,
+			CacheCapacity: 16,
+		})
+		req := search.Request{
+			Query:     "singular precedence",
+			Provider:  "tavily",
+			Providers: []string{"firecrawl"},
+			Strategy:  "fast",
+		}
+		exp, err := agg.Explain(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Explain() error = %v", err)
+		}
+		if exp.Provider != "tavily" || exp.Reason != "Explicitly specified tavily" || len(exp.BlendProviders) != 0 {
+			t.Fatalf("Explain() = %+v, want singular tavily without blend", exp)
+		}
+		if len(exp.FallbackChain) == 0 || exp.FallbackChain[0] != "tavily" {
+			t.Fatalf("Explain() fallback chain = %v, want tavily first", exp.FallbackChain)
+		}
+		resp, err := agg.Search(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "tavily" {
+			t.Fatalf("ProviderUsed = %q, want tavily", resp.ProviderUsed)
+		}
+		if tavily.Calls() != 1 || firecrawl.Calls() != 0 {
+			t.Fatalf("calls tavily=%d firecrawl=%d, want 1/0", tavily.Calls(), firecrawl.Calls())
+		}
+		cached, err := agg.Search(context.Background(), req)
+		if err != nil {
+			t.Fatalf("cached Search() error = %v", err)
+		}
+		if cached.ProviderUsed != "tavily" || tavily.Calls() != 1 || firecrawl.Calls() != 0 {
+			t.Fatalf("cached response = %+v calls tavily=%d firecrawl=%d, want tavily with 1/0 calls",
+				cached, tavily.Calls(), firecrawl.Calls())
+		}
+
+		singularOther := search.Request{Query: "singular precedence", Provider: "firecrawl", Strategy: "fast"}
+		otherResp, err := agg.Search(context.Background(), singularOther)
+		if err != nil {
+			t.Fatalf("other singular Search() error = %v", err)
+		}
+		if otherResp.ProviderUsed != "firecrawl" || tavily.Calls() != 1 || firecrawl.Calls() != 1 {
+			t.Fatalf("other singular response = %+v calls tavily=%d firecrawl=%d, want firecrawl with 1/1 calls",
+				otherResp, tavily.Calls(), firecrawl.Calls())
+		}
+
+		autoPlural := search.Request{
+			Query:     "singular precedence",
+			Provider:  "auto",
+			Providers: []string{"firecrawl"},
+			Strategy:  "fast",
+		}
+		pluralExp, err := agg.Explain(context.Background(), autoPlural)
+		if err != nil {
+			t.Fatalf("plural Explain() error = %v", err)
+		}
+		if pluralExp.Provider != "blended(firecrawl)" || !slices.Equal(pluralExp.BlendProviders, []string{"firecrawl"}) {
+			t.Fatalf("plural Explain() = %+v, want blended(firecrawl)", pluralExp)
+		}
+		pluralResp, err := agg.Search(context.Background(), autoPlural)
+		if err != nil {
+			t.Fatalf("plural Search() error = %v", err)
+		}
+		if pluralResp.ProviderUsed != "blended(firecrawl)" {
+			t.Fatalf("plural ProviderUsed = %q, want blended(firecrawl)", pluralResp.ProviderUsed)
+		}
+		if tavily.Calls() != 1 || firecrawl.Calls() != 2 {
+			t.Fatalf("calls after auto plural tavily=%d firecrawl=%d, want 1/2", tavily.Calls(), firecrawl.Calls())
+		}
+	})
+
+	t.Run("bogus singular errors even when plural is valid", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			req  search.Request
+		}{
+			{name: "non_max", req: search.Request{Query: "q", Provider: "nope", Providers: []string{"tavily"}, Strategy: "fast"}},
+			{name: "max", req: search.Request{Query: "q", Provider: "nope", Providers: []string{"tavily"}, Strategy: "max"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				tavily := &stubProvider{name: "tavily"}
+				agg := search.NewAggregator([]provider.SearchProvider{tavily}, search.Options{Timeout: time.Second})
+				resp, err := agg.Search(context.Background(), tc.req)
+				if resp != nil {
+					t.Fatalf("Search() response = %+v, want nil", resp)
+				}
+				var unknown *search.UnknownProviderError
+				if !errors.As(err, &unknown) || unknown.Name != "nope" {
+					t.Fatalf("Search() error = %v, want UnknownProviderError nope", err)
+				}
+				exp, err := agg.Explain(context.Background(), tc.req)
+				if exp != nil {
+					t.Fatalf("Explain() = %+v, want nil", exp)
+				}
+				var expUnknown *search.UnknownProviderError
+				if !errors.As(err, &expUnknown) || expUnknown.Name != "nope" {
+					t.Fatalf("Explain() error = %v, want UnknownProviderError nope", err)
+				}
+				if tavily.Calls() != 0 {
+					t.Fatalf("provider calls = %d, want 0", tavily.Calls())
+				}
+			})
+		}
+	})
+
+	t.Run("max singular is validated but ignored for selection", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("all providers selected without plural", func(t *testing.T) {
+			t.Parallel()
+			exa := &stubProvider{name: "exa"}
+			firecrawl := &stubProvider{name: "firecrawl"}
+			tavily := &stubProvider{name: "tavily"}
+			agg := search.NewAggregator([]provider.SearchProvider{exa, firecrawl, tavily}, search.Options{Timeout: time.Second})
+			req := search.Request{Query: "q", Strategy: "max", Provider: "firecrawl"}
+			exp, err := agg.Explain(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Explain() error = %v", err)
+			}
+			if exp.Provider != "max" || !slices.Equal(exp.BlendProviders, []string{"exa", "firecrawl", "tavily"}) {
+				t.Fatalf("Explain() = %+v, want max all providers", exp)
+			}
+			resp, err := agg.Search(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			if resp.ProviderUsed != "max(exa+firecrawl+tavily)" {
+				t.Fatalf("ProviderUsed = %q, want max(exa+firecrawl+tavily)", resp.ProviderUsed)
+			}
+			if exa.Calls() != 1 || firecrawl.Calls() != 1 || tavily.Calls() != 1 {
+				t.Fatalf("calls exa=%d firecrawl=%d tavily=%d, want 1/1/1",
+					exa.Calls(), firecrawl.Calls(), tavily.Calls())
+			}
+		})
+
+		t.Run("plural subset ignores valid singular", func(t *testing.T) {
+			t.Parallel()
+			exa := &stubProvider{name: "exa"}
+			firecrawl := &stubProvider{name: "firecrawl"}
+			tavily := &stubProvider{name: "tavily"}
+			agg := search.NewAggregator([]provider.SearchProvider{exa, firecrawl, tavily}, search.Options{
+				Timeout:       time.Second,
+				CacheTTL:      time.Minute,
+				CacheCapacity: 16,
+			})
+			req := search.Request{
+				Query:     "max singular ignored",
+				Strategy:  "max",
+				Provider:  "tavily",
+				Providers: []string{"exa", "firecrawl"},
+			}
+			exp, err := agg.Explain(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Explain() error = %v", err)
+			}
+			if exp.Provider != "max" || !slices.Equal(exp.BlendProviders, []string{"exa", "firecrawl"}) {
+				t.Fatalf("Explain() = %+v, want max subset [exa firecrawl]", exp)
+			}
+			resp, err := agg.Search(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Search() error = %v", err)
+			}
+			if resp.ProviderUsed != "max(exa+firecrawl)" {
+				t.Fatalf("ProviderUsed = %q, want max(exa+firecrawl)", resp.ProviderUsed)
+			}
+			if exa.Calls() != 1 || firecrawl.Calls() != 1 || tavily.Calls() != 0 {
+				t.Fatalf("calls exa=%d firecrawl=%d tavily=%d, want 1/1/0",
+					exa.Calls(), firecrawl.Calls(), tavily.Calls())
+			}
+			cached, err := agg.Search(context.Background(), req)
+			if err != nil {
+				t.Fatalf("cached Search() error = %v", err)
+			}
+			if cached.ProviderUsed != "max(exa+firecrawl)" || exa.Calls() != 1 || firecrawl.Calls() != 1 || tavily.Calls() != 0 {
+				t.Fatalf("cached response = %+v calls exa=%d firecrawl=%d tavily=%d, want max(exa+firecrawl) with 1/1/0",
+					cached, exa.Calls(), firecrawl.Calls(), tavily.Calls())
+			}
+			after, err := agg.Explain(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Explain() after cache error = %v", err)
+			}
+			if after.Provider != "max" || !slices.Equal(after.BlendProviders, []string{"exa", "firecrawl"}) {
+				t.Fatalf("Explain() after cache = %+v, want max subset [exa firecrawl]", after)
+			}
+		})
+	})
+}
+
+func TestSearchFetchCancellationPreservesSharedWork(t *testing.T) {
+	// Not parallel: stack inspection asserts the coalesced follower is waiting.
+	var calls atomic.Int32
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFn()
+
+	stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+		calls.Add(1)
+		entered <- struct{}{}
+		<-release
+		return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://shared-work.test/page", "Shared")}}, nil
+	}}
+	agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{
+		Timeout:       5 * time.Second,
+		CacheTTL:      time.Minute,
+		CacheCapacity: 16,
+	})
+	req := search.Request{Query: "cancel shared"}
+
+	type outcome struct {
+		resp *search.Response
+		err  error
+	}
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan outcome, 1)
+	go func() {
+		resp, err := agg.Search(leaderCtx, req)
+		leaderDone <- outcome{resp, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader did not enter provider")
+	}
+
+	followerDone := make(chan outcome, 1)
+	go func() {
+		resp, err := agg.Search(context.Background(), req)
+		followerDone <- outcome{resp, err}
+	}()
+	// Both the leader caller and the follower wait on the shared flight.
+	waitForSearchSingleflightWaiters(t, "TestSearchFetchCancellationPreservesSharedWork", 2)
+
+	cancelLeader()
+	select {
+	case out := <-leaderDone:
+		if out.resp != nil {
+			t.Fatalf("leader response = %+v, want nil", out.resp)
+		}
+		if !errors.Is(out.err, context.Canceled) {
+			t.Fatalf("leader error = %v, want context.Canceled", out.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("leader did not return promptly after cancellation")
+	}
+
+	releaseFn()
+	select {
+	case out := <-followerDone:
+		if out.err != nil {
+			t.Fatalf("follower error = %v", out.err)
+		}
+		if len(out.resp.Results) != 1 || out.resp.Results[0].URL != "https://shared-work.test/page" {
+			t.Fatalf("follower results = %+v", out.resp.Results)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("follower did not receive shared result")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("provider calls = %d, want 1 shared call", calls.Load())
+	}
 }
 
 func TestSearchHTTPProviderErrorClassification(t *testing.T) {
@@ -4940,4 +5762,698 @@ func TestSearchHTTPProviderErrorClassification(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSearchDeepScrapesSingleAndExplicitRoutes(t *testing.T) {
+	t.Parallel()
+
+	providerStub := func(name string) *stubProvider {
+		snippets := map[string]string{
+			"tavily": "Distributed consensus protocols coordinate replicated state across servers reliably.",
+			"exa":    "Marine biology studies coral reef ecosystems in tropical waters worldwide.",
+		}
+		snippet := snippets[name]
+		if snippet == "" {
+			snippet = fullQualitySnippet
+		}
+		return &stubProvider{name: name, fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{{
+				URL:     "https://" + name + ".test/page",
+				Title:   name,
+				Snippet: snippet,
+			}}}, nil
+		}}
+	}
+	extractorWithBudgetCheck := func(t *testing.T) *stubExtractor {
+		t.Helper()
+		return &stubExtractor{fn: func(ctx context.Context, url string, _ extract.ExtractOptions) (provider.ExtractResult, error) {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Errorf("extract ctx missing deadline for %s", url)
+			} else if remaining := time.Until(deadline); remaining <= 0 || remaining > time.Minute {
+				t.Errorf("extract deadline remaining = %v, want within 60s budget", remaining)
+			}
+			return provider.ExtractResult{URL: url, Content: "scraped " + url}, nil
+		}}
+	}
+
+	t.Run("auto single route scrapes and sets deep reason", func(t *testing.T) {
+		t.Parallel()
+		tavily := providerStub("tavily")
+		extractor := extractorWithBudgetCheck(t)
+		agg := search.NewAggregator([]provider.SearchProvider{tavily}, search.Options{
+			Timeout:   time.Second,
+			Extractor: extractor,
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "deep"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "tavily" {
+			t.Fatalf("ProviderUsed = %q, want tavily", resp.ProviderUsed)
+		}
+		if resp.RouteDebug == nil || resp.RouteDebug.Strategy != "deep" ||
+			resp.RouteDebug.Reason != "Deep tavily + content scrape" {
+			t.Fatalf("RouteDebug = %+v, want deep reason", resp.RouteDebug)
+		}
+		if len(resp.Results) != 1 || resp.Results[0].Content != "scraped https://tavily.test/page" {
+			t.Fatalf("results = %+v, want scraped content", resp.Results)
+		}
+		if calls := extractor.Calls(); len(calls) != 1 || calls[0].url != "https://tavily.test/page" {
+			t.Fatalf("extractor calls = %+v, want one scrape", calls)
+		}
+	})
+
+	t.Run("explicit singular provider scrapes and sets deep reason", func(t *testing.T) {
+		t.Parallel()
+		tavily := providerStub("tavily")
+		exa := providerStub("exa")
+		extractor := extractorWithBudgetCheck(t)
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:   time.Second,
+			Extractor: extractor,
+		})
+		resp, err := agg.Search(context.Background(), search.Request{
+			Query:    "q",
+			Provider: "tavily",
+			Strategy: "deep",
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "tavily" {
+			t.Fatalf("ProviderUsed = %q, want tavily", resp.ProviderUsed)
+		}
+		if resp.RouteDebug == nil || resp.RouteDebug.Strategy != "deep" ||
+			resp.RouteDebug.Reason != "Deep tavily + content scrape" {
+			t.Fatalf("RouteDebug = %+v, want deep reason", resp.RouteDebug)
+		}
+		if len(resp.Results) != 1 || resp.Results[0].Content != "scraped https://tavily.test/page" {
+			t.Fatalf("results = %+v, want scraped content", resp.Results)
+		}
+		if exa.Calls() != 0 {
+			t.Fatalf("exa calls = %d, want 0", exa.Calls())
+		}
+	})
+
+	t.Run("explicit plural providers scrape and set deep reason", func(t *testing.T) {
+		t.Parallel()
+		tavily := providerStub("tavily")
+		exa := providerStub("exa")
+		extractor := extractorWithBudgetCheck(t)
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:   time.Second,
+			Extractor: extractor,
+			Priority:  []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{
+			Query:     "q",
+			Providers: []string{"tavily", "exa"},
+			Strategy:  "deep",
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "blended(tavily+exa)" {
+			t.Fatalf("ProviderUsed = %q, want blended(tavily+exa)", resp.ProviderUsed)
+		}
+		if resp.RouteDebug == nil || resp.RouteDebug.Strategy != "deep" ||
+			resp.RouteDebug.Reason != "Deep tavily+exa + content scrape" {
+			t.Fatalf("RouteDebug = %+v, want deep reason", resp.RouteDebug)
+		}
+		if len(resp.Results) != 2 {
+			t.Fatalf("results = %d, want 2", len(resp.Results))
+		}
+		for _, item := range resp.Results {
+			if item.Content != "scraped "+item.URL {
+				t.Fatalf("result content = %q, want scraped %s", item.Content, item.URL)
+			}
+		}
+		if calls := extractor.Calls(); len(calls) != 2 {
+			t.Fatalf("extractor calls = %d, want 2", len(calls))
+		}
+		for _, stub := range []*stubProvider{tavily, exa} {
+			queries := stub.Queries()
+			if len(queries) != 1 || !queries[0].IncludeContent {
+				t.Fatalf("%s queries = %+v, want IncludeContent true", stub.Name(), queries)
+			}
+		}
+	})
+}
+
+func TestSearchSoleCanceledCallerCancelsWork(t *testing.T) {
+	type outcome struct {
+		resp *search.Response
+		err  error
+	}
+
+	t.Run("provider work is canceled when last waiter leaves", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		stub := &stubProvider{name: "tavily", fn: func(ctx context.Context, _ provider.SearchQuery) (provider.SearchOutput, error) {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return provider.SearchOutput{}, ctx.Err()
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{Timeout: 5 * time.Second})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan outcome, 1)
+		go func() {
+			resp, err := agg.Search(ctx, search.Request{Query: "sole cancel"})
+			done <- outcome{resp, err}
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("provider did not start")
+		}
+		cancel()
+		select {
+		case out := <-done:
+			if out.resp != nil || !errors.Is(out.err, context.Canceled) {
+				t.Fatalf("Search() = %+v, %v; want context.Canceled", out.resp, out.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Search did not return after cancellation")
+		}
+		select {
+		case <-canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("provider context was not canceled when sole waiter left")
+		}
+	})
+
+	t.Run("deep scrape work is canceled when last waiter leaves", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://scrape.test/page", "Page")}}, nil
+		}}
+		extractor := &stubExtractor{fn: func(ctx context.Context, _ string, _ extract.ExtractOptions) (provider.ExtractResult, error) {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return provider.ExtractResult{}, ctx.Err()
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{
+			Timeout:   5 * time.Second,
+			Extractor: extractor,
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan outcome, 1)
+		go func() {
+			resp, err := agg.Search(ctx, search.Request{Query: "q", Mode: "research"})
+			done <- outcome{resp, err}
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("extractor did not start")
+		}
+		cancel()
+		select {
+		case out := <-done:
+			if out.resp != nil || !errors.Is(out.err, context.Canceled) {
+				t.Fatalf("Search() = %+v, %v; want context.Canceled", out.resp, out.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Search did not return after cancellation")
+		}
+		select {
+		case <-canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("extractor context was not canceled when sole waiter left")
+		}
+	})
+}
+
+func TestSearchContentRoutingRespectsHealth(t *testing.T) {
+	t.Parallel()
+
+	markUnhealthy := func(tracker *health.Tracker, name string) {
+		for range 5 {
+			tracker.Record(name, false, 5*time.Second)
+		}
+		if tracker.Healthy(name) {
+			t.Fatalf("%s should be unhealthy", name)
+		}
+	}
+
+	t.Run("unhealthy firecrawl falls back to next healthy priority provider", func(t *testing.T) {
+		t.Parallel()
+		tracker := health.NewTracker()
+		markUnhealthy(tracker, "firecrawl")
+		firecrawl := &stubProvider{name: "firecrawl"}
+		exa := &stubProvider{name: "exa"}
+		tavily := &stubProvider{name: "tavily"}
+		agg := search.NewAggregator([]provider.SearchProvider{firecrawl, exa, tavily}, search.Options{
+			Timeout:  time.Second,
+			Health:   tracker,
+			Priority: []string{"firecrawl", "exa", "tavily"},
+		})
+		req := search.Request{Query: "q", IncludeContent: true, IncludeAnswer: new(false)}
+		exp, err := agg.Explain(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Explain() error = %v", err)
+		}
+		wantReason := "Firecrawl unavailable, content query falls back to Exa"
+		if exp.Provider != "exa" || exp.Reason != wantReason || !exp.IncludeContent {
+			t.Fatalf("explanation = %+v, want exa reason %q", exp, wantReason)
+		}
+		resp, err := agg.Search(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "exa" {
+			t.Fatalf("ProviderUsed = %q, want exa", resp.ProviderUsed)
+		}
+		if firecrawl.Calls() != 0 || exa.Calls() != 1 || tavily.Calls() != 0 {
+			t.Fatalf("calls firecrawl=%d exa=%d tavily=%d, want 0/1/0",
+				firecrawl.Calls(), exa.Calls(), tavily.Calls())
+		}
+	})
+
+	t.Run("unhealthy top priority content provider falls to next healthy", func(t *testing.T) {
+		t.Parallel()
+		tracker := health.NewTracker()
+		markUnhealthy(tracker, "tavily")
+		tavily := &stubProvider{name: "tavily"}
+		exa := &stubProvider{name: "exa"}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Health:   tracker,
+			Priority: []string{"tavily", "exa"},
+		})
+		req := search.Request{Query: "q", IncludeContent: true, IncludeAnswer: new(false)}
+		exp, err := agg.Explain(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Explain() error = %v", err)
+		}
+		wantReason := "Firecrawl not configured, content query falls back to Exa"
+		if exp.Provider != "exa" || exp.Reason != wantReason || !exp.IncludeContent {
+			t.Fatalf("explanation = %+v, want exa reason %q", exp, wantReason)
+		}
+		resp, err := agg.Search(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "exa" {
+			t.Fatalf("ProviderUsed = %q, want exa", resp.ProviderUsed)
+		}
+		if tavily.Calls() != 0 || exa.Calls() != 1 {
+			t.Fatalf("calls tavily=%d exa=%d, want 0/1", tavily.Calls(), exa.Calls())
+		}
+	})
+
+	t.Run("no healthy content provider falls through to degraded route", func(t *testing.T) {
+		t.Parallel()
+		tracker := health.NewTracker()
+		markUnhealthy(tracker, "firecrawl")
+		markUnhealthy(tracker, "exa")
+		firecrawl := &stubProvider{name: "firecrawl"}
+		exa := &stubProvider{name: "exa"}
+		agg := search.NewAggregator([]provider.SearchProvider{firecrawl, exa}, search.Options{
+			Timeout:  time.Second,
+			Health:   tracker,
+			Priority: []string{"firecrawl", "exa"},
+		})
+		req := search.Request{Query: "q", IncludeContent: true, IncludeAnswer: new(false)}
+		exp, err := agg.Explain(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Explain() error = %v", err)
+		}
+		wantReason := "Fallback — degraded mode, highest health score"
+		if exp.Provider != "firecrawl" || exp.Reason != wantReason || !exp.IncludeContent {
+			t.Fatalf("explanation = %+v, want degraded firecrawl route", exp)
+		}
+		resp, err := agg.Search(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "firecrawl" || resp.RouteDebug == nil || resp.RouteDebug.Reason != wantReason {
+			t.Fatalf("response = %+v, want degraded firecrawl route", resp)
+		}
+		if firecrawl.Calls() != 1 || exa.Calls() != 0 {
+			t.Fatalf("calls firecrawl=%d exa=%d, want 1/0", firecrawl.Calls(), exa.Calls())
+		}
+	})
+}
+
+func TestSearchVerifyRetainsContentDecisionProvider(t *testing.T) {
+	t.Parallel()
+	tavily := &stubProvider{name: "tavily"}
+	you := &stubProvider{name: "you"}
+	exa := &stubProvider{name: "exa"}
+	firecrawl := &stubProvider{name: "firecrawl"}
+	agg := search.NewAggregator([]provider.SearchProvider{tavily, you, exa, firecrawl}, search.Options{
+		Timeout:  time.Second,
+		Priority: []string{"tavily", "you", "exa", "firecrawl"},
+	})
+	req := search.Request{Query: "React vs Vue", IncludeContent: true}
+	exp, err := agg.Explain(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Explain() error = %v", err)
+	}
+	wantBlend := []string{"tavily", "firecrawl", "you"}
+	if exp.Strategy != "verify" || exp.Provider != "firecrawl" || !exp.IncludeContent ||
+		!slices.Equal(exp.BlendProviders, wantBlend) ||
+		exp.Reason != "Verify tavily+firecrawl+you — corroboration counts attached" {
+		t.Fatalf("explanation = %+v, want verify blend %v retaining firecrawl", exp, wantBlend)
+	}
+	resp, err := agg.Search(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	if resp.ProviderUsed != "verify(tavily+firecrawl+you)" {
+		t.Fatalf("ProviderUsed = %q, want verify(tavily+firecrawl+you)", resp.ProviderUsed)
+	}
+	if resp.RouteDebug == nil || resp.RouteDebug.Reason != exp.Reason {
+		t.Fatalf("RouteDebug = %+v, want reason %q", resp.RouteDebug, exp.Reason)
+	}
+	firecrawlQueries := firecrawl.Queries()
+	if len(firecrawlQueries) != 1 || !firecrawlQueries[0].IncludeContent {
+		t.Fatalf("firecrawl queries = %+v, want one content query", firecrawlQueries)
+	}
+	if exa.Calls() != 0 {
+		t.Fatalf("exa calls = %d, want 0", exa.Calls())
+	}
+}
+
+func TestReciprocalRankFusionNoURLCorroboration(t *testing.T) {
+	t.Parallel()
+
+	t.Run("same no-url item fuses across providers and ranks", func(t *testing.T) {
+		t.Parallel()
+		shared := provider.SearchResult{Title: "Shared no URL", Snippet: fullQualitySnippet}
+		lists := []search.RankedList{
+			{Provider: "tavily", Weight: 1, Items: []provider.SearchResult{shared}},
+			{Provider: "exa", Weight: 0.7, Items: []provider.SearchResult{
+				{Title: "Other", Snippet: fullQualitySnippet},
+				shared,
+			}},
+		}
+		got := search.ReciprocalRankFusion(lists, 10)
+		if len(got) != 2 {
+			t.Fatalf("results = %d, want 2: %+v", len(got), got)
+		}
+		if got[0].Title != "Shared no URL" || got[0].Corroboration != 2 ||
+			!slices.Equal(got[0].CorroboratedBy, []string{"tavily", "exa"}) {
+			t.Fatalf("shared result = %+v, want corroboration 2", got[0])
+		}
+		assertScore(t, "shared no-url", got[0].Score, 1.0/60+0.7/61)
+		if got[1].Title != "Other" || got[1].Corroboration != 1 {
+			t.Fatalf("other result = %+v, want corroboration 1", got[1])
+		}
+	})
+
+	t.Run("no-url content key truncation is utf-8 safe", func(t *testing.T) {
+		t.Parallel()
+		content := strings.Repeat("€", 40)
+		lists := []search.RankedList{
+			{Provider: "tavily", Weight: 1, Items: []provider.SearchResult{
+				{Title: "Unicode", Snippet: "snippet", Content: content},
+			}},
+			{Provider: "exa", Weight: 0.7, Items: []provider.SearchResult{
+				{Title: "  unicode  ", Snippet: "  SNIPPET ", Content: content},
+				{Title: "Other", Snippet: fullQualitySnippet},
+			}},
+		}
+		got := search.ReciprocalRankFusion(lists, 10)
+		if len(got) != 2 {
+			t.Fatalf("results = %d, want 2: %+v", len(got), got)
+		}
+		var fused provider.SearchResult
+		for _, item := range got {
+			if item.Title == "Unicode" || strings.EqualFold(strings.TrimSpace(item.Title), "unicode") {
+				fused = item
+				break
+			}
+		}
+		if fused.Corroboration != 2 || !slices.Equal(fused.CorroboratedBy, []string{"tavily", "exa"}) {
+			t.Fatalf("unicode fusion = %+v, want corroboration 2", fused)
+		}
+		if !utf8.ValidString(fused.Content) || fused.Content != content {
+			t.Fatalf("fused content invalid or changed: %q", fused.Content)
+		}
+	})
+
+	t.Run("empty placeholder is distinct from content-bearing item", func(t *testing.T) {
+		t.Parallel()
+		lists := []search.RankedList{{
+			Provider: "tavily",
+			Weight:   1,
+			Items: []provider.SearchResult{
+				{},
+				{Title: "Content item", Snippet: fullQualitySnippet},
+			},
+		}}
+		got := search.ReciprocalRankFusion(lists, 10)
+		if len(got) != 2 {
+			t.Fatalf("results = %d, want 2: %+v", len(got), got)
+		}
+	})
+}
+
+func TestSearchSingleCitationsDedupeAndSnippet(t *testing.T) {
+	t.Parallel()
+
+	t.Run("provider citations dedupe unconditionally in single mode", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://result.test/a", "Result")},
+				Citations: []provider.Citation{
+					{URL: ""},
+					{Title: "First", URL: "https://cite.test/a?utm_source=t", Snippet: "s1"},
+					{Title: "Dup", URL: "https://CITE.test/a/", Snippet: "dup"},
+				},
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{Timeout: time.Second})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Provider: "tavily"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		want := []provider.Citation{{Title: "First", URL: "https://cite.test/a?utm_source=t", Snippet: "s1"}}
+		if !slices.Equal(resp.Citations, want) {
+			t.Fatalf("Citations = %+v, want %+v", resp.Citations, want)
+		}
+	})
+
+	t.Run("derived single citations include snippet", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{{
+				URL:     "https://derive.test/page",
+				Title:   "Derived",
+				Snippet: fullQualitySnippet,
+			}}}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{Timeout: time.Second})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Provider: "tavily"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		want := []provider.Citation{{
+			Title:   "Derived",
+			URL:     "https://derive.test/page",
+			Snippet: fullQualitySnippet,
+		}}
+		if !slices.Equal(resp.Citations, want) {
+			t.Fatalf("Citations = %+v, want %+v", resp.Citations, want)
+		}
+	})
+}
+
+func TestSearchDomainListPreservesPathCase(t *testing.T) {
+	t.Parallel()
+	stub := &stubProvider{name: "tavily"}
+	agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{
+		Timeout:       time.Second,
+		CacheTTL:      time.Minute,
+		CacheCapacity: 16,
+	})
+	first, err := agg.Search(context.Background(), search.Request{
+		Query:     "path case",
+		Providers: []string{"tavily"},
+		IncludeDomains: provider.StringList{
+			"Example.COM/API/Path",
+			"HTTPS://Docs.Test/Docs/",
+			"example.com/api/path",
+			"example.com/API/Path",
+		},
+	})
+	if err != nil {
+		t.Fatalf("first Search() error = %v", err)
+	}
+	second, err := agg.Search(context.Background(), search.Request{
+		Query:     "path case",
+		Providers: []string{"tavily"},
+		IncludeDomains: provider.StringList{
+			"https://docs.test/Docs/",
+			"example.com/API/Path",
+			"example.com/api/path",
+		},
+	})
+	if err != nil {
+		t.Fatalf("second Search() error = %v", err)
+	}
+	if stub.Calls() != 1 {
+		t.Fatalf("provider calls = %d, want 1 cache hit (host/scheme case only differs)", stub.Calls())
+	}
+	if first.ProviderUsed != second.ProviderUsed {
+		t.Fatalf("ProviderUsed first=%q second=%q", first.ProviderUsed, second.ProviderUsed)
+	}
+	wantInclude := []string{"example.com/API/Path", "example.com/api/path", "https://docs.test/Docs/"}
+	if got := stub.Queries()[0].IncludeDomains; !slices.Equal(got, wantInclude) {
+		t.Fatalf("IncludeDomains = %v, want %v (path case preserved)", got, wantInclude)
+	}
+
+	if _, err := agg.Search(context.Background(), search.Request{
+		Query:          "path case",
+		Providers:      []string{"tavily"},
+		IncludeDomains: provider.StringList{"example.com/api/Path"},
+	}); err != nil {
+		t.Fatalf("third Search() error = %v", err)
+	}
+	if stub.Calls() != 2 {
+		t.Fatalf("provider calls = %d, want 2 (case-sensitive path must not hit cache)", stub.Calls())
+	}
+	if got := stub.Queries()[1].IncludeDomains; !slices.Equal(got, []string{"example.com/api/Path"}) {
+		t.Fatalf("IncludeDomains = %v, want [example.com/api/Path]", got)
+	}
+}
+
+func TestSearchCacheKeyNormalizesRequestFields(t *testing.T) {
+	t.Parallel()
+
+	t.Run("case, whitespace, duplicate and order normalization", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			calls.Add(1)
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://norm.test/a", "Norm")}}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{
+			Timeout:       time.Second,
+			CacheTTL:      time.Minute,
+			CacheCapacity: 16,
+		})
+		first, err := agg.Search(context.Background(), search.Request{
+			Query:          "cache normalize",
+			Providers:      []string{"tavily"},
+			IncludeDomains: provider.StringList{"Example.COM", "docs.test", "example.com", " "},
+			ExcludeDomains: provider.StringList{"Spam.Test", "spam.test"},
+			FromDate:       " 2025-01-01 ",
+			ToDate:         "2025-12-31 ",
+			TimeRange:      " Week ",
+			Country:        "us",
+			SearchDepth:    "ADVANCED",
+		})
+		if err != nil {
+			t.Fatalf("first Search() error = %v", err)
+		}
+		second, err := agg.Search(context.Background(), search.Request{
+			Query:          "cache normalize",
+			Providers:      []string{" TAVILY "},
+			IncludeDomains: provider.StringList{"DOCS.TEST", " example.com "},
+			ExcludeDomains: provider.StringList{"SPAM.TEST"},
+			FromDate:       "2025-01-01",
+			ToDate:         "2025-12-31",
+			TimeRange:      "week",
+			Country:        "US",
+			SearchDepth:    "advanced",
+		})
+		if err != nil {
+			t.Fatalf("second Search() error = %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("provider calls = %d, want 1 cache hit", calls.Load())
+		}
+		if first.ProviderUsed != second.ProviderUsed {
+			t.Fatalf("ProviderUsed first=%q second=%q", first.ProviderUsed, second.ProviderUsed)
+		}
+		q := stub.Queries()[0]
+		if !slices.Equal(q.IncludeDomains, []string{"docs.test", "example.com"}) ||
+			!slices.Equal(q.ExcludeDomains, []string{"spam.test"}) {
+			t.Fatalf("domains = include:%v exclude:%v, want canonicalized", q.IncludeDomains, q.ExcludeDomains)
+		}
+		if q.FromDate != "2025-01-01" || q.ToDate != "2025-12-31" || q.TimeRange != "week" ||
+			q.Country != "US" || q.SearchDepth != "advanced" {
+			t.Fatalf("query fields = %+v, want normalized values", q)
+		}
+	})
+
+	t.Run("resolved intent and strategy share cache key", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			calls.Add(1)
+			return provider.SearchOutput{Results: []provider.SearchResult{fullResult("https://resolve.test/a", "Resolved")}}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{
+			Timeout:       time.Second,
+			CacheTTL:      time.Minute,
+			CacheCapacity: 16,
+		})
+		if _, err := agg.Search(context.Background(), search.Request{Query: "React vs Vue"}); err != nil {
+			t.Fatalf("first Search() error = %v", err)
+		}
+		if _, err := agg.Search(context.Background(), search.Request{
+			Query:    "React vs Vue",
+			Intent:   "comparison",
+			Strategy: "verify",
+		}); err != nil {
+			t.Fatalf("second Search() error = %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("provider calls = %d, want 1 cache hit across resolved intent/strategy", calls.Load())
+		}
+	})
+
+	t.Run("equivalent answer suppression shares cache key", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			calls.Add(1)
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://answer.test/a", "Answer")},
+				Answer:  "provider answer",
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{
+			Timeout:       time.Second,
+			CacheTTL:      time.Minute,
+			CacheCapacity: 16,
+		})
+		first, err := agg.Search(context.Background(), search.Request{
+			Query:          "answer cache",
+			ResponseFormat: "concise",
+		})
+		if err != nil {
+			t.Fatalf("first Search() error = %v", err)
+		}
+		second, err := agg.Search(context.Background(), search.Request{
+			Query:          "answer cache",
+			ResponseFormat: "json",
+			IncludeAnswer:  new(false),
+		})
+		if err != nil {
+			t.Fatalf("second Search() error = %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("provider calls = %d, want 1 cache hit for equivalent answer suppression", calls.Load())
+		}
+		if first.Answer != "" || second.Answer != "" {
+			t.Fatalf("answers = %q/%q, want suppressed", first.Answer, second.Answer)
+		}
+		if q := stub.Queries()[0]; q.IncludeAnswer {
+			t.Fatalf("query IncludeAnswer = %v, want false", q.IncludeAnswer)
+		}
+	})
 }

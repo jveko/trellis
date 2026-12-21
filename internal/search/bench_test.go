@@ -11,7 +11,7 @@ import (
 var benchmarkFuseSink []provider.SearchResult
 
 func BenchmarkFuse(b *testing.B) {
-	names := []string{"tavily", "exa", "brave"}
+	names := []string{"tavily", "exa", "epochal"}
 	const uniqueURLs = 14
 	lists := make([]RankedList, len(names))
 	for s, name := range names {

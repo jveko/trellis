@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,16 +13,17 @@ import (
 )
 
 const (
-	providerHedgeDelay   = 500 * time.Millisecond
 	blendSoftDeadline    = 3500 * time.Millisecond
 	searchTotalTimeout   = 60 * time.Second
-	xaiTimeoutFloor      = 25 * time.Second
 	deepScrapeCount      = 3
 	maxScrapeCount       = 5
 	scrapeMaxConcurrency = 5
 	deepScrapeMaxChars   = 50000
 	maxErrorChars        = 256
+	noResultsCode        = provider.ErrorCode("no_results")
 )
+
+var errNoResults = errors.New("provider returned no results")
 
 func baseWeight(index int) float64 {
 	if index == 0 {
@@ -36,7 +36,6 @@ type dispatchKind int
 
 const (
 	dispatchSingle dispatchKind = iota
-	dispatchHybrid
 	dispatchBlend
 	dispatchVerify
 	dispatchDeep
@@ -49,11 +48,6 @@ type dispatchPlan struct {
 
 func (p dispatchPlan) selectedNames(route routeResult) []string {
 	switch p.kind {
-	case dispatchHybrid:
-		if len(p.blendProviders) > 0 {
-			return p.blendProviders
-		}
-		return []string{"tavily", "xai"}
 	case dispatchBlend, dispatchVerify, dispatchDeep:
 		return p.blendProviders
 	default:
@@ -65,15 +59,8 @@ func (p dispatchPlan) selectedNames(route routeResult) []string {
 }
 
 func (a *Aggregator) planDispatch(p searchParams, route routeResult) dispatchPlan {
-	if route.decision.Provider == "hybrid" {
-		return dispatchPlan{kind: dispatchHybrid, blendProviders: []string{a.preferredWebProvider(), "xai"}}
-	}
-	sources := route.decision.Sources
-	if len(sources) == 0 {
-		sources = p.sources
-	}
-	if a.shouldBlendWebProviders(p.provider, route.decision.Provider, sources, route.strategy, route.intent) {
-		names := a.webBlendCandidates(route.strategy, route.intent, route.decision.Provider)
+	if a.shouldBlendWebProviders(p.provider, route.decision.Provider, route.strategy) {
+		names := a.webBlendCandidates(route.strategy, route.decision.Provider)
 		switch route.strategy {
 		case "verify":
 			return dispatchPlan{kind: dispatchVerify, blendProviders: names}
@@ -87,27 +74,55 @@ func (a *Aggregator) planDispatch(p searchParams, route routeResult) dispatchPla
 }
 
 func (a *Aggregator) dispatch(ctx context.Context, p searchParams, route routeResult, plan dispatchPlan) (*Response, error) {
-	switch plan.kind {
-	case dispatchHybrid:
-		return a.executeHybrid(ctx, p, route)
-	case dispatchVerify:
-		return a.executeBlend(ctx, p, route, plan.blendProviders, p.maxResults, true)
-	case dispatchDeep:
-		return a.executeDeep(ctx, p, route, plan.blendProviders)
-	case dispatchBlend:
-		return a.executeBlend(ctx, p, route, plan.blendProviders, p.maxResults, false)
-	default:
-		return a.executeSingle(ctx, p, route.intent, route.strategy, route.decision, p.maxResults, p.includeAnswer, p.includeContent || route.includeContent, len(a.priority) == 0)
+	if route.strategy == "deep" {
+		budgetCtx, cancel := context.WithTimeout(ctx, searchTotalTimeout)
+		defer cancel()
+		ctx = budgetCtx
 	}
+	var (
+		resp  *Response
+		err   error
+		label string
+	)
+	switch plan.kind {
+	case dispatchVerify:
+		resp, err = a.executeBlend(ctx, p, route, plan.blendProviders, p.maxResults, true)
+		label = strings.Join(plan.blendProviders, "+")
+	case dispatchDeep, dispatchBlend:
+		resp, err = a.executeBlend(ctx, p, route, plan.blendProviders, p.maxResults, false)
+		label = strings.Join(plan.blendProviders, "+")
+	default:
+		resp, err = a.executeSingle(ctx, p, route.intent, route.strategy, route.decision, p.maxResults, p.includeAnswer, p.includeContent || route.includeContent)
+		if resp != nil {
+			label = resp.ProviderUsed
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if route.strategy == "deep" {
+		return a.finalizeDeep(ctx, route, label, resp), nil
+	}
+	return resp, nil
+}
+
+func classifySearchError(err error, timedOut bool) provider.ErrorInfo {
+	if errors.Is(err, errNoResults) {
+		return provider.ErrorInfo{
+			Code:      noResultsCode,
+			Message:   "provider returned no results",
+			Retryable: false,
+			DocsURL:   provider.ErrorsDocsURL + "#" + string(noResultsCode),
+		}
+	}
+	if timedOut {
+		return provider.ClassifyError(context.DeadlineExceeded)
+	}
+	return provider.ClassifyError(err)
 }
 
 func newProviderError(providerName string, err error, timedOut bool) ProviderError {
-	var info provider.ErrorInfo
-	if timedOut {
-		info = provider.ClassifyError(context.DeadlineExceeded)
-	} else {
-		info = provider.ClassifyError(err)
-	}
+	info := classifySearchError(err, timedOut)
 	errText := info.ErrorText()
 	if len([]rune(errText)) > maxErrorChars*2 {
 		errText, _ = provider.Truncate(errText, maxErrorChars*2)
@@ -129,58 +144,13 @@ func newProviderError(providerName string, err error, timedOut bool) ProviderErr
 	}
 }
 
-func (a *Aggregator) fallbackChain(name string) []string {
-	if len(a.priority) == 0 {
-		return defaultFallbackChain(name)
-	}
-	lower := strings.ToLower(strings.TrimSpace(name))
-	out := []string{name}
-	seen := map[string]struct{}{lower: {}}
-	for _, candidate := range a.providerOrderNames() {
-		if _, dup := seen[candidate]; dup {
-			continue
-		}
-		seen[candidate] = struct{}{}
-		out = append(out, candidate)
-	}
-	return out
-}
-
-func defaultFallbackChain(name string) []string {
-	switch name {
-	case "tavily":
-		return []string{"tavily", "exa", "firecrawl", "parallel", "perplexity", "brave", "you"}
-	case "firecrawl":
-		return []string{"firecrawl", "exa", "tavily", "parallel", "perplexity", "brave", "you"}
-	case "exa":
-		return []string{"exa", "firecrawl", "tavily", "parallel", "perplexity", "brave", "you"}
-	case "epochal":
-		return []string{"epochal", "exa", "firecrawl", "tavily", "parallel", "perplexity", "brave", "you"}
-	case "xai":
-		return []string{"xai"}
-	case "brave":
-		return []string{"brave", "tavily", "exa", "firecrawl", "parallel", "perplexity", "you"}
-	case "parallel":
-		return []string{"parallel", "exa", "firecrawl", "perplexity", "tavily", "brave", "you"}
-	case "perplexity":
-		return []string{"perplexity", "exa", "firecrawl", "parallel", "tavily", "brave", "you"}
-	case "you":
-		return []string{"you", "firecrawl", "exa", "parallel", "perplexity", "tavily", "brave"}
-	default:
-		return []string{name}
-	}
-}
-
 type fallbackLeg struct {
 	name     string
 	provider provider.SearchProvider
 }
 
-func (a *Aggregator) attemptTimeout(name string) time.Duration {
+func (a *Aggregator) attemptTimeout() time.Duration {
 	timeout := a.timeout
-	if strings.EqualFold(name, "xai") && timeout < xaiTimeoutFloor {
-		timeout = xaiTimeoutFloor
-	}
 	if a.retryBudget > 0 {
 		timeout += a.retryBudget
 	}
@@ -193,10 +163,13 @@ func (a *Aggregator) callProvider(
 	p provider.SearchProvider,
 	q provider.SearchQuery,
 ) (out provider.SearchOutput, actual string, err error, timedOut bool) {
-	attemptCtx, cancel := context.WithTimeout(ctx, a.attemptTimeout(name))
+	attemptCtx, cancel := context.WithTimeout(ctx, a.attemptTimeout())
 	defer cancel()
 	start := time.Now()
 	out, err = p.Search(attemptCtx, q)
+	if err == nil && len(out.Results) == 0 {
+		err = errNoResults
+	}
 	elapsed := time.Since(start)
 	actual = p.Name()
 
@@ -209,31 +182,25 @@ func (a *Aggregator) callProvider(
 	} else if !errors.Is(ctx.Err(), context.Canceled) {
 		lower := strings.ToLower(actual)
 		a.health.Record(lower, false, elapsed)
-		info := provider.ClassifyError(err)
-		if timedOut {
-			info = provider.ClassifyError(context.DeadlineExceeded)
-		}
+		info := classifySearchError(err, timedOut)
 		a.health.RecordProviderError(lower, string(info.Code), info.StatusCode, info.ErrorText())
 	}
 	return out, actual, err, timedOut
 }
 
-func deriveSingleCitations(results []provider.SearchResult) []provider.Citation {
-	var derived []provider.Citation
+func deriveCitations(results []provider.SearchResult) []provider.Citation {
+	derived := make([]provider.Citation, 0, len(results))
 	for _, result := range results {
 		if result.URL == "" {
 			continue
 		}
-		derived = append(derived, provider.Citation{Title: result.Title, URL: result.URL})
+		derived = append(derived, provider.Citation{
+			Title:   result.Title,
+			URL:     result.URL,
+			Snippet: result.Snippet,
+		})
 	}
-	return DedupeCitations(derived)
-}
-
-func defaultResultSource(sources []string) string {
-	if containsString(sources, "x") && !containsString(sources, "web") {
-		return "x"
-	}
-	return "web"
+	return derived
 }
 
 func (a *Aggregator) singleSuccess(
@@ -252,28 +219,24 @@ func (a *Aggregator) singleSuccess(
 	results := make([]provider.SearchResult, n)
 	copy(results, out.Results[:n])
 
-	sources := decision.Sources
-	if len(sources) == 0 {
-		sources = p.sources
-	}
-	defaultSource := defaultResultSource(sources)
 	for i := range results {
 		if results[i].Provider == "" {
 			results[i].Provider = actual
 		}
 		if results[i].Source == "" {
-			results[i].Source = defaultSource
+			results[i].Source = "web"
 		}
 	}
 
 	answer := ""
-	if includeAnswer && p.responseFormat != "concise" {
+	if includeAnswer && p.responseFormat != "concise" && supportsAnswer(actual) {
 		answer = out.Answer
 	}
 	citations := out.Citations
 	if len(citations) == 0 {
-		citations = deriveSingleCitations(results)
+		citations = deriveCitations(results)
 	}
+	citations = DedupeCitations(citations)
 	return &Response{
 		Query:        p.query,
 		ProviderUsed: actual,
@@ -295,7 +258,7 @@ func (a *Aggregator) executeSingle(
 	intent, strategy string,
 	decision routeDecision,
 	maxResults int,
-	includeAnswer, includeContent, hedge bool,
+	includeAnswer, includeContent bool,
 ) (*Response, error) {
 	if decision.Provider == "" {
 		return nil, &AllFailedError{Errors: []ProviderError{noProviderError("unknown")}}
@@ -315,242 +278,81 @@ func (a *Aggregator) executeSingle(
 		return nil, &AllFailedError{Errors: []ProviderError{noProviderError(decision.Provider)}}
 	}
 
-	q := buildSearchQuery(p, intent, strategy, p.mode, decision, maxResults, includeAnswer, includeContent)
-
-	if len(available) == 1 || !hedge {
-		providerErrors := make([]ProviderError, 0, len(available))
-		for _, leg := range available {
-			out, actual, err, timedOut := a.callProvider(budgetCtx, leg.name, leg.provider, q)
-			if err == nil {
-				return a.singleSuccess(p, intent, strategy, decision, maxResults, includeAnswer, actual, out), nil
-			}
-			providerErrors = append(providerErrors, newProviderError(leg.name, err, timedOut))
-		}
-		return nil, &AllFailedError{Errors: providerErrors}
-	}
-
-	primary := available[0]
-	secondary := available[1]
-	rest := available[2:]
-
-	hctx, cancelHedge := context.WithCancel(budgetCtx)
-	defer cancelHedge()
-
-	type hedgeResult struct {
-		leg      fallbackLeg
-		out      provider.SearchOutput
-		actual   string
-		err      error
-		timedOut bool
-	}
-	resultsCh := make(chan hedgeResult, 2)
-	startLeg := func(leg fallbackLeg) {
-		go func() {
-			out, actual, err, timedOut := a.callProvider(hctx, leg.name, leg.provider, q)
-			resultsCh <- hedgeResult{leg: leg, out: out, actual: actual, err: err, timedOut: timedOut}
-		}()
-	}
-
-	startLeg(primary)
-	timer := time.NewTimer(providerHedgeDelay)
-	defer timer.Stop()
-	timerCh := timer.C
-	secondaryStarted := false
-	primaryDone := false
-	secondaryDone := false
-	var primaryErr, secondaryErr *ProviderError
-
-	for {
-		select {
-		case res := <-resultsCh:
-			if res.leg.name == primary.name && !primaryDone {
-				if res.err == nil {
-					cancelHedge()
-					return a.singleSuccess(p, intent, strategy, decision, maxResults, includeAnswer, res.actual, res.out), nil
-				}
-				primaryDone = true
-				pe := newProviderError(res.leg.name, res.err, res.timedOut)
-				primaryErr = &pe
-				if !secondaryStarted {
-					if timerCh != nil {
-						timer.Stop()
-						timerCh = nil
-					}
-					secondaryStarted = true
-					startLeg(secondary)
-				}
-				if secondaryDone {
-					goto restPhase
-				}
-			} else if res.leg.name == secondary.name && !secondaryDone {
-				if res.err == nil {
-					cancelHedge()
-					return a.singleSuccess(p, intent, strategy, decision, maxResults, includeAnswer, res.actual, res.out), nil
-				}
-				secondaryDone = true
-				pe := newProviderError(res.leg.name, res.err, res.timedOut)
-				secondaryErr = &pe
-				if primaryDone {
-					goto restPhase
-				}
-			}
-		case <-timerCh:
-			timerCh = nil
-			if !secondaryStarted && !primaryDone {
-				secondaryStarted = true
-				startLeg(secondary)
-			}
-		}
-	}
-
-restPhase:
-	cancelHedge()
 	providerErrors := make([]ProviderError, 0, len(available))
-	if primaryErr != nil {
-		providerErrors = append(providerErrors, *primaryErr)
-	}
-	if secondaryErr != nil {
-		providerErrors = append(providerErrors, *secondaryErr)
-	}
-	for _, leg := range rest {
+	for _, leg := range available {
+		q := buildSearchQuery(p, intent, strategy, p.mode, leg.name, maxResults, includeAnswer, includeContent)
 		out, actual, err, timedOut := a.callProvider(budgetCtx, leg.name, leg.provider, q)
 		if err == nil {
-			return a.singleSuccess(p, intent, strategy, decision, maxResults, includeAnswer, actual, out), nil
+			resp := a.singleSuccess(p, intent, strategy, decision, maxResults, includeAnswer, actual, out)
+			// Quality-first auto routing: when the primary provider cannot
+			// produce an answer, request one from the first healthy
+			// answer-capable provider in priority order. Explicit provider
+			// selections stay untouched.
+			if includeAnswer && p.responseFormat != "concise" && strings.TrimSpace(resp.Answer) == "" &&
+				p.provider == "auto" && len(p.providers) == 0 {
+				a.enrichSingleAnswer(budgetCtx, p, intent, strategy, maxResults, actual, resp)
+			}
+			return resp, nil
 		}
 		providerErrors = append(providerErrors, newProviderError(leg.name, err, timedOut))
 	}
 	return nil, &AllFailedError{Errors: providerErrors}
 }
 
-func providerErrorsFrom(err error, fallbackProvider string) []ProviderError {
-	if err == nil {
-		return nil
+// answerEnrichTimeout bounds the optional answer-enrichment call made after a
+// primary single-provider search succeeds.
+const answerEnrichTimeout = 8 * time.Second
+
+func (a *Aggregator) enrichSingleAnswer(
+	ctx context.Context,
+	p searchParams,
+	intent, strategy string,
+	maxResults int,
+	primary string,
+	resp *Response,
+) {
+	primary = strings.ToLower(strings.TrimSpace(primary))
+	for _, name := range a.autoOrderNames() {
+		name = strings.ToLower(name)
+		if name == primary || !supportsAnswer(name) || !a.canServe(name) || !a.health.Healthy(name) {
+			continue
+		}
+		prov, ok := a.lookupProvider(name)
+		if !ok || !supportsSearch(prov) {
+			continue
+		}
+		answerCtx, cancel := context.WithTimeout(ctx, answerEnrichTimeout)
+		out, _, err, _ := a.callProvider(
+			answerCtx,
+			name,
+			prov,
+			buildSearchQuery(p, intent, strategy, p.mode, name, maxResults, true, false),
+		)
+		cancel()
+		if err != nil || strings.TrimSpace(out.Answer) == "" {
+			continue
+		}
+		resp.Answer = out.Answer
+		if len(out.Citations) > 0 || len(out.Results) > 0 {
+			cites := out.Citations
+			if len(cites) == 0 {
+				cites = deriveCitations(out.Results)
+			}
+			resp.Citations = DedupeCitations(resp.Citations, cites)
+		}
+		return
 	}
-	var allFailed *AllFailedError
-	if errors.As(err, &allFailed) && len(allFailed.Errors) > 0 {
-		return append([]ProviderError(nil), allFailed.Errors...)
-	}
-	return []ProviderError{newProviderError(fallbackProvider, err, errors.Is(err, context.DeadlineExceeded))}
 }
 
-type multiLegResult struct {
-	response *Response
-	errs     []ProviderError
-	ok       bool
-}
-
-func (a *Aggregator) executeHybrid(ctx context.Context, p searchParams, route routeResult) (*Response, error) {
-	maxResults := p.maxResults
-	preferredWeb := a.preferredWebProvider()
-	var web, social multiLegResult
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		pWeb := p
-		pWeb.sources = []string{"web"}
-		decision := routeDecision{Provider: preferredWeb, Reason: "Hybrid web search", Sources: []string{"web"}}
-		resp, err := a.executeSingle(ctx, pWeb, route.intent, route.strategy, decision, maxResults, p.includeAnswer, p.includeContent, false)
-		if err != nil {
-			web = multiLegResult{errs: providerErrorsFrom(err, preferredWeb)}
-			return
-		}
-		web = multiLegResult{response: resp, ok: true}
-	}()
-
-	go func() {
-		defer wg.Done()
-		pSocial := p
-		pSocial.mode = "social"
-		pSocial.sources = []string{"x"}
-		socialMax := maxResults
-		if socialMax > 5 {
-			socialMax = 5
-		}
-		decision := routeDecision{Provider: "xai", Reason: "Hybrid social search", Sources: []string{"x"}}
-		resp, err := a.executeSingle(ctx, pSocial, "status", "fast", decision, socialMax, p.includeAnswer, p.includeContent, false)
-		if err != nil {
-			social = multiLegResult{errs: providerErrorsFrom(err, "xai")}
-			return
-		}
-		social = multiLegResult{response: resp, ok: true}
-	}()
-
-	wg.Wait()
-
-	if !web.ok && !social.ok {
-		perrs := make([]ProviderError, 0, len(web.errs)+len(social.errs))
-		perrs = append(perrs, web.errs...)
-		perrs = append(perrs, social.errs...)
-		if len(perrs) == 0 {
-			perrs = append(perrs, ProviderError{Provider: "hybrid", Message: "hybrid search failed: web and social providers unavailable", Error: "hybrid search failed: web and social providers unavailable", Code: provider.ErrorCodeUpstreamUnavailable, Hint: "call trellis_health and retry with strategy=fast or a specific provider", Retryable: true})
-		}
-		return nil, &AllFailedError{Errors: perrs}
-	}
-
-	webProvider := preferredWeb
-	var webItems []provider.SearchResult
-	var webAnswer string
-	if web.ok {
-		if web.response.ProviderUsed != "" {
-			webProvider = web.response.ProviderUsed
-		}
-		webItems = web.response.Results
-		webAnswer = web.response.Answer
-	}
-	socialProvider := "xai"
-	var socialItems []provider.SearchResult
-	if social.ok {
-		if social.response.ProviderUsed != "" {
-			socialProvider = social.response.ProviderUsed
-		}
-		socialItems = social.response.Results
-	}
-
-	webWeight := baseWeight(0) * a.providerWeight(webProvider) * a.health.ClampWeight(strings.ToLower(webProvider))
-	socialWeight := baseWeight(1) * a.providerWeight(socialProvider) * a.health.ClampWeight(strings.ToLower(socialProvider))
-	lists := []RankedList{
-		{Provider: webProvider, Items: webItems, Weight: webWeight},
-		{Provider: socialProvider, Items: socialItems, Weight: socialWeight},
-	}
-	merged := fuseAndDedupe(lists, maxResults)
-
-	answer := ""
-	if p.includeAnswer && p.responseFormat != "concise" && web.ok {
-		answer = webAnswer
-	}
-	citationLists := make([][]provider.Citation, 0, 2)
-	if web.ok {
-		citationLists = append(citationLists, web.response.Citations)
-	}
-	if social.ok {
-		citationLists = append(citationLists, social.response.Citations)
-	}
-	citations := DedupeCitations(citationLists...)
-
-	var providerErrors []ProviderError
-	if !web.ok {
-		providerErrors = append(providerErrors, web.errs...)
-	}
-	if !social.ok {
-		providerErrors = append(providerErrors, social.errs...)
-	}
-
-	return &Response{
-		Query:          p.query,
-		ProviderUsed:   "hybrid",
-		Results:        merged,
-		Answer:         answer,
-		Citations:      citations,
-		RouteDebug:     &RouteDebug{Intent: route.intent, Strategy: route.strategy, Reason: "Hybrid web + social"},
-		ProviderErrors: providerErrors,
-	}, nil
-}
-
+// fuseAndDedupe fuses all ranked lists unbounded, removes near-duplicates, and
+// only then truncates to maxResults so fuzzy dedupe cannot shrink the result
+// count below the requested limit when enough unique items exist.
 func fuseAndDedupe(lists []RankedList, maxResults int) []provider.SearchResult {
-	fused := ReciprocalRankFusion(lists, maxResults)
+	fused := ReciprocalRankFusion(lists, 0)
 	fused = FuzzyDedupe(fused, 0)
+	if maxResults > 0 && len(fused) > maxResults {
+		fused = fused[:maxResults]
+	}
 	if fused == nil {
 		fused = []provider.SearchResult{}
 	}
@@ -619,18 +421,7 @@ func multiLegCitations(legs []directLegOutcome) []provider.Citation {
 			citationLists = append(citationLists, leg.out.Citations)
 			continue
 		}
-		derived := make([]provider.Citation, 0, len(leg.out.Results))
-		for _, result := range leg.out.Results {
-			if result.URL == "" {
-				continue
-			}
-			derived = append(derived, provider.Citation{
-				Title:   result.Title,
-				URL:     result.URL,
-				Snippet: result.Snippet,
-			})
-		}
-		citationLists = append(citationLists, derived)
+		citationLists = append(citationLists, deriveCitations(leg.out.Results))
 	}
 	return DedupeCitations(citationLists...)
 }
@@ -656,17 +447,11 @@ func (a *Aggregator) executeExplicit(
 	names []string,
 ) (*Response, error) {
 	maxResults := p.maxResults
+	includeContent := p.includeContent || strategy == "deep"
 	queries := make([]provider.SearchQuery, len(selected))
 	for i := range selected {
-		name := names[i]
-		lowerName := strings.ToLower(name)
-		decision := routeDecision{
-			Provider:    lowerName,
-			Reason:      "Explicit providers",
-			TavilyTopic: explicitTavilyTopic(lowerName, p.mode, intent),
-			Sources:     p.sources,
-		}
-		queries[i] = buildSearchQuery(p, intent, strategy, p.mode, decision, maxResults, p.includeAnswer, p.includeContent)
+		lowerName := strings.ToLower(strings.TrimSpace(names[i]))
+		queries[i] = buildSearchQuery(p, intent, strategy, p.mode, lowerName, maxResults, p.includeAnswer, includeContent)
 	}
 	legs := a.runDirectLegs(ctx, names, queries)
 	perrs, okCount := collectLegErrors(legs)
@@ -691,7 +476,7 @@ func (a *Aggregator) executeExplicit(
 	answer := ""
 	if p.includeAnswer && p.responseFormat != "concise" {
 		for _, leg := range legs {
-			if leg.ok {
+			if leg.ok && supportsAnswer(leg.name) && leg.out.Answer != "" {
 				answer = leg.out.Answer
 				break
 			}
@@ -727,12 +512,10 @@ func (a *Aggregator) executeBlend(
 	if !verify {
 		includeAnswer = p.includeAnswer
 	}
+	includeContent := p.includeContent || route.includeContent
 	queries := make([]provider.SearchQuery, len(names))
 	for i, name := range names {
-		decision := route.decision
-		decision.Provider = name
-		decision.Reason = "Blended[" + strconv.Itoa(i) + "]: " + name
-		queries[i] = buildSearchQuery(p, route.intent, route.strategy, p.mode, decision, maxResults, includeAnswer, false)
+		queries[i] = buildSearchQuery(p, route.intent, route.strategy, p.mode, name, maxResults, includeAnswer, includeContent)
 	}
 	legs := a.runDirectLegs(ctx, names, queries)
 	perrs, okCount := collectLegErrors(legs)
@@ -753,16 +536,7 @@ func (a *Aggregator) executeBlend(
 		lists[i] = RankedList{Provider: names[i], Items: items, Weight: weight}
 	}
 
-	var fused []provider.SearchResult
-	if verify {
-		fused = CorroborationFusion(lists, maxResults)
-	} else {
-		fused = ReciprocalRankFusion(lists, maxResults)
-	}
-	fused = FuzzyDedupe(fused, 0)
-	if fused == nil {
-		fused = []provider.SearchResult{}
-	}
+	fused := fuseAndDedupe(lists, maxResults)
 
 	label := strings.Join(names, "+")
 	var answer string
@@ -771,8 +545,13 @@ func (a *Aggregator) executeBlend(
 	if verify {
 		providerUsed = "verify(" + label + ")"
 		reason = "Verify " + label + " — corroboration counts attached"
-	} else if includeAnswer && p.responseFormat != "concise" && len(legs) > 0 && legs[0].ok {
-		answer = legs[0].out.Answer
+	} else if includeAnswer && p.responseFormat != "concise" {
+		for _, leg := range legs {
+			if leg.ok && supportsAnswer(leg.name) && leg.out.Answer != "" {
+				answer = leg.out.Answer
+				break
+			}
+		}
 	}
 
 	var providerErrors []ProviderError
@@ -790,20 +569,15 @@ func (a *Aggregator) executeBlend(
 	}, nil
 }
 
-func (a *Aggregator) executeDeep(ctx context.Context, p searchParams, route routeResult, names []string) (*Response, error) {
-	resp, err := a.executeBlend(ctx, p, route, names, p.maxResults, false)
-	if err != nil {
-		return nil, err
-	}
+func (a *Aggregator) finalizeDeep(ctx context.Context, route routeResult, label string, resp *Response) *Response {
 	a.scrapeDeep(ctx, resp.Results, deepScrapeCount)
-	label := strings.Join(names, "+")
 	reason := "Deep " + label + " + content scrape"
 	if resp.RouteDebug != nil {
 		resp.RouteDebug.Reason = reason
 	} else {
 		resp.RouteDebug = &RouteDebug{Intent: route.intent, Strategy: route.strategy, Reason: reason}
 	}
-	return resp, nil
+	return resp
 }
 
 func (a *Aggregator) scrapeDeep(ctx context.Context, items []provider.SearchResult, maxCount int) {
@@ -853,21 +627,31 @@ func (a *Aggregator) scrapeDeep(ctx context.Context, items []provider.SearchResu
 	}
 }
 
-// searchMax resolves and caches maximum-quality requests. A singular Provider
-// is validated but ignored unless Providers plural selects an explicit subset.
+// searchMax resolves and caches maximum-quality requests. Providers plural
+// selects an explicit subset. A singular Provider is validated; arxiv is added
+// to the default all-provider selection only when explicitly requested as the
+// singular provider (other singular providers remain informational).
 func (a *Aggregator) searchMax(ctx context.Context, p searchParams) (*Response, error) {
-	intent := resolveIntent(p.query, p.mode, p.intent, p.sources)
-	selected, names, err := a.maxSelection(p, intent)
+	intent := resolveIntent(p.query, p.mode, p.intent)
+	selected, names, err := a.maxSelection(p)
 	if err != nil {
 		return nil, err
 	}
-	key := cacheKey(p, names)
+	keyParams := p
+	keyParams.intent = intent
+	keyParams.strategy = "max"
+	key := cacheKey(keyParams, names)
 	return a.fetch(ctx, key, p.forceFresh, func(workCtx context.Context) (*Response, error) {
 		return a.executeMax(workCtx, p, intent, selected, names)
 	})
 }
 
-func (a *Aggregator) maxSelection(p searchParams, intent string) ([]provider.SearchProvider, []string, error) {
+func (a *Aggregator) maxSelection(p searchParams) ([]provider.SearchProvider, []string, error) {
+	if p.provider != "auto" {
+		if _, err := a.resolveExplicitProvider(p); err != nil {
+			return nil, nil, err
+		}
+	}
 	if len(p.providers) > 0 {
 		selected, names, err := a.selectExplicitProviders(p.providers)
 		if err != nil {
@@ -878,35 +662,25 @@ func (a *Aggregator) maxSelection(p searchParams, intent string) ([]provider.Sea
 		}
 		return selected, names, nil
 	}
-	if p.provider != "auto" {
-		if _, err := a.resolveExplicitProvider(p, intent, p.sources); err != nil {
-			return nil, nil, err
+	names := a.providerOrderNames()
+	includeArxiv := p.provider == "arxiv" || (len(names) == 1 && names[0] == "arxiv")
+	selected := make([]provider.SearchProvider, 0, len(names))
+	outNames := make([]string, 0, len(names))
+	for _, name := range names {
+		if name == "arxiv" && !includeArxiv {
+			continue
 		}
-	}
-	selected := make([]provider.SearchProvider, 0, len(a.providers))
-	names := make([]string, 0, len(a.providers))
-	for _, prov := range a.providers {
-		if !supportsSearch(prov) {
+		prov, ok := a.lookupProvider(name)
+		if !ok || !supportsSearch(prov) {
 			continue
 		}
 		selected = append(selected, prov)
-		names = append(names, prov.Name())
+		outNames = append(outNames, name)
 	}
 	if len(selected) == 0 {
 		return nil, nil, ErrNoProviders
 	}
-	return selected, names, nil
-}
-
-func maxTavilyTopic(providerName, mode, intent, query string) string {
-	switch {
-	case mode == "news" || intent == "news" || intent == "status":
-		return "news"
-	case isFinanceQuery(query):
-		return "finance"
-	default:
-		return explicitTavilyTopic(providerName, mode, intent)
-	}
+	return selected, outNames, nil
 }
 
 func (a *Aggregator) executeMax(
@@ -922,16 +696,8 @@ func (a *Aggregator) executeMax(
 	maxResults := p.maxResults
 	queries := make([]provider.SearchQuery, len(selected))
 	for i := range selected {
-		name := names[i]
-		lowerName := strings.ToLower(strings.TrimSpace(name))
-		decision := routeDecision{
-			Provider:            lowerName,
-			Reason:              "Maximum",
-			TavilyTopic:         maxTavilyTopic(lowerName, p.mode, intent, p.query),
-			FirecrawlCategories: firecrawlCategories(p.mode, intent),
-			Sources:             p.sources,
-		}
-		queries[i] = buildSearchQuery(p, intent, "max", p.mode, decision, maxResults, p.includeAnswer, true)
+		lowerName := strings.ToLower(strings.TrimSpace(names[i]))
+		queries[i] = buildSearchQuery(p, intent, "max", p.mode, lowerName, maxResults, p.includeAnswer, true)
 	}
 
 	legs := a.runDirectLegsMax(budgetCtx, names, queries)
@@ -952,19 +718,12 @@ func (a *Aggregator) executeMax(
 		weight := baseWeight(i) * a.providerWeight(names[i]) * a.health.ClampWeight(strings.ToLower(names[i]))
 		lists[i] = RankedList{Provider: names[i], Items: items, Weight: weight}
 	}
-	fused := CorroborationFusion(lists, 0)
-	fused = FuzzyDedupe(fused, 0)
-	if len(fused) > maxResults {
-		fused = fused[:maxResults]
-	}
-	if fused == nil {
-		fused = []provider.SearchResult{}
-	}
+	fused := fuseAndDedupe(lists, maxResults)
 
 	answer := ""
 	if p.includeAnswer && p.responseFormat != "concise" {
 		for _, leg := range legs {
-			if leg.ok && leg.out.Answer != "" {
+			if leg.ok && supportsAnswer(leg.name) && leg.out.Answer != "" {
 				answer = leg.out.Answer
 				break
 			}

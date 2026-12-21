@@ -63,12 +63,9 @@ func normalizeShingleText(text string) []string {
 	var b strings.Builder
 	b.Grow(len(text))
 	for _, r := range strings.ToLower(text) {
-		switch {
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			b.WriteRune(r)
-		case unicode.IsSpace(r):
-			b.WriteByte(' ')
-		default:
+		} else {
 			b.WriteByte(' ')
 		}
 	}

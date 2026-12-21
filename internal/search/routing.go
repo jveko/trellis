@@ -2,7 +2,6 @@ package search
 
 import (
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/jveko/trellis/internal/provider"
@@ -66,7 +65,6 @@ var (
 	}
 	financePatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bstock\b`),
-		regexp.MustCompile(`(?i)\bstock market\b`),
 		regexp.MustCompile(`(?i)\bfinancial markets?\b`),
 		regexp.MustCompile(`(?i)\bearnings\b`),
 		regexp.MustCompile(`(?i)\bticker\b`),
@@ -86,11 +84,8 @@ var (
 )
 
 type routeDecision struct {
-	Provider            string
-	Reason              string
-	TavilyTopic         string
-	FirecrawlCategories []string
-	Sources             []string
+	Provider string
+	Reason   string
 }
 
 type routeResult struct {
@@ -98,36 +93,6 @@ type routeResult struct {
 	intent         string
 	strategy       string
 	includeContent bool
-}
-
-type routeRule struct {
-	priority            int
-	provider            string
-	reason              string
-	tavilyTopic         string
-	firecrawlCategories []string
-	sources             []string
-	matchMode           string
-	matchIntent         string
-	matchSources        []string
-}
-
-// routeTable is kept in descending priority order, preserving the reference
-// table's stable ordering among equal-priority rules.
-var routeTable = []routeRule{
-	{priority: 100, provider: "xai", reason: "Social search", matchSources: []string{"x"}, matchMode: "social"},
-	{priority: 90, provider: "tavily", reason: "News search", tavilyTopic: "news", matchMode: "news"},
-	{priority: 85, provider: "tavily", reason: "Document discovery", matchMode: "docs"},
-	{priority: 85, provider: "tavily", reason: "GitHub document discovery", matchMode: "github"},
-	{priority: 85, provider: "tavily", reason: "PDF document discovery", matchMode: "pdf"},
-	{priority: 85, provider: "tavily", reason: "News search (auto-detected)", tavilyTopic: "news", matchIntent: "news"},
-	{priority: 85, provider: "tavily", reason: "Status search", tavilyTopic: "news", matchIntent: "status"},
-	{priority: 80, provider: "firecrawl", reason: "Document search", matchMode: "docs"},
-	{priority: 70, provider: "tavily", reason: "Resource discovery", matchIntent: "resource"},
-	{priority: 60, provider: "tavily", reason: "AI answer", matchIntent: "factual"},
-	{priority: 50, provider: "tavily", reason: "Research", matchMode: "research"},
-	{priority: 40, provider: "firecrawl", reason: "GitHub document fetch", firecrawlCategories: []string{"developer"}, matchMode: "github"},
-	{priority: 10, provider: "tavily", reason: "Default web search", matchSources: []string{"web"}},
 }
 
 func matchesAny(patterns []*regexp.Regexp, query string) bool {
@@ -139,9 +104,9 @@ func matchesAny(patterns []*regexp.Regexp, query string) bool {
 	return false
 }
 
-// resolveIntent detects the query intent using mode overrides, source
+// resolveIntent detects the query intent using explicit intent, mode
 // overrides, and keyword patterns in the reference order.
-func resolveIntent(query, mode, intent string, sources []string) string {
+func resolveIntent(query, mode, intent string) string {
 	if intent != "auto" {
 		return intent
 	}
@@ -152,9 +117,6 @@ func resolveIntent(query, mode, intent string, sources []string) string {
 		return "resource"
 	case "research":
 		return "exploratory"
-	}
-	if len(sources) == 1 && sources[0] == "x" {
-		return "status"
 	}
 	queryLower := strings.ToLower(query)
 	if matchesAny(newsPatterns, queryLower) && !matchesAny(newsNegativePatterns, queryLower) {
@@ -179,15 +141,12 @@ func resolveIntent(query, mode, intent string, sources []string) string {
 }
 
 // resolveStrategy chooses how much evidence to gather for a request.
-func resolveStrategy(mode, intent, strategy string, sources []string) string {
+func resolveStrategy(mode, intent, strategy string) string {
 	if strategy == "maximum" {
 		strategy = "max"
 	}
 	if strategy != "auto" {
 		return strategy
-	}
-	if containsString(sources, "web") && containsString(sources, "x") {
-		return "balanced"
 	}
 	if mode == "research" {
 		return "deep"
@@ -204,7 +163,7 @@ func resolveStrategy(mode, intent, strategy string, sources []string) string {
 // firecrawlCategories maps mode to valid Firecrawl categories. Developer
 // replaces the removed github category; documentation queries stay unfiltered
 // so they are not restricted to academic research sources.
-func firecrawlCategories(mode, intent string) []string {
+func firecrawlCategories(mode string) []string {
 	switch mode {
 	case "github":
 		return []string{"developer"}
@@ -220,29 +179,16 @@ func isFinanceQuery(query string) bool {
 	return matchesAny(financePatterns, query)
 }
 
-// resolveTavilyTopic picks the Tavily topic: explicit news wins, then finance
-// keyword detection, then general.
-func resolveTavilyTopic(decision routeDecision, query string) string {
-	if decision.TavilyTopic == "news" {
+// resolveTopic derives the news/finance/general topic for every search leg.
+func resolveTopic(mode, intent, query string) string {
+	switch {
+	case mode == "news" || intent == "news" || intent == "status":
 		return "news"
-	}
-	if decision.TavilyTopic == "finance" {
+	case isFinanceQuery(query):
 		return "finance"
+	default:
+		return "general"
 	}
-	if isFinanceQuery(query) {
-		return "finance"
-	}
-	if decision.TavilyTopic != "" {
-		return decision.TavilyTopic
-	}
-	return "general"
-}
-
-func explicitTavilyTopic(providerName, mode, intent string) string {
-	if providerName == "tavily" && (mode == "news" || intent == "news" || intent == "status") {
-		return "news"
-	}
-	return "general"
 }
 
 func containsString(list []string, target string) bool {
@@ -254,95 +200,72 @@ func containsString(list []string, target string) bool {
 	return false
 }
 
-func sourcesOverlap(a, b []string) bool {
-	for _, item := range a {
-		if containsString(b, item) {
-			return true
-		}
+// supportsAnswer reports whether the provider's registry contract honors
+// answer synthesis. Unknown provider names (for example test stubs) default to
+// allowing answers.
+func supportsAnswer(name string) bool {
+	info, ok := provider.ProviderInfoByName(name)
+	if !ok {
+		return true
 	}
-	return false
+	return info.SearchCaps.Answer
 }
 
-func (a *Aggregator) resolveExplicitProvider(p searchParams, intent string, sources []string) (routeDecision, error) {
-	raw := p.provider
-	providerName := raw
-	if raw == "social" {
-		providerName = "xai"
+// supportsContent reports whether the provider's registry contract honors
+// inline content. Unknown provider names (for example test stubs) default to
+// allowing content.
+func supportsContent(name string) bool {
+	info, ok := provider.ProviderInfoByName(name)
+	if !ok {
+		return true
 	}
+	return info.SearchCaps.Content
+}
+
+func (a *Aggregator) resolveExplicitProvider(p searchParams) (routeDecision, error) {
+	providerName := p.provider
 	if !a.canServe(providerName) {
 		return routeDecision{}, &UnknownProviderError{Name: providerName}
 	}
-
-	decision := routeDecision{
-		Provider:    providerName,
-		Reason:      "Explicitly specified " + providerName,
-		TavilyTopic: explicitTavilyTopic(providerName, p.mode, intent),
-		Sources:     sources,
-	}
-	if raw == "social" {
-		decision.Reason += " (social alias)"
-	}
-	if providerName == "firecrawl" {
-		decision.FirecrawlCategories = firecrawlCategories(p.mode, intent)
-	}
-	return decision, nil
+	return routeDecision{
+		Provider: providerName,
+		Reason:   "Explicitly specified " + providerName,
+	}, nil
 }
 
-func (a *Aggregator) resolveContentProvider(mode, intent string, sources []string) (routeDecision, bool) {
-	if !a.canServe("firecrawl") && a.canServe("exa") {
+func providerDisplayName(name string) string {
+	if name == "" {
+		return ""
+	}
+	return strings.ToUpper(name[:1]) + name[1:]
+}
+
+func (a *Aggregator) resolveContentProvider() (routeDecision, bool) {
+	firecrawlConfigured := a.canServe("firecrawl")
+	if firecrawlConfigured && supportsContent("firecrawl") && a.health.Healthy("firecrawl") {
 		return routeDecision{
-			Provider: "exa",
-			Reason:   "Firecrawl not configured, content query falls back to Exa",
-			Sources:  sources,
+			Provider: "firecrawl",
+			Reason:   "Request needs content, prefer Firecrawl search + scrape",
 		}, true
 	}
-	if !a.canServe("firecrawl") && a.canServe("epochal") {
-		return routeDecision{
-			Provider: "epochal",
-			Reason:   "Firecrawl not configured, content query falls back to Epochal",
-			Sources:  sources,
-		}, true
-	}
-	if a.canServe("firecrawl") {
-		return routeDecision{
-			Provider:            "firecrawl",
-			Reason:              "Request needs content, prefer Firecrawl search + scrape",
-			FirecrawlCategories: firecrawlCategories(mode, intent),
-			Sources:             sources,
-		}, true
+	for _, name := range a.autoOrderNames() {
+		if !a.canServe(name) || !supportsContent(name) || !a.health.Healthy(name) {
+			continue
+		}
+		reason := "Firecrawl not configured, content query falls back to " + providerDisplayName(name)
+		if firecrawlConfigured {
+			reason = "Firecrawl unavailable, content query falls back to " + providerDisplayName(name)
+		}
+		return routeDecision{Provider: name, Reason: reason}, true
 	}
 	return routeDecision{}, false
 }
 
-func (a *Aggregator) routeTableMatch(mode, intent string, sources []string) (routeDecision, bool) {
-	for _, rule := range routeTable {
-		if rule.matchMode != "" && mode != rule.matchMode {
-			continue
-		}
-		if rule.matchIntent != "" && intent != rule.matchIntent {
-			continue
-		}
-		if len(rule.matchSources) > 0 && !sourcesOverlap(rule.matchSources, sources) {
-			continue
-		}
-		if !a.canServe(rule.provider) || !a.health.Healthy(rule.provider) {
-			continue
-		}
-		decisionSources := rule.sources
-		if len(decisionSources) == 0 {
-			decisionSources = sources
-		}
-		return routeDecision{
-			Provider:            rule.provider,
-			Reason:              rule.reason,
-			TavilyTopic:         rule.tavilyTopic,
-			FirecrawlCategories: rule.firecrawlCategories,
-			Sources:             decisionSources,
-		}, true
-	}
-	return routeDecision{}, false
-}
-
+// providerOrderNames returns configured search-capable provider names in
+// effective priority order. NewAggregator sorts providers by the effective
+// priority list (Options.Priority or provider.SearchPriority()), so configured
+// order already reflects priority while unlisted providers keep their relative
+// registration order.
 func (a *Aggregator) providerOrderNames() []string {
 	names := make([]string, 0, len(a.providers))
 	seen := make(map[string]struct{}, len(a.providers))
@@ -363,107 +286,76 @@ func (a *Aggregator) providerOrderNames() []string {
 	return names
 }
 
-func (a *Aggregator) orderNames(names []string) []string {
-	if len(a.priority) == 0 || len(names) < 2 {
-		return names
-	}
-	pos := make(map[string]int, len(a.providers))
-	for i, p := range a.providers {
-		pos[strings.ToLower(strings.TrimSpace(p.Name()))] = i
-	}
-	ordered := append([]string(nil), names...)
-	slices.SortStableFunc(ordered, func(x, y string) int {
-		px, okx := pos[strings.ToLower(strings.TrimSpace(x))]
-		py, oky := pos[strings.ToLower(strings.TrimSpace(y))]
-		switch {
-		case okx && oky:
-			return px - py
-		case okx:
-			return -1
-		case oky:
-			return 1
-		default:
-			return 0
-		}
-	})
-	return ordered
-}
-
-func (a *Aggregator) preferredWebProvider() string {
-	if len(a.priority) > 0 {
-		for _, p := range a.providers {
-			name := strings.ToLower(strings.TrimSpace(p.Name()))
-			if name == "" || name == "xai" || !supportsSearch(p) {
-				continue
-			}
-			if a.health.Healthy(name) {
-				return name
-			}
-		}
-	}
-	if a.canServe("tavily") {
-		return "tavily"
-	}
-	for _, p := range a.providers {
-		name := strings.ToLower(strings.TrimSpace(p.Name()))
-		if name != "" && name != "xai" && supportsSearch(p) {
-			return name
-		}
-	}
-	return "tavily"
-}
-
-func (a *Aggregator) priorityRouteDecision(p searchParams, strategy, intent string, sources []string) (routeDecision, bool) {
-	if len(a.priority) == 0 || strategy == "verify" {
-		return routeDecision{}, false
-	}
-	name := ""
-	for _, candidate := range a.providerOrderNames() {
-		if a.canServe(candidate) && a.health.Healthy(candidate) {
-			name = candidate
+// autoOrderNames returns automatic routing candidates in priority order.
+// arXiv is excluded whenever another search provider is configured; it is only
+// selectable automatically when it is the sole configured search provider.
+func (a *Aggregator) autoOrderNames() []string {
+	names := a.providerOrderNames()
+	hasNonArxiv := false
+	for _, name := range names {
+		if name != "arxiv" {
+			hasNonArxiv = true
 			break
 		}
 	}
-	if name == "" {
-		return routeDecision{}, false
+	if !hasNonArxiv {
+		return names
 	}
-	decision := routeDecision{
-		Provider: name,
-		Reason:   "Benchmark priority provider",
-		Sources:  sources,
-	}
-	switch name {
-	case "tavily":
-		decision.TavilyTopic = explicitTavilyTopic(name, p.mode, intent)
-		if isFinanceQuery(p.query) && decision.TavilyTopic == "general" {
-			decision.TavilyTopic = "finance"
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if name == "arxiv" {
+			continue
 		}
-	case "firecrawl":
-		decision.FirecrawlCategories = firecrawlCategories(p.mode, intent)
+		out = append(out, name)
 	}
-	return decision, true
+	return out
 }
 
-func (a *Aggregator) routeFallback(mode, intent string, sources []string) routeDecision {
-	candidates := []string{"tavily", "exa", "epochal", "firecrawl", "parallel", "perplexity", "brave", "you", "xai"}
-	if len(a.priority) > 0 {
-		candidates = a.providerOrderNames()
+func (a *Aggregator) fallbackChain(name string) []string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	chain := make([]string, 0, len(a.providers))
+	if name != "" {
+		chain = append(chain, name)
 	}
-	for _, name := range candidates {
-		if a.canServe(name) && a.health.Healthy(name) {
+	seen := make(map[string]struct{}, len(a.providers))
+	if name != "" {
+		seen[name] = struct{}{}
+	}
+	for _, candidate := range a.autoOrderNames() {
+		if _, dup := seen[candidate]; dup {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		chain = append(chain, candidate)
+	}
+	return chain
+}
+
+func (a *Aggregator) priorityRouteDecision() (routeDecision, bool) {
+	for _, candidate := range a.autoOrderNames() {
+		if a.canServe(candidate) && a.health.Healthy(candidate) {
 			return routeDecision{
-				Provider: name,
-				Reason:   "Fallback — selected available provider",
-				Sources:  sources,
-			}
+				Provider: candidate,
+				Reason:   "Benchmark priority provider",
+			}, true
 		}
 	}
+	return routeDecision{}, false
+}
 
+func (a *Aggregator) routeFallback() routeDecision {
+	candidates := a.autoOrderNames()
 	bestProvider := ""
 	bestScore := -1.0
 	for _, name := range candidates {
 		if !a.canServe(name) {
 			continue
+		}
+		if a.health.Healthy(name) {
+			return routeDecision{
+				Provider: name,
+				Reason:   "Fallback — selected available provider",
+			}
 		}
 		score := a.health.Score(name)
 		if score > bestScore {
@@ -475,102 +367,68 @@ func (a *Aggregator) routeFallback(mode, intent string, sources []string) routeD
 		return routeDecision{
 			Provider: bestProvider,
 			Reason:   "Fallback — degraded mode, highest health score",
-			Sources:  sources,
 		}
 	}
 	return routeDecision{
 		Provider: "",
 		Reason:   "No provider available — all candidates failed",
-		Sources:  sources,
 	}
 }
 
 func (a *Aggregator) routeSearch(p searchParams) (routeResult, error) {
-	sources := p.sources
-	intent := resolveIntent(p.query, p.mode, p.intent, sources)
-	strategy := resolveStrategy(p.mode, intent, p.strategy, sources)
-	if strategy == "max" {
-		return routeResult{
-			decision: routeDecision{
-				Provider: "max",
-				Reason:   "Maximum: all providers + corroboration + content scrape",
-				Sources:  sources,
-			},
-			intent:         intent,
-			strategy:       "max",
-			includeContent: true,
-		}, nil
-	}
+	intent := resolveIntent(p.query, p.mode, p.intent)
+	strategy := resolveStrategy(p.mode, intent, p.strategy)
 	wantsContent := strategy == "deep" || p.includeContent
 
 	if p.provider != "auto" {
-		decision, err := a.resolveExplicitProvider(p, intent, sources)
+		decision, err := a.resolveExplicitProvider(p)
 		if err != nil {
 			return routeResult{}, err
 		}
-		return routeResult{decision: decision, intent: intent, strategy: strategy}, nil
-	}
-
-	if containsString(sources, "web") && containsString(sources, "x") {
 		return routeResult{
-			decision: routeDecision{Provider: "hybrid", Reason: "Request both web and X results", Sources: sources},
-			intent:   intent,
-			strategy: strategy,
-		}, nil
-	}
-
-	if p.mode == "social" || containsString(sources, "x") {
-		return routeResult{
-			decision: routeDecision{Provider: "xai", Reason: "Social sentiment / X search better suited for xAI", Sources: []string{"x"}},
-			intent:   intent,
-			strategy: strategy,
-		}, nil
-	}
-
-	if len(p.allowedXHandles) > 0 || len(p.excludedXHandles) > 0 {
-		return routeResult{
-			decision: routeDecision{Provider: "xai", Reason: "X handle filter conditions detected", Sources: []string{"x"}},
-			intent:   intent,
-			strategy: strategy,
+			decision:       decision,
+			intent:         intent,
+			strategy:       strategy,
+			includeContent: p.includeContent || strategy == "deep",
 		}, nil
 	}
 
 	if wantsContent {
-		if decision, ok := a.resolveContentProvider(p.mode, intent, sources); ok {
-			return routeResult{decision: decision, intent: intent, strategy: strategy, includeContent: true}, nil
+		if decision, ok := a.resolveContentProvider(); ok {
+			return routeResult{
+				decision:       decision,
+				intent:         intent,
+				strategy:       strategy,
+				includeContent: true,
+			}, nil
 		}
 	}
 
-	if decision, ok := a.priorityRouteDecision(p, strategy, intent, sources); ok {
-		return routeResult{decision: decision, intent: intent, strategy: strategy}, nil
+	if decision, ok := a.priorityRouteDecision(); ok {
+		return routeResult{
+			decision:       decision,
+			intent:         intent,
+			strategy:       strategy,
+			includeContent: wantsContent,
+		}, nil
 	}
 
-	if decision, ok := a.routeTableMatch(p.mode, intent, sources); ok {
-		return routeResult{decision: decision, intent: intent, strategy: strategy}, nil
-	}
-
-	return routeResult{decision: a.routeFallback(p.mode, intent, sources), intent: intent, strategy: strategy}, nil
+	return routeResult{
+		decision:       a.routeFallback(),
+		intent:         intent,
+		strategy:       strategy,
+		includeContent: wantsContent,
+	}, nil
 }
 
-// webBlendCandidates returns the ordered web-search providers for a blended
-// strategy. With an explicit benchmark priority list the list follows priority
-// order (and health); for deep runs the resolved content decision provider is
-// retained when it is outside the top priority pair. Without a priority list
-// the historical Tavily/Firecrawl/Exa blend is preserved.
-func (a *Aggregator) webBlendCandidates(strategy, intent, decision string) []string {
-	if len(a.priority) == 0 {
-		legacy := getLegacyBlendProviders(strategy, intent, a.canServe)
-		filtered := make([]string, 0, len(legacy))
-		for _, name := range legacy {
-			if a.canServe(name) {
-				filtered = append(filtered, name)
-			}
-		}
-		return a.orderNames(filtered)
-	}
-	names := make([]string, 0, 3)
-	for _, name := range a.providerOrderNames() {
-		if name == "" || name == "xai" || !a.canServe(name) || !a.health.Healthy(name) {
+// webBlendCandidates returns the ordered healthy web-search providers for a
+// blended strategy: top two by priority for balanced/deep, top three for
+// verify. Deep and verify runs retain the resolved content decision provider
+// when it is outside the top slots.
+func (a *Aggregator) webBlendCandidates(strategy, decision string) []string {
+	names := make([]string, 0, len(a.providers))
+	for _, name := range a.autoOrderNames() {
+		if !a.canServe(name) || !a.health.Healthy(name) {
 			continue
 		}
 		names = append(names, name)
@@ -582,9 +440,10 @@ func (a *Aggregator) webBlendCandidates(strategy, intent, decision string) []str
 	if strategy == "verify" {
 		limit = 3
 	}
-	if strategy == "deep" && decision != "" && decision != "hybrid" && a.canServe(decision) && decision != "xai" && a.health.Healthy(decision) && len(names) > 0 {
+	if (strategy == "deep" || strategy == "verify") && decision != "" && a.canServe(decision) && a.health.Healthy(decision) {
 		hasDecision := false
-		for _, name := range names[:min(limit, len(names))] {
+		top := min(limit, len(names))
+		for _, name := range names[:top] {
 			if name == decision {
 				hasDecision = true
 				break
@@ -600,11 +459,11 @@ func (a *Aggregator) webBlendCandidates(strategy, intent, decision string) []str
 	return names
 }
 
-func (a *Aggregator) shouldBlendWebProviders(requestedProvider, decisionProvider string, sources []string, strategy, intent string) bool {
-	if requestedProvider != "auto" || containsString(sources, "x") {
+func (a *Aggregator) shouldBlendWebProviders(requestedProvider, decisionProvider, strategy string) bool {
+	if requestedProvider != "auto" {
 		return false
 	}
-	names := a.webBlendCandidates(strategy, intent, decisionProvider)
+	names := a.webBlendCandidates(strategy, decisionProvider)
 	if len(names) < 2 {
 		return false
 	}
@@ -612,50 +471,20 @@ func (a *Aggregator) shouldBlendWebProviders(requestedProvider, decisionProvider
 	case "verify", "deep":
 		return true
 	case "balanced":
-		for _, name := range names {
-			if name == decisionProvider {
-				return true
-			}
-		}
-		return false
+		return containsString(names, decisionProvider)
 	default:
 		return false
-	}
-}
-
-// getLegacyBlendProviders returns the ordered provider list for an aggregator
-// with no explicit priority list.
-func getLegacyBlendProviders(strategy, intent string, canServe func(string) bool) []string {
-	switch strategy {
-	case "verify":
-		providers := []string{"tavily", "firecrawl"}
-		if canServe("exa") {
-			providers = append(providers, "exa")
-		}
-		return providers
-	case "deep":
-		if (intent == "exploratory" || intent == "comparison") && canServe("exa") {
-			return []string{"tavily", "exa"}
-		}
-		return []string{"tavily", "firecrawl"}
-	default:
-		return []string{"tavily", "firecrawl"}
 	}
 }
 
 func buildSearchQuery(
 	p searchParams,
-	intent, strategy, mode string,
-	decision routeDecision,
+	intent, strategy, mode, providerName string,
 	maxResults int,
 	includeAnswer, includeContent bool,
 ) provider.SearchQuery {
-	sources := decision.Sources
-	if len(sources) == 0 {
-		sources = p.sources
-	}
-	topic := resolveTavilyTopic(decision, p.query)
-	categories := firecrawlCategories(mode, intent)
+	topic := resolveTopic(mode, intent, p.query)
+	categories := firecrawlCategories(mode)
 	firecrawlSources := []string{"web"}
 	if topic == "news" {
 		firecrawlSources = []string{"news"}
@@ -666,11 +495,8 @@ func buildSearchQuery(
 		Mode:                mode,
 		Intent:              intent,
 		Strategy:            strategy,
-		Sources:             sources,
 		IncludeDomains:      p.includeDomains,
 		ExcludeDomains:      p.excludeDomains,
-		AllowedXHandles:     p.allowedXHandles,
-		ExcludedXHandles:    p.excludedXHandles,
 		FromDate:            p.fromDate,
 		ToDate:              p.toDate,
 		TimeRange:           p.timeRange,
@@ -678,8 +504,8 @@ func buildSearchQuery(
 		ExactMatch:          p.exactMatch,
 		SearchDepth:         p.searchDepth,
 		ForceFresh:          p.forceFresh,
-		IncludeContent:      includeContent,
-		IncludeAnswer:       includeAnswer,
+		IncludeContent:      includeContent && supportsContent(providerName),
+		IncludeAnswer:       includeAnswer && p.responseFormat != "concise" && supportsAnswer(providerName),
 		TavilyTopic:         topic,
 		FirecrawlCategories: categories,
 		FirecrawlSources:    firecrawlSources,

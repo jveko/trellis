@@ -2,7 +2,6 @@ package search
 
 import (
 	"context"
-	"slices"
 	"strings"
 
 	"github.com/jveko/trellis/internal/provider"
@@ -29,7 +28,6 @@ type RouteExplanation struct {
 	Strategy       string                `json:"strategy"`
 	Provider       string                `json:"provider"`
 	Reason         string                `json:"reason"`
-	Sources        []string              `json:"sources,omitempty"`
 	IncludeContent bool                  `json:"include_content"`
 	BlendProviders []string              `json:"blend_providers,omitempty"`
 	FallbackChain  []string              `json:"fallback_chain,omitempty"`
@@ -46,17 +44,18 @@ func (a *Aggregator) Explain(ctx context.Context, req Request) (*RouteExplanatio
 	if query == "" {
 		return nil, ErrEmptyQuery
 	}
-	if len(a.providers) == 0 {
+	if len(a.providers) == 0 || len(a.providerOrderNames()) == 0 {
 		return nil, ErrNoProviders
 	}
 	p := normalizeParams(req, query)
-	intent := resolveIntent(p.query, p.mode, p.intent, p.sources)
-	strategy := resolveStrategy(p.mode, intent, p.strategy, p.sources)
-	sources := append([]string(nil), p.sources...)
-	slices.Sort(sources)
+	if p.mode == "social" {
+		return nil, &UnknownProviderError{Name: "social"}
+	}
+	intent := resolveIntent(p.query, p.mode, p.intent)
+	strategy := resolveStrategy(p.mode, intent, p.strategy)
 
 	if p.strategy == "max" {
-		_, names, err := a.maxSelection(p, intent)
+		_, names, err := a.maxSelection(p)
 		if err != nil {
 			return nil, err
 		}
@@ -66,14 +65,13 @@ func (a *Aggregator) Explain(ctx context.Context, req Request) (*RouteExplanatio
 			Strategy:       "max",
 			Provider:       "max",
 			Reason:         "Maximum: all providers + corroboration + content scrape",
-			Sources:        sources,
 			IncludeContent: true,
 			BlendProviders: names,
 			Providers:      a.providerExplanations(nameSet(names)),
 		}, nil
 	}
 
-	if len(p.providers) > 0 {
+	if len(p.providers) > 0 && p.provider == "auto" {
 		_, names, err := a.selectExplicitProviders(p.providers)
 		if err != nil {
 			return nil, err
@@ -87,8 +85,7 @@ func (a *Aggregator) Explain(ctx context.Context, req Request) (*RouteExplanatio
 			Strategy:       strategy,
 			Provider:       "blended(" + strings.Join(names, "+") + ")",
 			Reason:         "Explicit providers",
-			Sources:        sources,
-			IncludeContent: p.includeContent,
+			IncludeContent: p.includeContent || strategy == "deep",
 			BlendProviders: names,
 			Providers:      a.providerExplanations(nameSet(names)),
 		}, nil
@@ -104,26 +101,11 @@ func (a *Aggregator) Explain(ctx context.Context, req Request) (*RouteExplanatio
 		Strategy:       route.strategy,
 		Provider:       route.decision.Provider,
 		Reason:         route.decision.Reason,
-		Sources:        sources,
 		IncludeContent: route.includeContent || p.includeContent,
 	}
-	if route.decision.Provider == "" {
-		explanation.Providers = a.providerExplanations(nil)
-		return explanation, nil
-	}
-	if route.decision.Provider == "hybrid" {
-		explanation.Provider = "hybrid"
-		explanation.Reason = route.decision.Reason
-		explanation.Providers = a.providerExplanations(nil)
-		return explanation, nil
-	}
 
-	decisionSources := route.decision.Sources
-	if len(decisionSources) == 0 {
-		decisionSources = p.sources
-	}
-	if a.shouldBlendWebProviders(p.provider, route.decision.Provider, decisionSources, route.strategy, route.intent) {
-		names := a.webBlendCandidates(route.strategy, route.intent, route.decision.Provider)
+	if a.shouldBlendWebProviders(p.provider, route.decision.Provider, route.strategy) {
+		names := a.webBlendCandidates(route.strategy, route.decision.Provider)
 		label := strings.Join(names, "+")
 		explanation.BlendProviders = names
 		switch route.strategy {

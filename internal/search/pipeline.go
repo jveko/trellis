@@ -2,7 +2,6 @@ package search
 
 import (
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -23,18 +22,35 @@ type RankedList struct {
 	Weight   float64
 }
 
-func resultKey(item provider.SearchResult, rank int) string {
+func normalizeNoURLText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	return strings.ToLower(strings.Join(strings.Fields(raw), " "))
+}
+
+func resultKey(item provider.SearchResult) string {
 	if item.URL != "" {
 		if normalized, ok := provider.NormalizeURL(item.URL); ok && normalized != "" {
 			return normalized
 		}
 		return item.URL
 	}
-	content := item.Content
-	if len(content) > noURLLimit {
-		content = content[:noURLLimit]
+	title := normalizeNoURLText(item.Title)
+	snippet := normalizeNoURLText(item.Snippet)
+	content := normalizeNoURLText(item.Content)
+	if content != "" {
+		content, _ = provider.Truncate(content, noURLLimit)
 	}
-	return "__no_url_" + strconv.Itoa(rank) + "_" + item.Title + "_" + item.Snippet + "_" + content
+	if title == "" && snippet == "" && content == "" {
+		return "__no_url_empty"
+	}
+	var b strings.Builder
+	b.WriteString("__no_url_item_")
+	appendKeyField(&b, title)
+	appendKeyField(&b, snippet)
+	appendKeyField(&b, content)
+	return b.String()
 }
 
 func itemQuality(item provider.SearchResult) float64 {
@@ -60,7 +76,7 @@ func fuseLists(lists []RankedList, limit int) []provider.SearchResult {
 	indexByKey := make(map[string]int)
 	for _, list := range lists {
 		for rank, item := range list.Items {
-			key := resultKey(item, rank)
+			key := resultKey(item)
 			contrib := list.Weight * itemQuality(item) / float64(fusionK+rank)
 			idx, exists := indexByKey[key]
 			if !exists {
@@ -124,9 +140,10 @@ func ReciprocalRankFusion(lists []RankedList, limit int) []provider.SearchResult
 }
 
 // CorroborationFusion fuses ranked lists and attaches corroboration counts and
-// the contributing provider names to each result.
+// the contributing provider names to each result. It is a named wrapper over
+// the same fusion implementation used by ReciprocalRankFusion.
 func CorroborationFusion(lists []RankedList, limit int) []provider.SearchResult {
-	return fuseLists(lists, limit)
+	return ReciprocalRankFusion(lists, limit)
 }
 
 // FuzzyDedupe removes near-duplicate results by exact URL, normalized URL,
