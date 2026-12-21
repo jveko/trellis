@@ -16,7 +16,7 @@ var synthesisCitationPattern = regexp.MustCompile(`\[(\d+)\]`)
 // citation sources and validates that the answer only cites listed sources.
 func (a *Aggregator) applySynthesis(ctx context.Context, query string, full *Response) error {
 	if a.synthesizer == nil {
-		return fmt.Errorf("%w: configure xAI", ErrSynthesisUnavailable)
+		return fmt.Errorf("%w: research synthesis is not configured", ErrSynthesisUnavailable)
 	}
 	sources := synthesisSources(full)
 	answer, err := a.synthesizer.Synthesize(ctx, query, sources)
@@ -36,7 +36,7 @@ func synthesisSources(full *Response) []provider.Citation {
 	if len(full.Citations) > 0 {
 		sources = append(sources, full.Citations...)
 	} else {
-		sources = buildCitations(full.WebResults, full.SocialResults)
+		sources = buildCitations(full.WebResults)
 	}
 	contentByURL := make(map[string]string, len(full.ScrapedPages)+len(full.WebResults))
 	for i := range full.ScrapedPages {
@@ -49,16 +49,14 @@ func synthesisSources(full *Response) []provider.Citation {
 			contentByURL[key] = content
 		}
 	}
-	for _, list := range [][]provider.SearchResult{full.WebResults, full.SocialResults} {
-		for i := range list {
-			content := strings.TrimSpace(list[i].Content)
-			if content == "" {
-				continue
-			}
-			if key := normalizedURLKey(list[i].URL); key != "" {
-				if _, exists := contentByURL[key]; !exists {
-					contentByURL[key] = content
-				}
+	for i := range full.WebResults {
+		content := strings.TrimSpace(full.WebResults[i].Content)
+		if content == "" {
+			continue
+		}
+		if key := normalizedURLKey(full.WebResults[i].URL); key != "" {
+			if _, exists := contentByURL[key]; !exists {
+				contentByURL[key] = content
 			}
 		}
 	}

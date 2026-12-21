@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -31,13 +32,9 @@ func (s *stubSearcher) Search(ctx context.Context, req search.Request) (*search.
 	if s.fn != nil {
 		return s.fn(ctx, req)
 	}
-	providerUsed := "tavily"
-	if req.Mode == "social" {
-		providerUsed = "xai"
-	}
 	return &search.Response{
 		Query:        req.Query,
-		ProviderUsed: providerUsed,
+		ProviderUsed: "tavily",
 		Results:      []provider.SearchResult{},
 	}, nil
 }
@@ -80,15 +77,6 @@ func (s *stubExtractor) Calls() []extractCall {
 	return append([]extractCall(nil), s.calls...)
 }
 
-func findSearchCall(calls []search.Request, match func(search.Request) bool) (search.Request, bool) {
-	for _, req := range calls {
-		if match(req) {
-			return req, true
-		}
-	}
-	return search.Request{}, false
-}
-
 func resultFor(url string) provider.SearchResult {
 	return provider.SearchResult{
 		Title:   "Title " + url,
@@ -115,8 +103,8 @@ func TestResearchValidationEmptyQuery(t *testing.T) {
 		if resp != nil {
 			t.Fatalf("query %q response = %+v, want nil", query, resp)
 		}
-		if err == nil || !strings.Contains(err.Error(), "query must not be empty") {
-			t.Fatalf("query %q error = %v, want empty query validation", query, err)
+		if !errors.Is(err, research.ErrEmptyQuery) {
+			t.Fatalf("query %q error = %v, want ErrEmptyQuery", query, err)
 		}
 	}
 	if len(searcher.Calls()) != 0 {
@@ -124,6 +112,73 @@ func TestResearchValidationEmptyQuery(t *testing.T) {
 	}
 	if len(extractor.Calls()) != 0 {
 		t.Fatalf("extractor calls = %d, want 0", len(extractor.Calls()))
+	}
+}
+
+func TestResearchRejectsSocialMode(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		mode     string
+		wantMode string
+		wantMsg  string
+	}{
+		{name: "social", mode: "social", wantMode: "social", wantMsg: "social research is not available"},
+		{name: "social uppercase", mode: " SOCIAL ", wantMode: "social", wantMsg: "social research is not available"},
+		{name: "unknown mode", mode: "instant", wantMode: "instant", wantMsg: `unsupported research mode "instant"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			searcher := &stubSearcher{}
+			extractor := &stubExtractor{}
+			agg := research.NewAggregator(searcher, extractor)
+			resp, err := agg.Research(context.Background(), research.Request{Query: "q", Mode: tc.mode})
+			if resp != nil {
+				t.Fatalf("response = %+v, want nil", resp)
+			}
+			if !errors.Is(err, research.ErrUnsupportedMode) {
+				t.Fatalf("error = %v, want ErrUnsupportedMode", err)
+			}
+			var modeErr *research.ModeError
+			if !errors.As(err, &modeErr) || modeErr.Mode != tc.wantMode {
+				t.Fatalf("error = %v, want *research.ModeError mode %q", err, tc.wantMode)
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("error = %q, want message containing %q", err.Error(), tc.wantMsg)
+			}
+			if len(searcher.Calls()) != 0 || len(extractor.Calls()) != 0 {
+				t.Fatalf("calls searcher=%d extractor=%d, want 0/0", len(searcher.Calls()), len(extractor.Calls()))
+			}
+		})
+	}
+}
+
+func TestResearchRejectsInvalidStrategy(t *testing.T) {
+	t.Parallel()
+	cases := []string{"max", "maximum", "bogus", " MAX "}
+	for _, strategy := range cases {
+		t.Run(strategy, func(t *testing.T) {
+			t.Parallel()
+			searcher := &stubSearcher{}
+			extractor := &stubExtractor{}
+			agg := research.NewAggregator(searcher, extractor)
+			resp, err := agg.Research(context.Background(), research.Request{Query: "q", Strategy: strategy})
+			if resp != nil {
+				t.Fatalf("response = %+v, want nil", resp)
+			}
+			if !errors.Is(err, research.ErrInvalidStrategy) {
+				t.Fatalf("error = %v, want ErrInvalidStrategy", err)
+			}
+			var strategyErr *research.StrategyError
+			wantStrategy := strings.ToLower(strings.TrimSpace(strategy))
+			if !errors.As(err, &strategyErr) || strategyErr.Strategy != wantStrategy {
+				t.Fatalf("error = %v, want *research.StrategyError strategy %q", err, wantStrategy)
+			}
+			if len(searcher.Calls()) != 0 || len(extractor.Calls()) != 0 {
+				t.Fatalf("calls searcher=%d extractor=%d, want 0/0", len(searcher.Calls()), len(extractor.Calls()))
+			}
+		})
 	}
 }
 
@@ -141,12 +196,11 @@ func TestResearchRequestDefaultsAndPassThrough(t *testing.T) {
 		}
 		calls := searcher.Calls()
 		if len(calls) != 1 {
-			t.Fatalf("searcher calls = %d, want 1 (social leg skipped at 0)", len(calls))
+			t.Fatalf("searcher calls = %d, want 1", len(calls))
 		}
 		req := calls[0]
 		if req.Query != "trimmed query" || req.Mode != "web" || req.Intent != "auto" ||
-			req.Strategy != "balanced" || req.MaxResults != 5 ||
-			!strSliceEqual(req.Sources, []string{"web"}) {
+			req.Strategy != "balanced" || req.MaxResults != 5 {
 			t.Fatalf("web request = %+v", req)
 		}
 		if req.IncludeAnswer == nil || !*req.IncludeAnswer {
@@ -156,7 +210,7 @@ func TestResearchRequestDefaultsAndPassThrough(t *testing.T) {
 			req.FromDate != "" || req.ToDate != "" {
 			t.Fatalf("web request had unexpected filters: %+v", req)
 		}
-		if resp.Query != "trimmed query" || len(resp.WebResults) != 0 || len(resp.SocialResults) != 0 ||
+		if resp.Query != "trimmed query" || len(resp.WebResults) != 0 ||
 			len(resp.ScrapedPages) != 0 || len(resp.Citations) != 0 {
 			t.Fatalf("response = %+v", resp)
 		}
@@ -168,39 +222,32 @@ func TestResearchRequestDefaultsAndPassThrough(t *testing.T) {
 		}
 	})
 
-	t.Run("passes fields to web and social legs", func(t *testing.T) {
+	t.Run("passes fields to web search", func(t *testing.T) {
 		t.Parallel()
 		searcher := &stubSearcher{}
 		extractor := &stubExtractor{}
 		agg := research.NewAggregator(searcher, extractor)
 		_, err := agg.Research(context.Background(), research.Request{
-			Query:            "  q  ",
-			Mode:             "news",
-			Intent:           "comparison",
-			Strategy:         "verify",
-			WebMaxResults:    7,
-			SocialMaxResults: 3,
-			IncludeDomains:   provider.StringList{"in.test"},
-			ExcludeDomains:   provider.StringList{"out.test"},
-			AllowedXHandles:  provider.StringList{"@a"},
-			ExcludedXHandles: provider.StringList{"@b"},
-			FromDate:         "2025-01-01",
-			ToDate:           "2025-02-01",
+			Query:          "  q  ",
+			Mode:           "news",
+			Intent:         "comparison",
+			Strategy:       "verify",
+			WebMaxResults:  7,
+			IncludeDomains: provider.StringList{"in.test"},
+			ExcludeDomains: provider.StringList{"out.test"},
+			FromDate:       "2025-01-01",
+			ToDate:         "2025-02-01",
 		})
 		if err != nil {
 			t.Fatalf("Research() error = %v", err)
 		}
 		calls := searcher.Calls()
-		if len(calls) != 2 {
-			t.Fatalf("searcher calls = %d, want 2", len(calls))
+		if len(calls) != 1 {
+			t.Fatalf("searcher calls = %d, want 1", len(calls))
 		}
-		web, ok := findSearchCall(calls, func(r search.Request) bool { return r.Mode != "social" })
-		if !ok {
-			t.Fatalf("no web search call in %+v", calls)
-		}
+		web := calls[0]
 		if web.Query != "q" || web.Mode != "news" || web.Intent != "comparison" ||
 			web.Strategy != "verify" || web.MaxResults != 7 ||
-			!strSliceEqual(web.Sources, []string{"web"}) ||
 			!strSliceEqual(web.IncludeDomains, []string{"in.test"}) ||
 			!strSliceEqual(web.ExcludeDomains, []string{"out.test"}) ||
 			web.FromDate != "2025-01-01" || web.ToDate != "2025-02-01" {
@@ -208,23 +255,6 @@ func TestResearchRequestDefaultsAndPassThrough(t *testing.T) {
 		}
 		if web.IncludeAnswer == nil || !*web.IncludeAnswer {
 			t.Fatalf("web IncludeAnswer = %v, want true", web.IncludeAnswer)
-		}
-		if len(web.AllowedXHandles) != 0 || len(web.ExcludedXHandles) != 0 {
-			t.Fatalf("web request should not carry X handles: %+v", web)
-		}
-		social, ok := findSearchCall(calls, func(r search.Request) bool { return r.Mode == "social" })
-		if !ok {
-			t.Fatalf("no social search call in %+v", calls)
-		}
-		if social.Query != "q" || social.Intent != "status" || social.Strategy != "fast" ||
-			social.MaxResults != 3 || !strSliceEqual(social.Sources, []string{"x"}) ||
-			!strSliceEqual(social.AllowedXHandles, []string{"@a"}) ||
-			!strSliceEqual(social.ExcludedXHandles, []string{"@b"}) ||
-			social.FromDate != "2025-01-01" || social.ToDate != "2025-02-01" {
-			t.Fatalf("social request = %+v", social)
-		}
-		if social.IncludeAnswer != nil {
-			t.Fatalf("social IncludeAnswer = %v, want nil", social.IncludeAnswer)
 		}
 	})
 
@@ -317,52 +347,6 @@ func TestResearchBoundsDefaultsAndClamps(t *testing.T) {
 		}
 	})
 
-	t.Run("social max results skip and clamp", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name    string
-			input   int
-			skipped bool
-			want    int
-		}{
-			{name: "negative skips", input: -5, skipped: true},
-			{name: "zero skips", input: 0, skipped: true},
-			{name: "one runs", input: 1, want: 1},
-			{name: "over max clamps to 10", input: 50, want: 10},
-			{name: "at max", input: 10, want: 10},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				searcher := &stubSearcher{}
-				agg := research.NewAggregator(searcher, &stubExtractor{})
-				if _, err := agg.Research(context.Background(), research.Request{
-					Query:            "q",
-					SocialMaxResults: tc.input,
-				}); err != nil {
-					t.Fatalf("Research() error = %v", err)
-				}
-				calls := searcher.Calls()
-				if tc.skipped {
-					if len(calls) != 1 {
-						t.Fatalf("calls = %d, want 1 (no social leg)", len(calls))
-					}
-					return
-				}
-				if len(calls) != 2 {
-					t.Fatalf("calls = %d, want 2", len(calls))
-				}
-				social, ok := findSearchCall(calls, func(r search.Request) bool { return r.Mode == "social" })
-				if !ok {
-					t.Fatalf("missing social call in %+v", calls)
-				}
-				if social.MaxResults != tc.want {
-					t.Fatalf("social MaxResults = %d, want %d", social.MaxResults, tc.want)
-				}
-			})
-		}
-	})
-
 	t.Run("scrape top n default negative and clamp", func(t *testing.T) {
 		t.Parallel()
 		cases := []struct {
@@ -445,7 +429,7 @@ func TestResearchFailClosedAndEmptySERP(t *testing.T) {
 		if resp == nil {
 			t.Fatal("response = nil")
 		}
-		if len(resp.WebResults) != 0 || len(resp.SocialResults) != 0 ||
+		if len(resp.WebResults) != 0 ||
 			len(resp.ScrapedPages) != 0 || len(resp.Citations) != 0 {
 			t.Fatalf("response = %+v, want empty results", resp)
 		}
@@ -457,42 +441,42 @@ func TestResearchFailClosedAndEmptySERP(t *testing.T) {
 		}
 	})
 
-	t.Run("all legs failing or timing out with no items errors", func(t *testing.T) {
+	t.Run("search errors are wrapped with typed errors preserved", func(t *testing.T) {
 		t.Parallel()
+		allFailed := &search.AllFailedError{Errors: []search.ProviderError{{
+			Provider:  "exa",
+			Message:   "Search is temporarily unavailable.",
+			Error:     "timeout",
+			Code:      provider.ErrorCodeTimeout,
+			Retryable: true,
+		}}}
 		cases := []struct {
-			name      string
-			socialMax int
-			webErr    error
-			socialErr error
+			name   string
+			webErr error
 		}{
-			{name: "web error only", webErr: errors.New("web down")},
-			{name: "web timeout only", webErr: context.DeadlineExceeded},
-			{name: "web and social error", socialMax: 2, webErr: errors.New("web down"), socialErr: errors.New("social down")},
-			{name: "web and social timeout", socialMax: 1, webErr: context.DeadlineExceeded, socialErr: context.DeadlineExceeded},
+			{name: "plain web error", webErr: errors.New("web down")},
+			{name: "web timeout", webErr: context.DeadlineExceeded},
+			{name: "all failed", webErr: allFailed},
+			{name: "no providers", webErr: search.ErrNoProviders},
+			{name: "unknown provider", webErr: &search.UnknownProviderError{Name: "social"}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
-					if req.Mode == "social" {
-						return nil, tc.socialErr
-					}
+				searcher := &stubSearcher{fn: func(_ context.Context, _ search.Request) (*search.Response, error) {
 					return nil, tc.webErr
 				}}
 				extractor := &stubExtractor{}
 				agg := research.NewAggregator(searcher, extractor)
-				resp, err := agg.Research(context.Background(), research.Request{
-					Query:            "q",
-					SocialMaxResults: tc.socialMax,
-				})
+				resp, err := agg.Research(context.Background(), research.Request{Query: "q"})
 				if err == nil {
 					t.Fatalf("Research() error = nil, want failure; resp=%+v", resp)
 				}
 				if resp != nil {
 					t.Fatalf("response = %+v, want nil", resp)
 				}
-				if !strings.Contains(err.Error(), "Research failed") || !strings.Contains(err.Error(), "unavailable") {
-					t.Fatalf("error = %q, want fail-closed message", err.Error())
+				if !errors.Is(err, tc.webErr) || !strings.Contains(err.Error(), "research search") {
+					t.Fatalf("error = %v, want wrapped %v", err, tc.webErr)
 				}
 				if len(extractor.Calls()) != 0 {
 					t.Fatalf("extractor calls = %d, want 0", len(extractor.Calls()))
@@ -501,67 +485,69 @@ func TestResearchFailClosedAndEmptySERP(t *testing.T) {
 		}
 	})
 
-	t.Run("providers consulted excludes sentinels", func(t *testing.T) {
+	t.Run("partial search provider errors are surfaced", func(t *testing.T) {
+		t.Parallel()
+		providerErrs := []search.ProviderError{{
+			Provider:          "exa",
+			Message:           "Search is temporarily unavailable.",
+			Error:             "timeout",
+			Code:              provider.ErrorCodeTimeout,
+			Hint:              "retry later",
+			Retryable:         true,
+			RetryAfterSeconds: 2,
+		}}
+		searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
+			return &search.Response{
+				Query:          req.Query,
+				ProviderUsed:   "tavily",
+				Results:        []provider.SearchResult{resultFor("https://a.test")},
+				ProviderErrors: providerErrs,
+			}, nil
+		}}
+		agg := research.NewAggregator(searcher, &stubExtractor{})
+		resp, err := agg.Research(context.Background(), research.Request{Query: "q"})
+		if err != nil {
+			t.Fatalf("Research() error = %v", err)
+		}
+		if len(resp.ProviderErrors) != 1 || resp.ProviderErrors[0].Provider != "exa" ||
+			resp.ProviderErrors[0].Code != provider.ErrorCodeTimeout || resp.ProviderErrors[0].RetryAfterSeconds != 2 {
+			t.Fatalf("ProviderErrors = %+v, want copied exa timeout", resp.ProviderErrors)
+		}
+		providerErrs[0].Provider = "mutated"
+		if resp.ProviderErrors[0].Provider != "exa" {
+			t.Fatalf("ProviderErrors aliased search response: %+v", resp.ProviderErrors)
+		}
+		if resp.Evidence == nil || resp.Evidence.Partial || resp.Evidence.Summary != "" {
+			t.Fatalf("evidence = %+v, want non-partial without summary", resp.Evidence)
+		}
+	})
+
+	t.Run("providers consulted dedupes and skips blanks", func(t *testing.T) {
 		t.Parallel()
 		searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
-			if req.Mode == "social" {
-				return nil, errors.New("xai unavailable")
-			}
 			return &search.Response{
 				Query:        req.Query,
 				ProviderUsed: "tavily",
 				Results: []provider.SearchResult{
 					{Title: "A", URL: "https://a.test", Snippet: "s", Provider: "exa"},
-					{Title: "B", URL: "https://b.test", Snippet: "s", Provider: "error"},
-					{Title: "C", URL: "https://c.test", Snippet: "s", Provider: "timeout"},
-					{Title: "D", URL: "https://d.test", Snippet: "s", Provider: "empty"},
-					{Title: "E", URL: "https://e.test", Snippet: "s", Provider: "tavily"},
-					{Title: "F", URL: "https://f.test", Snippet: "s", Provider: "exa"},
+					{Title: "B", URL: "https://b.test", Snippet: "s", Provider: "  "},
+					{Title: "C", URL: "https://c.test", Snippet: "s", Provider: "parallel"},
+					{Title: "D", URL: "https://d.test", Snippet: "s", Provider: "tavily"},
+					{Title: "E", URL: "https://e.test", Snippet: "s", Provider: "exa"},
 				},
 			}, nil
 		}}
 		extractor := &stubExtractor{}
 		agg := research.NewAggregator(searcher, extractor)
-		resp, err := agg.Research(context.Background(), research.Request{Query: "q", SocialMaxResults: 1})
+		resp, err := agg.Research(context.Background(), research.Request{Query: "q"})
 		if err != nil {
 			t.Fatalf("Research() error = %v", err)
 		}
-		if len(resp.WebResults) != 6 || len(resp.SocialResults) != 0 {
-			t.Fatalf("web=%d social=%d, want 6 and 0", len(resp.WebResults), len(resp.SocialResults))
+		if len(resp.WebResults) != 5 {
+			t.Fatalf("web results = %d, want 5", len(resp.WebResults))
 		}
-		if resp.Evidence == nil || !strSliceEqual(resp.Evidence.ProvidersConsulted, []string{"tavily", "exa"}) {
-			t.Fatalf("providers consulted = %+v, want [tavily exa]", resp.Evidence)
-		}
-	})
-
-	t.Run("successful social leg excludes failed web sentinel", func(t *testing.T) {
-		t.Parallel()
-		searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
-			if req.Mode == "social" {
-				return &search.Response{
-					Query:        req.Query,
-					ProviderUsed: "xai",
-					Results: []provider.SearchResult{
-						{Title: "S", URL: "https://social.test/x", Snippet: "soc", Provider: "xai"},
-					},
-				}, nil
-			}
-			return nil, errors.New("web down")
-		}}
-		extractor := &stubExtractor{}
-		agg := research.NewAggregator(searcher, extractor)
-		resp, err := agg.Research(context.Background(), research.Request{Query: "q", SocialMaxResults: 1})
-		if err != nil {
-			t.Fatalf("Research() error = %v", err)
-		}
-		if len(resp.WebResults) != 0 || len(resp.SocialResults) != 1 {
-			t.Fatalf("web=%d social=%d, want 0 and 1", len(resp.WebResults), len(resp.SocialResults))
-		}
-		if resp.Evidence == nil || !strSliceEqual(resp.Evidence.ProvidersConsulted, []string{"xai"}) {
-			t.Fatalf("providers consulted = %+v, want [xai]", resp.Evidence)
-		}
-		if len(extractor.Calls()) != 0 {
-			t.Fatalf("extractor calls = %d, want 0 (no web targets)", len(extractor.Calls()))
+		if resp.Evidence == nil || !strSliceEqual(resp.Evidence.ProvidersConsulted, []string{"tavily", "exa", "parallel"}) {
+			t.Fatalf("providers consulted = %+v, want [tavily exa parallel]", resp.Evidence)
 		}
 	})
 }
@@ -770,6 +756,11 @@ func TestResearchExcerptBoundary(t *testing.T) {
 		{name: "over 300 unicode runes no whitespace", content: strings.Repeat("é", 350), want: strings.Repeat("é", 300) + "..."},
 		{name: "word boundary drops partial word", content: longSpaceContent, want: strings.Repeat("x", 100) + " " + strings.Repeat("y", 100) + "..."},
 		{name: "trims trailing whitespace run at boundary", content: trailingSpaceContent, want: strings.Repeat("a", 100) + "   " + strings.Repeat("b", 100) + "..."},
+		{
+			name:    "multibyte whitespace boundary stays valid utf8",
+			content: strings.Repeat("a", 299) + "\u00a0more content after non-breaking space",
+			want:    strings.Repeat("a", 299) + "...",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -794,6 +785,9 @@ func TestResearchExcerptBoundary(t *testing.T) {
 				t.Fatalf("excerpt = %q (runes %d), want %q (runes %d)",
 					page.Excerpt, utf8.RuneCountInString(page.Excerpt), tc.want, utf8.RuneCountInString(tc.want))
 			}
+			if !utf8.ValidString(page.Excerpt) {
+				t.Fatalf("excerpt is not valid UTF-8: %q", page.Excerpt)
+			}
 			if page.Content != tc.content {
 				t.Fatalf("content = %q, want original preserved", page.Content)
 			}
@@ -801,33 +795,22 @@ func TestResearchExcerptBoundary(t *testing.T) {
 	}
 }
 
-func TestResearchCitationsDedupeWebSocial(t *testing.T) {
+func TestResearchCitationsDedupe(t *testing.T) {
 	t.Parallel()
-	var webResults []provider.SearchResult
-	var socialResults []provider.SearchResult
-	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
-		if req.Mode == "social" {
-			return &search.Response{Query: req.Query, ProviderUsed: "xai", Results: socialResults}, nil
-		}
-		return &search.Response{Query: req.Query, ProviderUsed: "tavily", Results: webResults}, nil
-	}}
-	webResults = []provider.SearchResult{
+	webResults := []provider.SearchResult{
 		{Title: "A1", URL: "https://a.test/page?utm_source=web", Snippet: "s1"},
 		{Title: "A2", URL: "https://A.test/page/", Snippet: "s2"},
 		{Title: "Empty", URL: "", Snippet: "s3"},
 		{Title: "B", URL: "https://b.test/x", Snippet: "sb"},
 	}
-	socialResults = []provider.SearchResult{
-		{Title: "A social", URL: "https://a.test/page", Snippet: "sa"},
-		{Title: "C", URL: "https://c.test/?utm_source=social&id=2", Snippet: "sc"},
-		{Title: "B social dup", URL: "https://B.test/x/", Snippet: "sb2"},
-	}
+	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
+		return &search.Response{Query: req.Query, ProviderUsed: "tavily", Results: webResults}, nil
+	}}
 	extractor := &stubExtractor{}
 	agg := research.NewAggregator(searcher, extractor)
 	resp, err := agg.Research(context.Background(), research.Request{
-		Query:            "q",
-		SocialMaxResults: 1,
-		ScrapeTopN:       1,
+		Query:      "q",
+		ScrapeTopN: 1,
 	})
 	if err != nil {
 		t.Fatalf("Research() error = %v", err)
@@ -835,7 +818,6 @@ func TestResearchCitationsDedupeWebSocial(t *testing.T) {
 	want := []provider.Citation{
 		{Title: "A1", URL: "https://a.test/page?utm_source=web", Snippet: "s1"},
 		{Title: "B", URL: "https://b.test/x", Snippet: "sb"},
-		{Title: "C", URL: "https://c.test/?utm_source=social&id=2", Snippet: "sc"},
 	}
 	if len(resp.Citations) != len(want) {
 		t.Fatalf("citations = %+v, want %+v", resp.Citations, want)
@@ -845,6 +827,105 @@ func TestResearchCitationsDedupeWebSocial(t *testing.T) {
 			t.Fatalf("citations[%d] = %+v, want %+v", i, resp.Citations[i], want[i])
 		}
 	}
+}
+
+func TestResearchWebAnswerAndCitationsPropagation(t *testing.T) {
+	t.Parallel()
+
+	webResults := []provider.SearchResult{
+		{Title: "A Title", URL: "https://a.test/page?utm_source=news", Snippet: "A snippet", Provider: "exa"},
+		{Title: "B Title", URL: "https://b.test/page", Snippet: "B snippet", Provider: "exa"},
+	}
+	providerCitations := []provider.Citation{
+		{Title: "Provider A", URL: "https://A.test/page/", Snippet: "provider a"},
+		{Title: "Provider C", URL: "https://c.test/extra", Snippet: "provider c"},
+		{Title: "Provider A Duplicate", URL: "https://a.test/page?utm_source=dup", Snippet: "dup"},
+		{Title: "Provider Blank", URL: "", Snippet: "blank"},
+	}
+	wantCitations := []provider.Citation{
+		{Title: "Provider A", URL: "https://A.test/page/", Snippet: "provider a"},
+		{Title: "Provider C", URL: "https://c.test/extra", Snippet: "provider c"},
+		{Title: "B Title", URL: "https://b.test/page", Snippet: "B snippet"},
+	}
+	assertCitations := func(t *testing.T, got, want []provider.Citation) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("citations = %+v, want %+v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("citation[%d] = %+v, want %+v", i, got[i], want[i])
+			}
+		}
+	}
+	newSearcher := func() *stubSearcher {
+		return &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
+			return &search.Response{
+				Query:        req.Query,
+				ProviderUsed: "exa",
+				Results:      webResults,
+				Citations:    providerCitations,
+				Answer:       "Provider answer [1]",
+			}, nil
+		}}
+	}
+
+	t.Run("fresh response propagates provider answer and merges citations", func(t *testing.T) {
+		t.Parallel()
+		searcher := newSearcher()
+		agg := research.NewAggregator(searcher, &stubExtractor{})
+		resp, err := agg.Research(context.Background(), research.Request{Query: "q"})
+		if err != nil {
+			t.Fatalf("Research() error = %v", err)
+		}
+		if resp.Answer != "Provider answer [1]" {
+			t.Fatalf("Answer = %q, want provider answer", resp.Answer)
+		}
+		assertCitations(t, resp.Citations, wantCitations)
+		if len(resp.WebResults) != 2 {
+			t.Fatalf("WebResults = %d, want 2", len(resp.WebResults))
+		}
+		calls := searcher.Calls()
+		if len(calls) != 1 || calls[0].IncludeAnswer == nil || !*calls[0].IncludeAnswer {
+			t.Fatalf("search requests = %+v, want IncludeAnswer pointer to true", calls)
+		}
+	})
+
+	t.Run("continuation preserves citations and omits provider answer", func(t *testing.T) {
+		t.Parallel()
+		const secret = "research-answer-continuation-secret"
+		searcher := newSearcher()
+		agg := research.NewAggregatorWithOptions(searcher, &stubExtractor{}, research.Options{
+			CursorSecret: secret,
+			PageSize:     1,
+		})
+		first, err := agg.Research(context.Background(), research.Request{Query: "q", ScrapeTopN: 2})
+		if err != nil {
+			t.Fatalf("first Research() error = %v", err)
+		}
+		if first.Answer != "Provider answer [1]" {
+			t.Fatalf("page1 Answer = %q, want provider answer", first.Answer)
+		}
+		assertCitations(t, first.Citations, wantCitations)
+		if first.Pagination == nil || !first.Pagination.HasMore || first.Pagination.Cursor == "" {
+			t.Fatalf("page1 Pagination = %+v, want cursor and has_more", first.Pagination)
+		}
+
+		second, err := agg.Research(context.Background(), research.Request{
+			Query:  "q",
+			Cursor: first.Pagination.Cursor,
+		})
+		if err != nil {
+			t.Fatalf("continuation Research() error = %v", err)
+		}
+		if second.Answer != "" {
+			t.Fatalf("continuation Answer = %q, want omitted", second.Answer)
+		}
+		assertCitations(t, second.Citations, first.Citations)
+		if calls := len(searcher.Calls()); calls != 1 {
+			t.Fatalf("searcher calls = %d, want 1 (continuation uses cache)", calls)
+		}
+	})
 }
 
 func TestResearchCallerCancellation(t *testing.T) {
@@ -930,6 +1011,153 @@ func TestResearchCallerCancellation(t *testing.T) {
 		}
 		if !errors.Is(out.err, context.Canceled) {
 			t.Fatalf("error = %v, want context.Canceled", out.err)
+		}
+	})
+}
+
+func TestResearchCallerCancellationAndDeadlineRace(t *testing.T) {
+	t.Parallel()
+
+	const pageURL = "https://site.test/page"
+
+	t.Run("cancel racing after successful web search", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			callerCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			searcher := &stubSearcher{fn: func(ctx context.Context, _ search.Request) (*search.Response, error) {
+				cancel()
+				<-ctx.Done()
+				return webResultsResponse(pageURL), nil
+			}}
+			extractor := &stubExtractor{}
+			agg := research.NewAggregator(searcher, extractor)
+			resp, err := agg.Research(callerCtx, research.Request{Query: "q", ScrapeTopN: 1})
+			if resp != nil {
+				t.Fatalf("response = %+v, want nil on caller cancellation", resp)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
+			}
+			if len(extractor.Calls()) != 0 {
+				t.Fatalf("extractor calls = %d, want 0", len(extractor.Calls()))
+			}
+		})
+	})
+
+	t.Run("parent deadline racing after successful web search", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			callerCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			searcher := &stubSearcher{fn: func(ctx context.Context, _ search.Request) (*search.Response, error) {
+				<-ctx.Done()
+				return webResultsResponse(pageURL), nil
+			}}
+			extractor := &stubExtractor{}
+			agg := research.NewAggregator(searcher, extractor)
+			resp, err := agg.Research(callerCtx, research.Request{Query: "q", ScrapeTopN: 1})
+			if resp != nil {
+				t.Fatalf("response = %+v, want nil on caller deadline", resp)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+			}
+			if len(extractor.Calls()) != 0 {
+				t.Fatalf("extractor calls = %d, want 0", len(extractor.Calls()))
+			}
+		})
+	})
+
+	t.Run("cancel racing during scrape", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			callerCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered := make(chan struct{}, 1)
+			searcher := &stubSearcher{fn: func(_ context.Context, _ search.Request) (*search.Response, error) {
+				return webResultsResponse(pageURL), nil
+			}}
+			extractor := &stubExtractor{fn: func(ctx context.Context, url string, _ extract.ExtractOptions) (provider.ExtractResult, error) {
+				entered <- struct{}{}
+				<-ctx.Done()
+				return provider.ExtractResult{URL: url, Content: goodScrapedContent(url)}, nil
+			}}
+			agg := research.NewAggregator(searcher, extractor)
+			type outcome struct {
+				resp *research.Response
+				err  error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				resp, err := agg.Research(callerCtx, research.Request{Query: "q", ScrapeTopN: 1})
+				done <- outcome{resp, err}
+			}()
+			<-entered
+			cancel()
+			out := <-done
+			if out.resp != nil {
+				t.Fatalf("response = %+v, want nil on caller cancellation during scrape", out.resp)
+			}
+			if !errors.Is(out.err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", out.err)
+			}
+		})
+	})
+
+	t.Run("parent deadline racing during scrape", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			// The deadline is longer than the reserve plus minimum scrape budget
+			// so scraping starts before the caller's deadline expires.
+			callerCtx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			searcher := &stubSearcher{fn: func(_ context.Context, _ search.Request) (*search.Response, error) {
+				return webResultsResponse(pageURL), nil
+			}}
+			extractor := &stubExtractor{fn: func(_ context.Context, url string, _ extract.ExtractOptions) (provider.ExtractResult, error) {
+				<-callerCtx.Done()
+				return provider.ExtractResult{URL: url, Content: goodScrapedContent(url)}, nil
+			}}
+			agg := research.NewAggregator(searcher, extractor)
+			resp, err := agg.Research(callerCtx, research.Request{Query: "q", ScrapeTopN: 1})
+			if resp != nil {
+				t.Fatalf("response = %+v, want nil on caller deadline during scrape", resp)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+			}
+			if calls := len(extractor.Calls()); calls != 1 {
+				t.Fatalf("extractor calls = %d, want 1", calls)
+			}
+		})
+	})
+}
+
+func TestResearchOuterBudgetTimeoutError(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		searcher := &stubSearcher{fn: func(ctx context.Context, _ search.Request) (*search.Response, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		extractor := &stubExtractor{}
+		agg := research.NewAggregator(searcher, extractor)
+		resp, err := agg.Research(t.Context(), research.Request{Query: "q"})
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil on research timeout", resp)
+		}
+		if err == nil {
+			t.Fatal("error = nil, want research budget timeout error")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v, want errors.Is(context.DeadlineExceeded)", err)
+		}
+		if err.Error() != "Research timed out after 60s" {
+			t.Fatalf("error message = %q, want %q", err.Error(), "Research timed out after 60s")
+		}
+		if len(extractor.Calls()) != 0 {
+			t.Fatalf("extractor calls = %d, want 0", len(extractor.Calls()))
 		}
 	})
 }
@@ -1032,8 +1260,9 @@ func TestResearchPaginationDefaultAndCursorContinuation(t *testing.T) {
 		t.Fatal("page1 Pagination = nil, want page 1 metadata")
 	}
 	if resp1.Pagination.Page != 1 || resp1.Pagination.PageSize != 5 ||
+		resp1.Pagination.Total != 7 ||
 		!resp1.Pagination.HasMore || resp1.Pagination.Cursor == "" {
-		t.Fatalf("page1 Pagination = %+v, want page 1 size 5 has_more true cursor", resp1.Pagination)
+		t.Fatalf("page1 Pagination = %+v, want page 1 size 5 total 7 has_more true cursor", resp1.Pagination)
 	}
 	if resp1.Evidence == nil || !strSliceEqual(resp1.Evidence.ProvidersConsulted, []string{"tavily", "exa"}) {
 		t.Fatalf("page1 evidence = %+v, want [tavily exa]", resp1.Evidence)
@@ -1059,17 +1288,23 @@ func TestResearchPaginationDefaultAndCursorContinuation(t *testing.T) {
 		t.Fatalf("continuation URLs = %v, want %v", got, urls[5:])
 	}
 	if resp2.Pagination == nil || resp2.Pagination.Page != 2 || resp2.Pagination.PageSize != 5 ||
+		resp2.Pagination.Total != 7 ||
 		resp2.Pagination.HasMore || resp2.Pagination.Cursor != "" {
-		t.Fatalf("continuation Pagination = %+v, want final page 2 size 5 no more", resp2.Pagination)
+		t.Fatalf("continuation Pagination = %+v, want final page 2 size 5 total 7 no more", resp2.Pagination)
 	}
 	if resp2.WebResults == nil {
 		t.Fatal("continuation WebResults = nil, want non-nil empty slice for JSON []")
 	}
-	if len(resp2.WebResults) != 0 || len(resp2.SocialResults) != 0 || len(resp2.Citations) != 0 || resp2.Answer != "" {
-		t.Fatalf("continuation leaked original results/answer: %+v", resp2)
+	if len(resp2.WebResults) != 0 || len(resp2.Citations) != 7 || resp2.Answer != "" {
+		t.Fatalf("continuation web results/citations/answer = %d/%d/%q, want 0/7/empty", len(resp2.WebResults), len(resp2.Citations), resp2.Answer)
 	}
 	if resp2.Evidence == nil || !strSliceEqual(resp2.Evidence.ProvidersConsulted, []string{"tavily", "exa"}) {
 		t.Fatalf("continuation evidence = %+v, want providers retained", resp2.Evidence)
+	}
+	for i := range resp1.Citations {
+		if resp2.Citations[i] != resp1.Citations[i] {
+			t.Fatalf("continuation citation[%d] = %+v, want %+v", i, resp2.Citations[i], resp1.Citations[i])
+		}
 	}
 
 	resp3, err := agg.Research(context.Background(), research.Request{Cursor: cursorToken})
@@ -1615,18 +1850,22 @@ func TestResearchSynthesize(t *testing.T) {
 		}
 	})
 
-	t.Run("nil synthesizer returns unavailable error", func(t *testing.T) {
+	t.Run("nil synthesizer returns unavailable error before search", func(t *testing.T) {
 		t.Parallel()
 		searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
 			return &search.Response{Query: req.Query, ProviderUsed: "tavily", Results: []provider.SearchResult{}}, nil
 		}}
-		agg := research.NewAggregator(searcher, &stubExtractor{})
+		extractor := &stubExtractor{}
+		agg := research.NewAggregator(searcher, extractor)
 		resp, err := agg.Research(context.Background(), research.Request{Query: "q", Synthesize: true})
 		if resp != nil {
 			t.Fatalf("response = %+v, want nil", resp)
 		}
-		if !errors.Is(err, research.ErrSynthesisUnavailable) || !strings.Contains(err.Error(), "configure xAI") {
-			t.Fatalf("error = %v, want ErrSynthesisUnavailable with configure hint", err)
+		if !errors.Is(err, research.ErrSynthesisUnavailable) || !strings.Contains(err.Error(), "research synthesis is not configured") {
+			t.Fatalf("error = %v, want ErrSynthesisUnavailable with not configured hint", err)
+		}
+		if len(searcher.Calls()) != 0 || len(extractor.Calls()) != 0 {
+			t.Fatalf("calls searcher=%d extractor=%d, want 0/0 before synthesis preflight error", len(searcher.Calls()), len(extractor.Calls()))
 		}
 	})
 
@@ -1709,8 +1948,8 @@ func TestResearchSynthesize(t *testing.T) {
 		if resp != nil {
 			t.Fatalf("response = %+v, want nil", resp)
 		}
-		if err == nil || !strings.Contains(err.Error(), "cannot synthesize with cursor") {
-			t.Fatalf("error = %v, want cannot synthesize with cursor", err)
+		if !errors.Is(err, research.ErrSynthesizeWithCursor) {
+			t.Fatalf("error = %v, want ErrSynthesizeWithCursor", err)
 		}
 		if len(synth.Calls()) != 0 {
 			t.Fatalf("synth calls = %d, want 0", len(synth.Calls()))
@@ -2038,5 +2277,127 @@ func TestResearchFreshRerunSnapshotsAreIsolated(t *testing.T) {
 
 	if len(searcher.Calls()) != 2 || len(extractor.Calls()) != 14 {
 		t.Fatalf("calls searcher=%d extractor=%d, want 2/14", len(searcher.Calls()), len(extractor.Calls()))
+	}
+}
+
+func TestResearchScrapedPageMetadata(t *testing.T) {
+	t.Parallel()
+	const pageURL = "https://site.test/meta"
+	warnings := []string{"content truncated", "partial robots"}
+	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
+		return webResultsResponse(pageURL), nil
+	}}
+	extractor := &stubExtractor{fn: func(_ context.Context, url string, _ extract.ExtractOptions) (provider.ExtractResult, error) {
+		return provider.ExtractResult{
+			URL:       url,
+			Title:     "Meta",
+			Content:   goodScrapedContent(url),
+			Provider:  "firecrawl",
+			Truncated: true,
+			Warnings:  warnings,
+		}, nil
+	}}
+	agg := research.NewAggregator(searcher, extractor)
+	resp, err := agg.Research(context.Background(), research.Request{Query: "q", ScrapeTopN: 1})
+	if err != nil {
+		t.Fatalf("Research() error = %v", err)
+	}
+	if len(resp.ScrapedPages) != 1 {
+		t.Fatalf("scraped pages = %d, want 1", len(resp.ScrapedPages))
+	}
+	page := resp.ScrapedPages[0]
+	if page.Provider != "firecrawl" || !page.Truncated {
+		t.Fatalf("scraped metadata = provider %q truncated %v, want firecrawl/true", page.Provider, page.Truncated)
+	}
+	if !strSliceEqual(page.Warnings, []string{"content truncated", "partial robots"}) {
+		t.Fatalf("warnings = %v, want copied extract warnings", page.Warnings)
+	}
+	warnings[0] = "mutated"
+	if !strSliceEqual(page.Warnings, []string{"content truncated", "partial robots"}) {
+		t.Fatalf("warnings aliased extract result: %v", page.Warnings)
+	}
+	if resp.Evidence == nil || resp.Evidence.Partial {
+		t.Fatalf("evidence = %+v, want non-partial", resp.Evidence)
+	}
+}
+
+func TestResearchPartialScrapeBudgetPagination(t *testing.T) {
+	t.Parallel()
+	const secret = "partial-budget-secret"
+	urls := makeURLs(7)
+	providerErrs := []search.ProviderError{{
+		Provider:  "exa",
+		Message:   "Search is temporarily unavailable.",
+		Error:     "timeout",
+		Code:      provider.ErrorCodeTimeout,
+		Retryable: true,
+	}}
+	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
+		resp := webResultsResponse(urls...)
+		resp.ProviderErrors = providerErrs
+		return resp, nil
+	}}
+	extractor := &stubExtractor{}
+	agg := research.NewAggregatorWithOptions(searcher, extractor, research.Options{CursorSecret: secret})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	resp1, err := agg.Research(ctx, research.Request{Query: "q", ScrapeTopN: 7})
+	if err != nil {
+		t.Fatalf("fresh Research() error = %v", err)
+	}
+	if len(extractor.Calls()) != 0 {
+		t.Fatalf("extractor calls = %d, want 0 when scrape budget is exhausted", len(extractor.Calls()))
+	}
+	if len(resp1.ScrapedPages) != 5 {
+		t.Fatalf("page1 scraped pages = %d, want 5", len(resp1.ScrapedPages))
+	}
+	for i, page := range resp1.ScrapedPages {
+		if page.URL != urls[i] || page.Error != "Scrape skipped: research time budget nearly exhausted" ||
+			page.ErrorCode != provider.ErrorCodeTimeout || !page.Retryable {
+			t.Fatalf("page1 scraped[%d] = %+v, want skipped timeout page for %q", i, page, urls[i])
+		}
+	}
+	if resp1.Evidence == nil || !resp1.Evidence.Partial || resp1.Evidence.Summary == "" ||
+		!strSliceEqual(resp1.Evidence.ProvidersConsulted, []string{"tavily"}) {
+		t.Fatalf("page1 evidence = %+v, want partial evidence with summary and tavily", resp1.Evidence)
+	}
+	if len(resp1.Citations) != 7 || len(resp1.ProviderErrors) != 1 {
+		t.Fatalf("page1 citations/provider errors = %d/%d, want 7/1", len(resp1.Citations), len(resp1.ProviderErrors))
+	}
+	if resp1.Pagination == nil || resp1.Pagination.Page != 1 || resp1.Pagination.PageSize != 5 ||
+		resp1.Pagination.Total != 7 || !resp1.Pagination.HasMore || resp1.Pagination.Cursor == "" {
+		t.Fatalf("page1 Pagination = %+v, want page 1 size 5 total 7 has_more cursor", resp1.Pagination)
+	}
+
+	resp2, err := agg.Research(context.Background(), research.Request{
+		Query:  "q",
+		Cursor: resp1.Pagination.Cursor,
+	})
+	if err != nil {
+		t.Fatalf("continuation Research() error = %v", err)
+	}
+	if len(resp2.ScrapedPages) != 2 {
+		t.Fatalf("page2 scraped pages = %d, want 2", len(resp2.ScrapedPages))
+	}
+	for i, page := range resp2.ScrapedPages {
+		wantURL := urls[5+i]
+		if page.URL != wantURL || page.ErrorCode != provider.ErrorCodeTimeout {
+			t.Fatalf("page2 scraped[%d] = %+v, want skipped timeout page for %q", i, page, wantURL)
+		}
+	}
+	if resp2.Evidence == nil || !resp2.Evidence.Partial || resp2.Evidence.Summary != resp1.Evidence.Summary ||
+		!strSliceEqual(resp2.Evidence.ProvidersConsulted, []string{"tavily"}) {
+		t.Fatalf("page2 evidence = %+v, want partial evidence preserved from page1 %+v", resp2.Evidence, resp1.Evidence)
+	}
+	if len(resp2.Citations) != 7 || len(resp2.ProviderErrors) != 1 {
+		t.Fatalf("page2 citations/provider errors = %d/%d, want preserved 7/1", len(resp2.Citations), len(resp2.ProviderErrors))
+	}
+	if resp2.Pagination == nil || resp2.Pagination.Page != 2 || resp2.Pagination.PageSize != 5 ||
+		resp2.Pagination.Total != 7 || resp2.Pagination.HasMore || resp2.Pagination.Cursor != "" {
+		t.Fatalf("page2 Pagination = %+v, want final page 2 size 5 total 7 no more", resp2.Pagination)
+	}
+	if len(searcher.Calls()) != 1 || len(extractor.Calls()) != 0 {
+		t.Fatalf("calls searcher=%d extractor=%d, want 1/0", len(searcher.Calls()), len(extractor.Calls()))
 	}
 }

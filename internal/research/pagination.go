@@ -17,19 +17,16 @@ import (
 // requests with the same basis may share a cached full response for cursor
 // continuation.
 type researchBasis struct {
-	Query            string
-	Mode             string
-	Intent           string
-	Strategy         string
-	IncludeDomains   []string
-	ExcludeDomains   []string
-	AllowedXHandles  []string
-	ExcludedXHandles []string
-	FromDate         string
-	ToDate           string
-	WebMax           int
-	SocialMax        int
-	ScrapeTopN       int
+	Query          string
+	Mode           string
+	Intent         string
+	Strategy       string
+	IncludeDomains []string
+	ExcludeDomains []string
+	FromDate       string
+	ToDate         string
+	WebMax         int
+	ScrapeTopN     int
 }
 
 func (b researchBasis) cacheKey() string {
@@ -72,11 +69,12 @@ func (a *Aggregator) paginate(full *Response, basis researchBasis, pageSize int)
 		return nil, fmt.Errorf("create research cursor: %w", err)
 	}
 	page1 := *full
-	page1.ScrapedPages = append([]ScrapedPage(nil), full.ScrapedPages[:pageSize]...)
+	page1.ScrapedPages = cloneScrapedPages(full.ScrapedPages[:pageSize])
 	page1.Pagination = &Pagination{
 		Page:     1,
 		PageSize: pageSize,
 		HasMore:  true,
+		Total:    len(full.ScrapedPages),
 		Cursor:   token,
 	}
 	return &page1, nil
@@ -85,9 +83,6 @@ func (a *Aggregator) paginate(full *Response, basis researchBasis, pageSize int)
 // continueResearch serves a paginated follow-up from the cached full response
 // without re-running search, extraction, or synthesis.
 func (a *Aggregator) continueResearch(req Request) (*Response, error) {
-	if req.Synthesize {
-		return nil, errors.New("cannot synthesize with cursor")
-	}
 	payload, err := a.signer.Decode(req.Cursor)
 	if err != nil {
 		if errors.Is(err, cursor.ErrExpired) {
@@ -113,7 +108,7 @@ func (a *Aggregator) continueResearch(req Request) (*Response, error) {
 	start, end, hasMore := pageBounds(len(full.ScrapedPages), page, pageSize)
 	var pageSlice []ScrapedPage
 	if start < len(full.ScrapedPages) {
-		pageSlice = append([]ScrapedPage(nil), full.ScrapedPages[start:end]...)
+		pageSlice = cloneScrapedPages(full.ScrapedPages[start:end])
 	} else {
 		pageSlice = []ScrapedPage{}
 	}
@@ -133,19 +128,24 @@ func (a *Aggregator) continueResearch(req Request) (*Response, error) {
 	var evidence *Evidence
 	if full.Evidence != nil {
 		evidence = &Evidence{
+			Summary:            full.Evidence.Summary,
 			ProvidersConsulted: cloneSlice(full.Evidence.ProvidersConsulted),
+			Partial:            full.Evidence.Partial,
 		}
 	}
 	reportProgress(req, progressStepComplete, progressMessageComplete)
 	return &Response{
-		Query:        full.Query,
-		WebResults:   []provider.SearchResult{},
-		ScrapedPages: pageSlice,
-		Evidence:     evidence,
+		Query:          full.Query,
+		WebResults:     []provider.SearchResult{},
+		ScrapedPages:   pageSlice,
+		Citations:      cloneSlice(full.Citations),
+		ProviderErrors: cloneSlice(full.ProviderErrors),
+		Evidence:       evidence,
 		Pagination: &Pagination{
 			Page:     page,
 			PageSize: pageSize,
 			HasMore:  hasMore,
+			Total:    len(full.ScrapedPages),
 			Cursor:   nextCursor,
 		},
 	}, nil
@@ -175,9 +175,9 @@ func cloneResponse(src *Response) *Response {
 	}
 	dst := *src
 	dst.WebResults = cloneSlice(src.WebResults)
-	dst.SocialResults = cloneSlice(src.SocialResults)
-	dst.ScrapedPages = cloneSlice(src.ScrapedPages)
+	dst.ScrapedPages = cloneScrapedPages(src.ScrapedPages)
 	dst.Citations = cloneSlice(src.Citations)
+	dst.ProviderErrors = cloneSlice(src.ProviderErrors)
 	if src.Evidence != nil {
 		evidence := *src.Evidence
 		evidence.ProvidersConsulted = cloneSlice(src.Evidence.ProvidersConsulted)
@@ -188,6 +188,18 @@ func cloneResponse(src *Response) *Response {
 		dst.Pagination = &pagination
 	}
 	return &dst
+}
+
+func cloneScrapedPages(src []ScrapedPage) []ScrapedPage {
+	if src == nil {
+		return nil
+	}
+	dst := make([]ScrapedPage, len(src))
+	copy(dst, src)
+	for i := range dst {
+		dst[i].Warnings = cloneSlice(src[i].Warnings)
+	}
+	return dst
 }
 
 func cloneSlice[T any](src []T) []T {

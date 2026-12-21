@@ -1,14 +1,14 @@
-// Package research orchestrates concurrent web and social search with
-// top-page extraction under a single wall-clock budget.
+// Package research orchestrates web search with top-page extraction under a
+// single wall-clock budget.
 package research
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/jveko/trellis/internal/cache"
 	"github.com/jveko/trellis/internal/cursor"
@@ -27,31 +27,64 @@ var (
 	// ErrSynthesisUnavailable is returned when synthesis is requested without
 	// a configured synthesizer.
 	ErrSynthesisUnavailable = errors.New("research synthesis unavailable")
+	// ErrEmptyQuery is returned when a fresh request has a blank query.
+	ErrEmptyQuery = errors.New("query must not be empty")
+	// ErrUnsupportedMode is returned when a fresh request asks for a mode that
+	// research does not support. ModeError unwraps to this sentinel.
+	ErrUnsupportedMode = errors.New("unsupported research mode")
+	// ErrInvalidStrategy is returned when a fresh request asks for a strategy
+	// that research does not support. StrategyError unwraps to this sentinel.
+	ErrInvalidStrategy = errors.New("invalid research strategy")
+	// ErrSynthesizeWithCursor is returned when a paginated continuation also
+	// requests synthesis.
+	ErrSynthesizeWithCursor = errors.New("cannot synthesize with cursor")
 )
+
+// ModeError reports a research mode that is not available.
+type ModeError struct {
+	Mode string
+}
+
+func (e *ModeError) Error() string {
+	if e.Mode == "social" {
+		return "social research is not available"
+	}
+	return fmt.Sprintf("unsupported research mode %q", e.Mode)
+}
+
+// Unwrap exposes ErrUnsupportedMode for errors.Is.
+func (e *ModeError) Unwrap() error { return ErrUnsupportedMode }
+
+// StrategyError reports a research strategy that is not available.
+type StrategyError struct {
+	Strategy string
+}
+
+func (e *StrategyError) Error() string {
+	return fmt.Sprintf("invalid research strategy %q", e.Strategy)
+}
+
+// Unwrap exposes ErrInvalidStrategy for errors.Is.
+func (e *StrategyError) Unwrap() error { return ErrInvalidStrategy }
 
 const (
 	defaultWebMaxResults = 5
 	maxWebResults        = 20
-	maxSocialResults     = 10
 	defaultScrapeTopN    = 1
 	maxScrapeTopN        = 10
 
 	researchBudget    = 60 * time.Second
 	researchReserve   = 2 * time.Second
 	minScrapeBudget   = 5 * time.Second
-	socialSoftTimeout = 8 * time.Second
 	scrapeConcurrency = 4
 	scrapeMaxChars    = 50000
 	excerptMaxRunes   = 300
 	maxErrorRunes     = 256
 
-	providerErrorSentinel   = "error"
-	providerTimeoutSentinel = "timeout"
-	providerEmptySentinel   = "empty"
-
 	researchTimeoutError    = "Research timed out after 60s"
-	researchTimeoutSummary  = "Research timed out after 60s; returning web/social without scrapes"
+	researchTimeoutSummary  = "Research timed out after 60s; returning web results without scrapes"
 	scrapeSkippedError      = "Scrape skipped: research time budget nearly exhausted"
+	scrapeSkippedSummary    = "Research time budget nearly exhausted; some pages were not scraped"
 	scrapePhaseTimeoutError = "Scrape timed out under research budget"
 
 	defaultPageSize          = 5
@@ -66,11 +99,18 @@ const (
 	progressStepScraping     = 1
 	progressStepEvidence     = 2
 	progressStepComplete     = 3
-	progressMessageSearching = "Searching web and social"
+	progressMessageSearching = "Searching web"
 	progressMessageScraping  = "Scraping top pages"
 	progressMessageEvidence  = "Building evidence"
 	progressMessageComplete  = "Research complete"
 )
+
+// researchDeadlineError preserves the stable research timeout message while
+// allowing errors.Is(err, context.DeadlineExceeded) for callers.
+type researchDeadlineError struct{}
+
+func (researchDeadlineError) Error() string { return researchTimeoutError }
+func (researchDeadlineError) Unwrap() error { return context.DeadlineExceeded }
 
 // Searcher runs one aggregated search leg.
 type Searcher interface {
@@ -107,28 +147,26 @@ type Pagination struct {
 	Page     int    `json:"page"`
 	PageSize int    `json:"page_size"`
 	HasMore  bool   `json:"has_more"`
+	Total    int    `json:"total,omitempty"`
 	Cursor   string `json:"cursor,omitempty"`
 }
 
 // Request describes a multi-source research request.
 type Request struct {
-	Query            string              `json:"query"`
-	WebMaxResults    int                 `json:"web_max_results,omitempty"`
-	SocialMaxResults int                 `json:"social_max_results,omitempty"`
-	ScrapeTopN       int                 `json:"scrape_top_n,omitempty"`
-	Mode             string              `json:"mode,omitempty"`
-	Intent           string              `json:"intent,omitempty"`
-	Strategy         string              `json:"strategy,omitempty"`
-	IncludeDomains   provider.StringList `json:"include_domains,omitempty"`
-	ExcludeDomains   provider.StringList `json:"exclude_domains,omitempty"`
-	AllowedXHandles  provider.StringList `json:"allowed_x_handles,omitempty"`
-	ExcludedXHandles provider.StringList `json:"excluded_x_handles,omitempty"`
-	FromDate         string              `json:"from_date,omitempty"`
-	ToDate           string              `json:"to_date,omitempty"`
-	Cursor           string              `json:"cursor,omitempty"`
-	PageSize         int                 `json:"page_size,omitempty"`
-	Synthesize       bool                `json:"synthesize,omitempty"`
-	OnProgress       func(Progress)      `json:"-"`
+	Query          string              `json:"query"`
+	WebMaxResults  int                 `json:"web_max_results,omitempty"`
+	ScrapeTopN     int                 `json:"scrape_top_n,omitempty"`
+	Mode           string              `json:"mode,omitempty"`
+	Intent         string              `json:"intent,omitempty"`
+	Strategy       string              `json:"strategy,omitempty"`
+	IncludeDomains provider.StringList `json:"include_domains,omitempty"`
+	ExcludeDomains provider.StringList `json:"exclude_domains,omitempty"`
+	FromDate       string              `json:"from_date,omitempty"`
+	ToDate         string              `json:"to_date,omitempty"`
+	Cursor         string              `json:"cursor,omitempty"`
+	PageSize       int                 `json:"page_size,omitempty"`
+	Synthesize     bool                `json:"synthesize,omitempty"`
+	OnProgress     func(Progress)      `json:"-"`
 }
 
 // ScrapedPage is the extracted content or failure for one target URL.
@@ -137,6 +175,9 @@ type ScrapedPage struct {
 	Title             string             `json:"title,omitempty"`
 	Content           string             `json:"content,omitempty"`
 	Excerpt           string             `json:"excerpt,omitempty"`
+	Provider          string             `json:"provider,omitempty"`
+	Truncated         bool               `json:"truncated,omitempty"`
+	Warnings          []string           `json:"warnings,omitempty"`
 	Error             string             `json:"error,omitempty"`
 	ErrorCode         provider.ErrorCode `json:"error_code,omitempty"`
 	ErrorHint         string             `json:"error_hint,omitempty"`
@@ -148,18 +189,19 @@ type ScrapedPage struct {
 type Evidence struct {
 	Summary            string   `json:"summary,omitempty"`
 	ProvidersConsulted []string `json:"providers_consulted,omitempty"`
+	Partial            bool     `json:"partial,omitempty"`
 }
 
 // Response is the combined research payload.
 type Response struct {
-	Query         string                  `json:"query"`
-	WebResults    []provider.SearchResult `json:"web_results"`
-	SocialResults []provider.SearchResult `json:"social_results,omitempty"`
-	ScrapedPages  []ScrapedPage           `json:"scraped_pages,omitempty"`
-	Citations     []provider.Citation     `json:"citations,omitempty"`
-	Evidence      *Evidence               `json:"evidence,omitempty"`
-	Pagination    *Pagination             `json:"pagination,omitempty"`
-	Answer        string                  `json:"answer,omitempty"`
+	Query          string                  `json:"query"`
+	WebResults     []provider.SearchResult `json:"web_results"`
+	ScrapedPages   []ScrapedPage           `json:"scraped_pages,omitempty"`
+	Citations      []provider.Citation     `json:"citations,omitempty"`
+	ProviderErrors []search.ProviderError  `json:"provider_errors,omitempty"`
+	Evidence       *Evidence               `json:"evidence,omitempty"`
+	Pagination     *Pagination             `json:"pagination,omitempty"`
+	Answer         string                  `json:"answer,omitempty"`
 }
 
 // Aggregator coordinates search and extraction for research requests.
@@ -199,16 +241,31 @@ func NewAggregatorWithOptions(searcher Searcher, extractor Extractor, opts Optio
 	}
 }
 
-// Research runs web and social search concurrently, then extracts the top web
-// pages within the remaining budget.
+// Research runs web search, then extracts the top web pages within the
+// remaining budget.
 func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, error) {
 	if req.Cursor != "" {
+		if req.Synthesize {
+			return nil, ErrSynthesizeWithCursor
+		}
 		return a.continueResearch(req)
 	}
 	query := strings.TrimSpace(req.Query)
 	if query == "" {
-		return nil, errors.New("query must not be empty")
+		return nil, ErrEmptyQuery
 	}
+	mode, err := normalizeResearchMode(req.Mode)
+	if err != nil {
+		return nil, err
+	}
+	strategy, err := normalizeResearchStrategy(req.Strategy)
+	if err != nil {
+		return nil, err
+	}
+	if req.Synthesize && a.synthesizer == nil {
+		return nil, fmt.Errorf("%w: research synthesis is not configured", ErrSynthesisUnavailable)
+	}
+
 	pageSize := a.resolvePageSize(req.PageSize)
 
 	webMax := req.WebMaxResults
@@ -218,13 +275,6 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 	if webMax > maxWebResults {
 		webMax = maxWebResults
 	}
-	socialMax := req.SocialMaxResults
-	if socialMax < 0 {
-		socialMax = 0
-	}
-	if socialMax > maxSocialResults {
-		socialMax = maxSocialResults
-	}
 	scrapeTopN := req.ScrapeTopN
 	if scrapeTopN <= 0 {
 		scrapeTopN = defaultScrapeTopN
@@ -233,9 +283,7 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 		scrapeTopN = maxScrapeTopN
 	}
 
-	mode := orAuto(req.Mode)
 	intent := orAuto(req.Intent)
-	strategy := clampStrategy(orAuto(req.Strategy))
 	webMode := mode
 	if webMode == "auto" {
 		webMode = "web"
@@ -252,7 +300,6 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 		Mode:           webMode,
 		Intent:         intent,
 		Strategy:       strategy,
-		Sources:        provider.StringList{"web"},
 		MaxResults:     webMax,
 		IncludeAnswer:  new(true),
 		IncludeDomains: req.IncludeDomains,
@@ -261,146 +308,56 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 		ToDate:         req.ToDate,
 	}
 
-	webCh := make(chan legOutcome, 1)
-	go func() {
-		resp, err := a.searcher.Search(outerCtx, webReq)
-		webCh <- classifyLeg(ctx, outerCtx, query, resp, err)
-	}()
-
-	var socialCh chan legOutcome
-	var socialCtx context.Context
-	var socialCancel context.CancelFunc
-	if socialMax > 0 {
-		socialReq := search.Request{
-			Query:            query,
-			Mode:             "social",
-			Intent:           "status",
-			Strategy:         "fast",
-			Sources:          provider.StringList{"x"},
-			MaxResults:       socialMax,
-			AllowedXHandles:  req.AllowedXHandles,
-			ExcludedXHandles: req.ExcludedXHandles,
-			FromDate:         req.FromDate,
-			ToDate:           req.ToDate,
+	webResp, err := a.searcher.Search(outerCtx, webReq)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
-		socialCtx, socialCancel = context.WithTimeout(outerCtx, socialSoftTimeout)
-		socialCh = make(chan legOutcome, 1)
-		go func() {
-			resp, err := a.searcher.Search(socialCtx, socialReq)
-			out := classifyLeg(ctx, outerCtx, query, resp, err)
-			if out.failed && ctx.Err() == nil && outerCtx.Err() == nil &&
-				socialCtx.Err() == context.DeadlineExceeded {
-				out = legOutcome{resp: failedSearchResponse(query, providerTimeoutSentinel), failed: true}
-			}
-			socialCh <- out
-		}()
-	}
-	defer func() {
-		if socialCancel != nil {
-			socialCancel()
+		if outerCtx.Err() != nil {
+			return nil, researchDeadlineError{}
 		}
-	}()
-
-	var webOut legOutcome
-	var webReady bool
-	select {
-	case webOut = <-webCh:
-		webReady = true
-	case <-outerCtx.Done():
-		select {
-		case webOut = <-webCh:
-			webReady = true
-		default:
-		}
-	}
-	if !webReady {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, errors.New(researchTimeoutError)
-	}
-	if webOut.callerErr != nil {
-		return nil, webOut.callerErr
-	}
-	if webOut.outerExpired {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, errors.New(researchTimeoutError)
+		return nil, fmt.Errorf("research search: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	webResp := webOut.resp
-
-	var socialResp *search.Response
-	if socialMax > 0 {
-		var socialOut legOutcome
-		var socialReady bool
-		select {
-		case socialOut = <-socialCh:
-			socialReady = true
-		case <-socialCtx.Done():
-			select {
-			case socialOut = <-socialCh:
-				socialReady = true
-			default:
-			}
+	if webResp == nil {
+		webResp = &search.Response{
+			Query:   query,
+			Results: []provider.SearchResult{},
 		}
-		if !socialReady {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if outerCtx.Err() != nil {
-				reportProgress(req, progressStepComplete, progressMessageComplete)
-				return partialResponse(query, webResp, nil, nil), nil
-			}
-			socialResp = failedSearchResponse(query, providerTimeoutSentinel)
-		} else {
-			if socialOut.callerErr != nil {
-				return nil, socialOut.callerErr
-			}
-			if socialOut.outerExpired {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				reportProgress(req, progressStepComplete, progressMessageComplete)
-				return partialResponse(query, webResp, nil, nil), nil
-			}
-			socialResp = socialOut.resp
-		}
-		socialCancel()
-		socialCancel = nil
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	webResults := nonNilResults(webResp)
-	var socialResults []provider.SearchResult
-	if socialResp != nil {
-		socialResults = nonNilResults(socialResp)
-	}
 
-	consulted := make([]*search.Response, 0, 2)
-	consulted = append(consulted, webResp)
-	if socialResp != nil {
-		consulted = append(consulted, socialResp)
+	basis := researchBasis{
+		Query:          query,
+		Mode:           mode,
+		Intent:         intent,
+		Strategy:       strategy,
+		IncludeDomains: []string(req.IncludeDomains),
+		ExcludeDomains: []string(req.ExcludeDomains),
+		FromDate:       req.FromDate,
+		ToDate:         req.ToDate,
+		WebMax:         webMax,
+		ScrapeTopN:     scrapeTopN,
 	}
-	allFailed := true
-	for _, leg := range consulted {
-		if !isFailedLeg(leg) {
-			allFailed = false
-			break
+	finish := func(full *Response) (*Response, error) {
+		resp, err := a.paginate(full, basis, pageSize)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if allFailed && len(webResults) == 0 && len(socialResults) == 0 {
-		return nil, errors.New("Research failed: all search providers unavailable")
+		reportProgress(req, progressStepComplete, progressMessageComplete)
+		return resp, nil
 	}
 
 	if outerCtx.Err() != nil {
-		reportProgress(req, progressStepComplete, progressMessageComplete)
-		return partialResponse(query, webResp, socialResp, nil), nil
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if errors.Is(outerCtx.Err(), context.DeadlineExceeded) {
+			return finish(buildResponse(query, webResp, nil, researchTimeoutSummary, true))
+		}
+		return nil, outerCtx.Err()
 	}
 
 	deduped := dedupeWebResults(webResults)
@@ -417,102 +374,48 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 	reportProgress(req, progressStepScraping, progressMessageScraping)
 
 	var scrapedPages []ScrapedPage
+	partial := false
+	summary := ""
 	if len(targets) > 0 {
 		remaining := time.Until(deadline) - researchReserve
 		if remaining < minScrapeBudget {
+			partial = true
+			summary = scrapeSkippedSummary
 			scrapedPages = make([]ScrapedPage, len(targets))
 			for i, target := range targets {
 				scrapedPages[i] = ScrapedPage{URL: target, Error: scrapeSkippedError, ErrorCode: provider.ErrorCodeTimeout, ErrorHint: "reduce scrape_top_n or retry later", Retryable: true}
 			}
 		} else {
-			pages, partial, err := a.scrapeTargets(ctx, outerCtx, targets, remaining)
+			pages, scrapePartial, err := a.scrapeTargets(ctx, outerCtx, targets, remaining)
 			if err != nil {
 				return nil, err
 			}
-			if partial {
-				reportProgress(req, progressStepComplete, progressMessageComplete)
-				return partialResponse(query, webResp, socialResp, pages), nil
-			}
 			scrapedPages = pages
+			if scrapePartial {
+				partial = true
+				summary = researchTimeoutSummary
+			}
+			if outerCtx.Err() != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				if errors.Is(outerCtx.Err(), context.DeadlineExceeded) {
+					return finish(buildResponse(query, webResp, scrapedPages, researchTimeoutSummary, true))
+				}
+				return nil, outerCtx.Err()
+			}
 		}
 	}
 
 	reportProgress(req, progressStepEvidence, progressMessageEvidence)
 
-	full := &Response{
-		Query:         query,
-		WebResults:    webResults,
-		SocialResults: socialResults,
-		ScrapedPages:  scrapedPages,
-		Citations:     buildCitations(webResults, socialResults),
-		Evidence: &Evidence{
-			ProvidersConsulted: collectProviders(webResp, socialResp),
-		},
-	}
+	full := buildResponse(query, webResp, scrapedPages, summary, partial)
 	if req.Synthesize {
 		if err := a.applySynthesis(outerCtx, query, full); err != nil {
 			return nil, err
 		}
 	}
-	resp, err := a.paginate(full, researchBasis{
-		Query:            query,
-		Mode:             mode,
-		Intent:           intent,
-		Strategy:         strategy,
-		IncludeDomains:   []string(req.IncludeDomains),
-		ExcludeDomains:   []string(req.ExcludeDomains),
-		AllowedXHandles:  []string(req.AllowedXHandles),
-		ExcludedXHandles: []string(req.ExcludedXHandles),
-		FromDate:         req.FromDate,
-		ToDate:           req.ToDate,
-		WebMax:           webMax,
-		SocialMax:        socialMax,
-		ScrapeTopN:       scrapeTopN,
-	}, pageSize)
-	if err != nil {
-		return nil, err
-	}
-	reportProgress(req, progressStepComplete, progressMessageComplete)
-	return resp, nil
-}
-
-type legOutcome struct {
-	resp         *search.Response
-	failed       bool
-	callerErr    error
-	outerExpired bool
-}
-
-func classifyLeg(parentCtx, outerCtx context.Context, query string, resp *search.Response, err error) legOutcome {
-	if err != nil {
-		if parentCtx.Err() != nil {
-			return legOutcome{callerErr: parentCtx.Err()}
-		}
-		if outerCtx.Err() != nil {
-			return legOutcome{outerExpired: true}
-		}
-		sentinel := providerErrorSentinel
-		if errors.Is(err, context.DeadlineExceeded) {
-			sentinel = providerTimeoutSentinel
-		}
-		return legOutcome{resp: failedSearchResponse(query, sentinel), failed: true}
-	}
-	if resp == nil {
-		resp = &search.Response{
-			Query:        query,
-			ProviderUsed: providerEmptySentinel,
-			Results:      []provider.SearchResult{},
-		}
-	}
-	return legOutcome{resp: resp}
-}
-
-func failedSearchResponse(query, sentinel string) *search.Response {
-	return &search.Response{
-		Query:        query,
-		ProviderUsed: sentinel,
-		Results:      []provider.SearchResult{},
-	}
+	return finish(full)
 }
 
 func (a *Aggregator) scrapeTargets(
@@ -561,6 +464,9 @@ func (a *Aggregator) scrapeTargets(
 			return completedScrapedPages(pages, filled), true, nil
 		}
 	}
+	if scrapeCtx.Err() == context.DeadlineExceeded && outerCtx.Err() == nil {
+		return pages, true, nil
+	}
 	return pages, false, nil
 }
 
@@ -601,10 +507,13 @@ func (a *Aggregator) scrapeOne(parentCtx, outerCtx, scrapeCtx context.Context, t
 		pageURL = target
 	}
 	return ScrapedPage{
-		URL:     pageURL,
-		Title:   result.Title,
-		Content: result.Content,
-		Excerpt: buildExcerpt(result.Content, excerptMaxRunes),
+		URL:       pageURL,
+		Title:     result.Title,
+		Content:   result.Content,
+		Excerpt:   buildExcerpt(result.Content, excerptMaxRunes),
+		Provider:  result.Provider,
+		Truncated: result.Truncated,
+		Warnings:  cloneSlice(result.Warnings),
 	}
 }
 
@@ -618,23 +527,38 @@ func completedScrapedPages(pages []ScrapedPage, filled []bool) []ScrapedPage {
 	return out
 }
 
-func partialResponse(query string, webResp, socialResp *search.Response, scraped []ScrapedPage) *Response {
+func buildResponse(
+	query string,
+	webResp *search.Response,
+	scraped []ScrapedPage,
+	summary string,
+	partial bool,
+) *Response {
 	webResults := nonNilResults(webResp)
-	var socialResults []provider.SearchResult
-	if socialResp != nil {
-		socialResults = nonNilResults(socialResp)
+	citations := buildCitations(webResults)
+	var answer string
+	if webResp != nil {
+		answer = webResp.Answer
+		if len(webResp.Citations) > 0 {
+			citations = search.DedupeCitations(webResp.Citations, citations)
+		}
 	}
-	return &Response{
-		Query:         query,
-		WebResults:    webResults,
-		SocialResults: socialResults,
-		ScrapedPages:  scraped,
-		Citations:     buildCitations(webResults, socialResults),
+	resp := &Response{
+		Query:        query,
+		WebResults:   webResults,
+		ScrapedPages: scraped,
+		Citations:    citations,
+		Answer:       answer,
 		Evidence: &Evidence{
-			Summary:            researchTimeoutSummary,
-			ProvidersConsulted: collectProviders(webResp, socialResp),
+			Summary:            summary,
+			ProvidersConsulted: collectProviders(webResp),
+			Partial:            partial,
 		},
 	}
+	if webResp != nil {
+		resp.ProviderErrors = cloneSlice(webResp.ProviderErrors)
+	}
+	return resp
 }
 
 func nonNilResults(resp *search.Response) []provider.SearchResult {
@@ -670,35 +594,33 @@ func normalizedURLKey(raw string) string {
 	return raw
 }
 
-func buildCitations(webResults, socialResults []provider.SearchResult) []provider.Citation {
-	seen := make(map[string]struct{}, len(webResults)+len(socialResults))
+func buildCitations(webResults []provider.SearchResult) []provider.Citation {
+	seen := make(map[string]struct{}, len(webResults))
 	var citations []provider.Citation
-	for _, list := range [][]provider.SearchResult{webResults, socialResults} {
-		for _, result := range list {
-			if result.URL == "" {
-				continue
-			}
-			key := normalizedURLKey(result.URL)
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			citations = append(citations, provider.Citation{
-				Title:   result.Title,
-				URL:     result.URL,
-				Snippet: result.Snippet,
-			})
+	for _, result := range webResults {
+		if result.URL == "" {
+			continue
 		}
+		key := normalizedURLKey(result.URL)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		citations = append(citations, provider.Citation{
+			Title:   result.Title,
+			URL:     result.URL,
+			Snippet: result.Snippet,
+		})
 	}
 	return citations
 }
 
-func collectProviders(webResp, socialResp *search.Response) []string {
+func collectProviders(webResp *search.Response) []string {
 	providers := make([]string, 0, 4)
 	seen := make(map[string]struct{}, 4)
 	add := func(name string) {
 		name = strings.TrimSpace(name)
-		if name == "" || isProviderSentinel(name) {
+		if name == "" {
 			return
 		}
 		if _, dup := seen[name]; dup {
@@ -707,27 +629,13 @@ func collectProviders(webResp, socialResp *search.Response) []string {
 		seen[name] = struct{}{}
 		providers = append(providers, name)
 	}
-	for _, leg := range []*search.Response{webResp, socialResp} {
-		if leg == nil {
-			continue
-		}
-		add(leg.ProviderUsed)
-		for _, result := range leg.Results {
+	if webResp != nil {
+		add(webResp.ProviderUsed)
+		for _, result := range webResp.Results {
 			add(result.Provider)
 		}
 	}
 	return providers
-}
-
-func isFailedLeg(resp *search.Response) bool {
-	if resp == nil {
-		return true
-	}
-	return resp.ProviderUsed == providerErrorSentinel || resp.ProviderUsed == providerTimeoutSentinel
-}
-
-func isProviderSentinel(name string) bool {
-	return name == providerErrorSentinel || name == providerTimeoutSentinel || name == providerEmptySentinel
 }
 
 func orAuto(value string) string {
@@ -737,12 +645,33 @@ func orAuto(value string) string {
 	return value
 }
 
-func clampStrategy(strategy string) string {
+func normalizedEnum(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return "auto"
+	}
+	return value
+}
+
+func normalizeResearchMode(raw string) (string, error) {
+	mode := normalizedEnum(raw)
+	switch mode {
+	case "auto", "web", "news", "docs", "research", "github", "pdf":
+		return mode, nil
+	default:
+		return "", &ModeError{Mode: mode}
+	}
+}
+
+func normalizeResearchStrategy(raw string) (string, error) {
+	strategy := normalizedEnum(raw)
 	switch strategy {
 	case "auto", "fast", "deep":
-		return "balanced"
+		return "balanced", nil
+	case "balanced", "verify":
+		return strategy, nil
 	default:
-		return strategy
+		return "", &StrategyError{Strategy: strategy}
 	}
 }
 
@@ -764,15 +693,7 @@ func buildExcerpt(content string, maxLen int) string {
 	}
 	head := content[:cutByte]
 	if lastSpace := strings.LastIndexFunc(head, unicode.IsSpace); lastSpace >= 0 {
-		cut := lastSpace
-		for cut >= 0 {
-			r, size := utf8.DecodeLastRuneInString(head[:cut+1])
-			if !unicode.IsSpace(r) {
-				break
-			}
-			cut -= size
-		}
-		head = head[:cut+1]
+		head = strings.TrimRightFunc(head[:lastSpace], unicode.IsSpace)
 	}
 	return head + "..."
 }
