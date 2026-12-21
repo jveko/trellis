@@ -215,7 +215,7 @@ func DedupeCitations(lists ...[]provider.Citation) []provider.Citation {
 	seen := make(map[string]struct{})
 	for _, list := range lists {
 		for _, citation := range list {
-			if citation.URL == "" {
+			if strings.TrimSpace(citation.URL) == "" {
 				continue
 			}
 			key := citation.URL
@@ -235,11 +235,9 @@ func DedupeCitations(lists ...[]provider.Citation) []provider.Citation {
 // BuildExcerpt returns at most maxLen runes of content, dropping a trailing
 // partial word when truncated and appending "...".
 func BuildExcerpt(content string, maxLen int) string {
-	if content == "" {
+	content = strings.TrimSpace(content)
+	if content == "" || maxLen <= 0 {
 		return ""
-	}
-	if maxLen < 0 {
-		maxLen = 0
 	}
 	count := 0
 	cutIndex := len(content)
@@ -255,7 +253,9 @@ func BuildExcerpt(content string, maxLen int) string {
 	}
 	cut := content[:cutIndex]
 	if idx := strings.LastIndexFunc(cut, unicode.IsSpace); idx >= 0 {
-		cut = cut[:idx]
+		if trimmed := strings.TrimRightFunc(cut[:idx], unicode.IsSpace); trimmed != "" {
+			cut = trimmed
+		}
 	}
 	return cut + "..."
 }

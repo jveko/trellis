@@ -81,11 +81,12 @@ const (
 	excerptMaxRunes   = 300
 	maxErrorRunes     = 256
 
-	researchTimeoutError    = "Research timed out after 60s"
-	researchTimeoutSummary  = "Research timed out after 60s; returning web results without scrapes"
-	scrapeSkippedError      = "Scrape skipped: research time budget nearly exhausted"
-	scrapeSkippedSummary    = "Research time budget nearly exhausted; some pages were not scraped"
-	scrapePhaseTimeoutError = "Scrape timed out under research budget"
+	researchTimeoutError         = "Research timed out after 60s"
+	researchTimeoutSummary       = "Research timed out after 60s; returning web results without scrapes"
+	researchPartialScrapeSummary = "Research timed out after 60s; returning web results with partial scrapes"
+	scrapeSkippedError           = "Scrape skipped: research time budget nearly exhausted"
+	scrapeSkippedSummary         = "Research time budget nearly exhausted; some pages were not scraped"
+	scrapePhaseTimeoutError      = "Scrape timed out under research budget"
 
 	defaultPageSize          = 5
 	minPageSize              = 1
@@ -248,6 +249,12 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 		if req.Synthesize {
 			return nil, ErrSynthesizeWithCursor
 		}
+		if _, err := normalizeResearchMode(req.Mode); err != nil {
+			return nil, err
+		}
+		if _, err := normalizeResearchStrategy(req.Strategy); err != nil {
+			return nil, err
+		}
 		return a.continueResearch(req)
 	}
 	query := strings.TrimSpace(req.Query)
@@ -393,14 +400,14 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 			scrapedPages = pages
 			if scrapePartial {
 				partial = true
-				summary = researchTimeoutSummary
+				summary = researchPartialScrapeSummary
 			}
 			if outerCtx.Err() != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return nil, ctxErr
 				}
 				if errors.Is(outerCtx.Err(), context.DeadlineExceeded) {
-					return finish(buildResponse(query, webResp, scrapedPages, researchTimeoutSummary, true))
+					return finish(buildResponse(query, webResp, scrapedPages, researchPartialScrapeSummary, true))
 				}
 				return nil, outerCtx.Err()
 			}
@@ -619,7 +626,7 @@ func collectProviders(webResp *search.Response) []string {
 	providers := make([]string, 0, 4)
 	seen := make(map[string]struct{}, 4)
 	add := func(name string) {
-		name = strings.TrimSpace(name)
+		name = strings.ToLower(strings.TrimSpace(name))
 		if name == "" {
 			return
 		}
@@ -629,10 +636,22 @@ func collectProviders(webResp *search.Response) []string {
 		seen[name] = struct{}{}
 		providers = append(providers, name)
 	}
+	addLabel := func(label string) {
+		label = strings.TrimSpace(label)
+		if label == "" {
+			return
+		}
+		if open := strings.IndexByte(label, '('); open >= 0 && strings.HasSuffix(label, ")") {
+			label = label[open+1 : len(label)-1]
+		}
+		for _, part := range strings.Split(label, "+") {
+			add(part)
+		}
+	}
 	if webResp != nil {
-		add(webResp.ProviderUsed)
+		addLabel(webResp.ProviderUsed)
 		for _, result := range webResp.Results {
-			add(result.Provider)
+			addLabel(result.Provider)
 		}
 	}
 	return providers

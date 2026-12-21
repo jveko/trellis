@@ -56,7 +56,7 @@ func runExtractMode(opts extractModeOptions) error {
 	}
 	if strings.TrimSpace(opts.stratum) != "" {
 		wantStratum := normalizedStratum(opts.stratum)
-		filtered := cases[:0]
+		filtered := make([]eval.ExtractCase, 0, len(cases))
 		for _, c := range cases {
 			if normalizedStratum(c.Stratum) == wantStratum {
 				filtered = append(filtered, c)

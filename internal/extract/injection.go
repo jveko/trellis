@@ -122,8 +122,9 @@ func AnalyzeInjection(content string) []string {
 }
 
 // normalizeInjectionText lowercases content, folds markdown links to their
-// visible text, drops markdown emphasis markers, backticks, and invisible
-// format runes, and collapses whitespace so formatting cannot hide a rule.
+// visible text, treats markdown emphasis markers and backticks as word
+// separators, drops invisible format runes, and collapses whitespace so
+// formatting cannot hide a rule.
 func normalizeInjectionText(content string) string {
 	content = foldMarkdownLinks(content)
 	var b strings.Builder
@@ -132,6 +133,9 @@ func normalizeInjectionText(content string) string {
 	for _, r := range content {
 		switch {
 		case r == '*' || r == '_' || r == '`':
+			if b.Len() > 0 {
+				pendingSpace = true
+			}
 			continue
 		case isInvisibleInjectionRune(r):
 			continue

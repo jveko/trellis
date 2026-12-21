@@ -139,6 +139,7 @@ func run(args []string) error {
 		return errors.New("-cases is required")
 	}
 	replay := strings.TrimSpace(observationsPath) != ""
+	var replayProviders []string
 	if replay {
 		if strings.TrimSpace(judgeModel) != "" {
 			return errors.New("-judge-model is not supported with -observations (replay is offline)")
@@ -146,6 +147,11 @@ func run(args []string) error {
 		if strings.TrimSpace(outPath) != "" {
 			return errors.New("-out cannot be used with -observations")
 		}
+		names, err := parseProviderNamesCSV(providersCSV)
+		if err != nil {
+			return err
+		}
+		replayProviders = names
 	}
 
 	allCases, err := loadCasesFile(casesPath)
@@ -156,7 +162,7 @@ func run(args []string) error {
 	filtered := false
 	if strings.TrimSpace(stratum) != "" {
 		wantStratum := normalizedStratum(stratum)
-		kept := cases[:0]
+		kept := make([]eval.Case, 0, len(cases))
 		for _, c := range cases {
 			if normalizedStratum(c.Stratum) == wantStratum {
 				kept = append(kept, c)
@@ -195,16 +201,33 @@ func run(args []string) error {
 				return fmt.Errorf("observation %d: unknown case_id %q", i, obs.CaseID)
 			}
 		}
-		if filtered {
+		selectedProviders := make(map[string]struct{}, len(replayProviders))
+		for _, name := range replayProviders {
+			selectedProviders[name] = struct{}{}
+		}
+		if len(selectedProviders) > 0 {
+			// trellis_routed is always part of the bake-off policy set, matching
+			// live runs where -providers selects only direct providers.
+			selectedProviders[eval.PolicyTrellisRouted] = struct{}{}
+		}
+		if filtered || len(selectedProviders) > 0 {
 			selected := make(map[string]struct{}, len(cases))
 			for _, c := range cases {
 				selected[c.ID] = struct{}{}
 			}
-			kept := observations[:0]
+			kept := make([]eval.Observation, 0, len(observations))
 			for _, obs := range observations {
-				if _, ok := selected[obs.CaseID]; ok {
-					kept = append(kept, obs)
+				if filtered {
+					if _, ok := selected[obs.CaseID]; !ok {
+						continue
+					}
 				}
+				if len(selectedProviders) > 0 {
+					if _, ok := selectedProviders[strings.ToLower(strings.TrimSpace(obs.Provider))]; !ok {
+						continue
+					}
+				}
+				kept = append(kept, obs)
 			}
 			observations = kept
 		}
@@ -348,9 +371,9 @@ func loadCasesFile(path string) ([]eval.Case, error) {
 	return cases, nil
 }
 
-func selectProviderNames(csv string, cfg config.Config) ([]string, error) {
+func parseProviderNamesCSV(csv string) ([]string, error) {
 	if strings.TrimSpace(csv) == "" {
-		return configuredProviderNames(cfg), nil
+		return nil, nil
 	}
 	wanted := make(map[string]struct{})
 	for _, raw := range strings.Split(csv, ",") {
@@ -371,6 +394,17 @@ func selectProviderNames(csv string, cfg config.Config) ([]string, error) {
 		if _, ok := wanted[name]; ok {
 			out = append(out, name)
 		}
+	}
+	return out, nil
+}
+
+func selectProviderNames(csv string, cfg config.Config) ([]string, error) {
+	out, err := parseProviderNamesCSV(csv)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return configuredProviderNames(cfg), nil
 	}
 	return out, nil
 }

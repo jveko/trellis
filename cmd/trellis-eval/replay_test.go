@@ -158,6 +158,99 @@ func TestRunReplayStratumFilter(t *testing.T) {
 	}
 }
 
+func TestRunReplayStratumFilterPreservesExcludedCaseLookup(t *testing.T) {
+	clearProviderEnv(t)
+	dir := t.TempDir()
+	// Put the excluded case first so an in-place filter would overwrite it in
+	// the backing array before observation validation.
+	casesPath := writeTestFile(t, dir, "cases.jsonl", strings.Join([]string{
+		`{"id":"c1","query":"q1","stratum":"research","gold_urls":[{"url":"https://gold.test/1"}]}`,
+		`{"id":"c2","query":"q2","stratum":"docs","gold_urls":[{"url":"https://gold.test/2"}]}`,
+	}, "\n")+"\n")
+	observationsPath := writeTestFile(t, dir, "observations.jsonl", strings.Join([]string{
+		`{"case_id":"c1","provider":"tavily","items":[{"url":"https://gold.test/1"}],"latency_ms":10,"timestamp":"2025-01-02T03:04:05Z"}`,
+		`{"case_id":"c2","provider":"tavily","items":[{"url":"https://gold.test/2"}],"latency_ms":10,"timestamp":"2025-01-02T03:04:05Z"}`,
+	}, "\n")+"\n")
+	reportPath := filepath.Join(dir, "report.json")
+	err := silently(t, func() error {
+		return run([]string{
+			"-cases", casesPath,
+			"-observations", observationsPath,
+			"-stratum", "docs",
+			"-report", reportPath,
+			"-format", "json",
+		})
+	})
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	raw, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read report: %v", err)
+	}
+	var report eval.Report
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatalf("unmarshal report: %v", err)
+	}
+	if report.Cases != 1 {
+		t.Fatalf("report cases = %d, want 1", report.Cases)
+	}
+	for _, pr := range report.Policies {
+		if pr.Policy == "tavily" && (pr.Requests != 1 || pr.NDCG10 != 1) {
+			t.Fatalf("tavily metrics = %+v, want 1 request and NDCG 1", pr.Metrics)
+		}
+	}
+}
+
+func TestRunReplayProviderFilter(t *testing.T) {
+	clearProviderEnv(t)
+	dir := t.TempDir()
+	casesPath := writeTestFile(t, dir, "cases.jsonl",
+		`{"id":"c1","query":"q1","gold_urls":[{"url":"https://gold.test/1"}]}`+"\n")
+	observationsPath := writeTestFile(t, dir, "observations.jsonl", strings.Join([]string{
+		`{"case_id":"c1","provider":"tavily","items":[{"url":"https://gold.test/1"}],"latency_ms":10,"timestamp":"2025-01-02T03:04:05Z"}`,
+		`{"case_id":"c1","provider":"exa","items":[{"url":"https://gold.test/1"}],"latency_ms":20,"timestamp":"2025-01-02T03:04:05Z"}`,
+		`{"case_id":"c1","provider":"trellis_routed","provider_used":"tavily","items":[{"url":"https://gold.test/1"}],"latency_ms":15,"timestamp":"2025-01-02T03:04:05Z"}`,
+	}, "\n")+"\n")
+	reportPath := filepath.Join(dir, "report.json")
+	err := silently(t, func() error {
+		return run([]string{
+			"-cases", casesPath,
+			"-observations", observationsPath,
+			"-providers", "tavily",
+			"-report", reportPath,
+			"-format", "json",
+		})
+	})
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	raw, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read report: %v", err)
+	}
+	var report eval.Report
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatalf("unmarshal report: %v", err)
+	}
+	byPolicy := make(map[string]eval.PolicyReport, len(report.Policies))
+	for _, pr := range report.Policies {
+		byPolicy[pr.Policy] = pr
+	}
+	if _, ok := byPolicy["tavily"]; !ok {
+		t.Fatalf("policies = %+v, want tavily selected by -providers", report.Policies)
+	}
+	if _, ok := byPolicy["exa"]; ok {
+		t.Fatalf("policies = %+v, want exa filtered out by -providers", report.Policies)
+	}
+	if _, ok := byPolicy[eval.PolicyTrellisRouted]; !ok {
+		t.Fatalf("policies = %+v, want trellis_routed retained", report.Policies)
+	}
+	if len(report.Ranking) != 1 || report.Ranking[0].Provider != "tavily" {
+		t.Fatalf("ranking = %+v, want only tavily", report.Ranking)
+	}
+}
+
 func TestRunReplayValidation(t *testing.T) {
 	clearProviderEnv(t)
 	dir := t.TempDir()
@@ -207,6 +300,20 @@ func TestRunReplayValidation(t *testing.T) {
 			observations: `{"case_id":"c1","provider":"tavily","items":[],"timestamp":"2025-01-02T03:04:05Z"}` + "\n",
 			extraArgs:    []string{"-judge-model", "judge"},
 			wantPart:     "-judge-model is not supported with -observations",
+		},
+		{
+			name:         "unknown provider rejected in replay",
+			casesPath:    validCasesPath,
+			observations: `{"case_id":"c1","provider":"tavily","items":[],"timestamp":"2025-01-02T03:04:05Z"}` + "\n",
+			extraArgs:    []string{"-providers", "bogus"},
+			wantPart:     `unknown provider "bogus"`,
+		},
+		{
+			name:         "blank provider list rejected in replay",
+			casesPath:    validCasesPath,
+			observations: `{"case_id":"c1","provider":"tavily","items":[],"timestamp":"2025-01-02T03:04:05Z"}` + "\n",
+			extraArgs:    []string{"-providers", " , "},
+			wantPart:     "-providers must name at least one provider",
 		},
 	}
 	for _, tc := range tests {

@@ -3448,6 +3448,53 @@ func TestExtractTypedProviderErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("aggregate failure keeps minimum positive retry_after_seconds", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name   string
+			delays []time.Duration
+		}{
+			{name: "thirty_then_five", delays: []time.Duration{30 * time.Second, 5 * time.Second}},
+			{name: "five_then_thirty", delays: []time.Duration{5 * time.Second, 30 * time.Second}},
+			{name: "zero_then_five", delays: []time.Duration{0, 5 * time.Second}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				providers := make([]provider.ExtractProvider, len(tc.delays))
+				for i, delay := range tc.delays {
+					providers[i] = &stubExtractProvider{
+						name: fmt.Sprintf("limited%d", i),
+						fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+							return provider.ExtractResult{}, &provider.HTTPError{
+								Provider:   "limited",
+								Status:     http.StatusTooManyRequests,
+								Body:       "too many requests",
+								Retryable:  true,
+								RetryAfter: delay,
+							}
+						},
+					}
+				}
+				agg := extract.NewAggregator(providers, time.Second, 0, 16)
+				resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{"https://example.com/page"}})
+				if err != nil {
+					t.Fatalf("Extract() top-level error = %v, want nil with per-URL error", err)
+				}
+				if len(resp.Errors) != 1 {
+					t.Fatalf("errors = %+v, want one per-URL error", resp.Errors)
+				}
+				if got := resp.Errors[0].RetryAfterSeconds; got != 5 {
+					t.Fatalf("RetryAfterSeconds = %d, want minimum positive 5", got)
+				}
+				aggregated := extract.ClassifyError(&extract.ProviderFailuresError{Failures: resp.Errors[0].Attempts})
+				if aggregated.RetryAfterSeconds != 5 {
+					t.Fatalf("ClassifyError RetryAfterSeconds = %d, want 5", aggregated.RetryAfterSeconds)
+				}
+			})
+		}
+	})
+
 	t.Run("quality rejection yields no_usable_content and hint", func(t *testing.T) {
 		t.Parallel()
 		anti := &stubExtractProvider{name: "anti", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {

@@ -160,6 +160,65 @@ func TestRunExtractModeEndToEnd(t *testing.T) {
 	}
 }
 
+func TestRunExtractModeStratumFilter(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv("TRELLIS_ALLOW_PRIVATE_IPS", "true")
+
+	contentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Good Page</title></head><body><article><p>` +
+			strings.Repeat("Readable native extraction content. ", 10) + `</p></article></body></html>`))
+	}))
+	defer contentServer.Close()
+
+	dir := t.TempDir()
+	casesPath := writeTestFile(t, dir, "extract.jsonl", strings.Join([]string{
+		`{"id":"r1","url":"` + contentServer.URL + `/a","stratum":"research"}`,
+		`{"id":"d1","url":"` + contentServer.URL + `/b","stratum":"docs"}`,
+	}, "\n")+"\n")
+	outPath := filepath.Join(dir, "extract-obs.jsonl")
+	reportPath := filepath.Join(dir, "extract-report.json")
+
+	err := silently(t, func() error {
+		return run([]string{
+			"-extract-cases", casesPath,
+			"-out", outPath,
+			"-report", reportPath,
+			"-format", "json",
+			"-providers", "native",
+			"-stratum", "docs",
+			"-concurrency", "1",
+			"-timeout", "5s",
+		})
+	})
+	if err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	raw, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read report: %v", err)
+	}
+	var report eval.ExtractReport
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatalf("unmarshal report: %v", err)
+	}
+	if report.Cases != 1 {
+		t.Fatalf("report cases = %d, want 1", report.Cases)
+	}
+	obsFile, err := os.Open(outPath)
+	if err != nil {
+		t.Fatalf("open observations: %v", err)
+	}
+	observations, err := eval.LoadExtractObservations(obsFile)
+	_ = obsFile.Close()
+	if err != nil {
+		t.Fatalf("LoadExtractObservations() error = %v", err)
+	}
+	if len(observations) != 1 || observations[0].CaseID != "d1" {
+		t.Fatalf("observations = %+v, want only docs case d1", observations)
+	}
+}
+
 func TestRunExtractModeValidation(t *testing.T) {
 	clearProviderEnv(t)
 	dir := t.TempDir()

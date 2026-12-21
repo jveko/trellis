@@ -203,8 +203,8 @@ func aggregateFailures(failures []provider.ErrorInfo) provider.ErrorInfo {
 			sameStatus = false
 		}
 		info.Retryable = info.Retryable || f.Retryable
-		if f.RetryAfterSeconds > info.RetryAfterSeconds {
-			info.RetryAfterSeconds = f.RetryAfterSeconds
+		if r := f.RetryAfterSeconds; r > 0 && (info.RetryAfterSeconds == 0 || r < info.RetryAfterSeconds) {
+			info.RetryAfterSeconds = r
 		}
 		if info.DocsURL == "" && f.DocsURL != "" {
 			info.DocsURL = f.DocsURL
@@ -1412,7 +1412,8 @@ func (a *Aggregator) runProviders(
 			res.Title = titleFromContent(res.Content)
 		}
 		res.Warnings = mergeWarnings(res.Warnings, capabilityWarnings)
-		res.Warnings = mergeWarnings(res.Warnings, AnalyzeInjection(res.Title+"\n"+res.Content))
+		scanText := strings.Join([]string{res.Title, res.Description, res.Content, string(res.JSON)}, "\n")
+		res.Warnings = mergeWarnings(res.Warnings, AnalyzeInjection(scanText))
 		return &res, nil
 	}
 	return nil, newProviderFailures(failures)

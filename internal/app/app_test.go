@@ -1329,6 +1329,54 @@ func TestAppSearchProviderNamesFallbackToRegistryPriority(t *testing.T) {
 	}
 }
 
+func TestAppExtractProviderNamesFallbackToRegistryPriority(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		priority   []string
+		wantNames  []string
+		wantOmitWn bool
+	}{
+		{
+			name:      "nil_priority",
+			wantNames: []string{"firecrawl", "exa", "tavily", "native"},
+		},
+		{
+			name:      "empty_priority",
+			priority:  []string{},
+			wantNames: []string{"firecrawl", "exa", "tavily", "native"},
+		},
+		{
+			name:       "explicit_omission_warns",
+			priority:   []string{"native"},
+			wantNames:  []string{"native"},
+			wantOmitWn: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article")
+			cfg := loadTestConfig(t, allProvidersEnv(tavily.URL, firecrawl.URL, exa.URL, false))
+			cfg.ExtractPriority = tc.priority
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			application, err := New(cfg, "test", logger)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if err := application.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if got := application.ExtractProviderNames(); !reflect.DeepEqual(got, tc.wantNames) {
+				t.Errorf("extract providers = %v, want %v", got, tc.wantNames)
+			}
+			if got := strings.Contains(logs.String(), "omits configured extractor"); got != tc.wantOmitWn {
+				t.Errorf("omission warning present = %v, want %v; logs: %s", got, tc.wantOmitWn, logs.String())
+			}
+		})
+	}
+}
+
 func TestAppHealthJinaKeylessKeysNeeded(t *testing.T) {
 	t.Parallel()
 
@@ -1363,6 +1411,42 @@ func TestAppHealthJinaKeylessKeysNeeded(t *testing.T) {
 					status.Status, status.AvailableKeys, provider.HealthOK, tc.wantAvailableKeys)
 			}
 		})
+	}
+}
+
+func TestAppHealthJinaKeylessWithDisabledStoredKey(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "trellis.db")
+	cfg := loadTestConfig(t, map[string]string{
+		"TRELLIS_DB_PATH":      dbPath,
+		"TRELLIS_JINA_KEYLESS": "true",
+		"TRELLIS_JINA_API_KEY": "jina-key-1",
+	})
+	_, closeFirst := openApp(t, cfg, "test")
+	closeFirst()
+	withStore(t, dbPath, func(st *store.Store) {
+		records, err := st.ListKeys("jina")
+		if err != nil {
+			t.Fatalf("ListKeys(jina): %v", err)
+		}
+		if len(records) != 1 {
+			t.Fatalf("jina keys = %d, want 1", len(records))
+		}
+		if _, err := st.SetActive(records[0].ID, false); err != nil {
+			t.Fatalf("SetActive(false): %v", err)
+		}
+	})
+
+	application := newTestApp(t, cfg, "test")
+	status := findHealthStatus(t, application.Health(context.Background()), "jina")
+	if !status.Configured || !status.Extract {
+		t.Errorf("jina health configured=%v extract=%v, want true/true", status.Configured, status.Extract)
+	}
+	if status.Status != provider.HealthOK || status.AvailableKeys != 0 {
+		t.Errorf("jina health status=%q available_keys=%d, want %q/0", status.Status, status.AvailableKeys, provider.HealthOK)
+	}
+	if !status.IsHealthy() {
+		t.Errorf("jina health = %+v, want healthy keyless operation with disabled stored keys", status)
 	}
 }
 
@@ -2144,15 +2228,8 @@ func TestAppResearch(t *testing.T) {
 	if got.Evidence == nil {
 		t.Fatalf("evidence is nil")
 	}
-	foundBlended := false
-	for _, p := range got.Evidence.ProvidersConsulted {
-		if p == "blended(tavily+firecrawl)" {
-			foundBlended = true
-			break
-		}
-	}
-	if !foundBlended {
-		t.Errorf("evidence providers consulted = %v, missing blended(tavily+firecrawl)", got.Evidence.ProvidersConsulted)
+	if want := []string{"tavily", "firecrawl"}; !reflect.DeepEqual(got.Evidence.ProvidersConsulted, want) {
+		t.Errorf("evidence providers consulted = %v, want real provider names %v", got.Evidence.ProvidersConsulted, want)
 	}
 
 	if exa.callCount() != 0 {

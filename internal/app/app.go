@@ -329,7 +329,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		jinaExtract = p
 		e := entry("jina")
 		e.configured, e.status = true, p
-		e.keysNeeded = jinaKeyed || !cfg.JinaKeyless
+		e.keysNeeded = !cfg.JinaKeyless || (pool != nil && pool.Len() > 0)
 	}
 
 	nativeProvider := native.New(native.Config{
@@ -346,9 +346,13 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			extractByName[strings.ToLower(p.Name())] = p
 		}
 	}
+	effectiveExtractPriority := cfg.ExtractPriority
+	if len(effectiveExtractPriority) == 0 {
+		effectiveExtractPriority = provider.ExtractPriority()
+	}
 	extractProviders := make([]provider.ExtractProvider, 0, len(extractByName)+1)
 	extractSeen := make(map[string]struct{}, len(extractByName))
-	for _, name := range cfg.ExtractPriority {
+	for _, name := range effectiveExtractPriority {
 		name = strings.ToLower(strings.TrimSpace(name))
 		if name == "" || name == "native" {
 			continue

@@ -472,6 +472,12 @@ func TestBuildExcerpt(t *testing.T) {
 		want    string
 	}{
 		{name: "empty", content: "", maxLen: 10, want: ""},
+		{name: "zero max length returns empty", content: "hello", maxLen: 0, want: ""},
+		{name: "negative max length returns empty", content: "hello", maxLen: -3, want: ""},
+		{name: "whitespace only returns empty", content: " \n\t ", maxLen: 10, want: ""},
+		{name: "leading whitespace trimmed", content: "  \n hello ", maxLen: 10, want: "hello"},
+		{name: "leading whitespace before truncation", content: "  \n hello world", maxLen: 8, want: "hello..."},
+		{name: "leading whitespace does not empty excerpt", content: "   abcdefgh", maxLen: 5, want: "abcde..."},
 		{name: "short unchanged", content: "hello", maxLen: 10, want: "hello"},
 		{name: "exact length unchanged", content: "hello", maxLen: 5, want: "hello"},
 		{name: "mid word no space", content: "abcdefghij", maxLen: 4, want: "abcd..."},
@@ -745,6 +751,45 @@ func TestSearchAnswerEnrichment(t *testing.T) {
 		}
 	})
 
+	t.Run("blank enrichment citations fall back to derived results", func(t *testing.T) {
+		t.Parallel()
+		epochal := &stubProvider{name: "epochal", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{{
+				URL:     "https://primary.test/page",
+				Title:   "Primary",
+				Snippet: fullQualitySnippet,
+			}}}, nil
+		}}
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://exa.test/page", "Exa Result")},
+				Answer:  "exa synthesized answer",
+				Citations: []provider.Citation{
+					{URL: ""},
+					{URL: "  "},
+				},
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{epochal, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"epochal", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "epochal" || resp.Answer != "exa synthesized answer" {
+			t.Fatalf("response provider/answer = %q/%q, want epochal/exa synthesized answer", resp.ProviderUsed, resp.Answer)
+		}
+		want := []provider.Citation{
+			{Title: "Primary", URL: "https://primary.test/page", Snippet: fullQualitySnippet},
+			{Title: "Exa Result", URL: "https://exa.test/page", Snippet: fullQualitySnippet},
+		}
+		if !slices.Equal(resp.Citations, want) {
+			t.Fatalf("Citations = %+v, want %+v", resp.Citations, want)
+		}
+	})
+
 	t.Run("unhealthy answer provider skipped for next healthy provider", func(t *testing.T) {
 		t.Parallel()
 		tracker := health.NewTracker()
@@ -908,6 +953,136 @@ func TestSearchAnswerEnrichment(t *testing.T) {
 		}
 		if exa.Calls() != 1 || tavily.Calls() != 0 {
 			t.Fatalf("calls exa=%d tavily=%d, want 1/0", exa.Calls(), tavily.Calls())
+		}
+	})
+}
+
+func TestSearchAnswersIgnoreWhitespaceOnly(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single explicit treats whitespace answer as empty", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://tavily.test/a", "Tavily")},
+				Answer:  " \n\t ",
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{Timeout: time.Second})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Provider: "tavily"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.Answer != "" {
+			t.Fatalf("Answer = %q, want empty for whitespace-only provider answer", resp.Answer)
+		}
+	})
+
+	t.Run("single auto enrichment replaces whitespace primary answer", func(t *testing.T) {
+		t.Parallel()
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://exa.test/a", "Exa")},
+				Answer:  "   ",
+			}, nil
+		}}
+		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://tavily.test/a", "Tavily")},
+				Answer:  "tavily answer",
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{exa, tavily}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"exa", "tavily"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "exa" || resp.Answer != "tavily answer" {
+			t.Fatalf("response provider/answer = %q/%q, want exa/tavily answer", resp.ProviderUsed, resp.Answer)
+		}
+	})
+
+	t.Run("explicit plural skips whitespace answer", func(t *testing.T) {
+		t.Parallel()
+		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://tavily.test/a", "Tavily")},
+				Answer:  "  \n",
+			}, nil
+		}}
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://exa.test/a", "Exa")},
+				Answer:  "exa answer",
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Providers: []string{"tavily", "exa"}})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "blended(tavily+exa)" || resp.Answer != "exa answer" {
+			t.Fatalf("response provider/answer = %q/%q, want blended(tavily+exa)/exa answer", resp.ProviderUsed, resp.Answer)
+		}
+	})
+
+	t.Run("blend skips whitespace answer", func(t *testing.T) {
+		t.Parallel()
+		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://tavily.test/a", "Tavily")},
+				Answer:  "   ",
+			}, nil
+		}}
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://exa.test/a", "Exa")},
+				Answer:  "exa answer",
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "population of Tokyo", Mode: "docs"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "blended(tavily+exa)" || resp.Answer != "exa answer" {
+			t.Fatalf("response provider/answer = %q/%q, want blended(tavily+exa)/exa answer", resp.ProviderUsed, resp.Answer)
+		}
+	})
+
+	t.Run("max skips whitespace answer", func(t *testing.T) {
+		t.Parallel()
+		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://tavily.test/a", "Tavily")},
+				Answer:  " \t\n ",
+			}, nil
+		}}
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://exa.test/a", "Exa")},
+				Answer:  "exa answer",
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "max"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "max(tavily+exa)" || resp.Answer != "exa answer" {
+			t.Fatalf("response provider/answer = %q/%q, want max(tavily+exa)/exa answer", resp.ProviderUsed, resp.Answer)
 		}
 	})
 }
@@ -3071,6 +3246,36 @@ func TestSearchStrategyMaxCitationsAndScrape(t *testing.T) {
 			{Title: "T1", URL: "https://cite.test/a?utm_source=t", Snippet: "s1"},
 			{Title: "E2", URL: "https://cite.test/b"},
 			{Title: "F Result", URL: "https://cite.test/c?utm_source=f", Snippet: "fs"},
+		}
+		if !slices.Equal(resp.Citations, want) {
+			t.Fatalf("Citations = %+v, want %+v", resp.Citations, want)
+		}
+	})
+
+	t.Run("blank provider citations fall back to leg results", func(t *testing.T) {
+		t.Parallel()
+		tavily := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results:   []provider.SearchResult{fullResult("https://tavily.test/res", "Tavily Result")},
+				Citations: []provider.Citation{{URL: ""}, {URL: "   "}},
+			}, nil
+		}}
+		exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{fullResult("https://exa.test/res", "Exa Result")},
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{tavily, exa}, search.Options{
+			Timeout:  time.Second,
+			Priority: []string{"tavily", "exa"},
+		})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Strategy: "max"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		want := []provider.Citation{
+			{Title: "Tavily Result", URL: "https://tavily.test/res", Snippet: fullQualitySnippet},
+			{Title: "Exa Result", URL: "https://exa.test/res", Snippet: fullQualitySnippet},
 		}
 		if !slices.Equal(resp.Citations, want) {
 			t.Fatalf("Citations = %+v, want %+v", resp.Citations, want)
@@ -6240,6 +6445,33 @@ func TestSearchSingleCitationsDedupeAndSnippet(t *testing.T) {
 			t.Fatalf("Search() error = %v", err)
 		}
 		want := []provider.Citation{{Title: "First", URL: "https://cite.test/a?utm_source=t", Snippet: "s1"}}
+		if !slices.Equal(resp.Citations, want) {
+			t.Fatalf("Citations = %+v, want %+v", resp.Citations, want)
+		}
+	})
+
+	t.Run("blank provider citations fall back to derived results", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{
+				Results: []provider.SearchResult{{
+					URL:     "https://derive.test/blank",
+					Title:   "Derived",
+					Snippet: fullQualitySnippet,
+				}},
+				Citations: []provider.Citation{{URL: ""}, {URL: "   "}},
+			}, nil
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{Timeout: time.Second})
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q", Provider: "tavily"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		want := []provider.Citation{{
+			Title:   "Derived",
+			URL:     "https://derive.test/blank",
+			Snippet: fullQualitySnippet,
+		}}
 		if !slices.Equal(resp.Citations, want) {
 			t.Fatalf("Citations = %+v, want %+v", resp.Citations, want)
 		}

@@ -191,7 +191,7 @@ func (a *Aggregator) callProvider(
 func deriveCitations(results []provider.SearchResult) []provider.Citation {
 	derived := make([]provider.Citation, 0, len(results))
 	for _, result := range results {
-		if result.URL == "" {
+		if strings.TrimSpace(result.URL) == "" {
 			continue
 		}
 		derived = append(derived, provider.Citation{
@@ -201,6 +201,16 @@ func deriveCitations(results []provider.SearchResult) []provider.Citation {
 		})
 	}
 	return derived
+}
+
+// providerCitations filters provider-supplied citations to valid URLs and
+// derives citations from results only when no valid provider citation remains.
+func providerCitations(citations []provider.Citation, results []provider.SearchResult) []provider.Citation {
+	cleaned := DedupeCitations(citations)
+	if len(cleaned) > 0 {
+		return cleaned
+	}
+	return DedupeCitations(deriveCitations(results))
 }
 
 func (a *Aggregator) singleSuccess(
@@ -229,14 +239,10 @@ func (a *Aggregator) singleSuccess(
 	}
 
 	answer := ""
-	if includeAnswer && p.responseFormat != "concise" && supportsAnswer(actual) {
+	if includeAnswer && p.responseFormat != "concise" && supportsAnswer(actual) && strings.TrimSpace(out.Answer) != "" {
 		answer = out.Answer
 	}
-	citations := out.Citations
-	if len(citations) == 0 {
-		citations = deriveCitations(results)
-	}
-	citations = DedupeCitations(citations)
+	citations := providerCitations(out.Citations, results)
 	return &Response{
 		Query:        p.query,
 		ProviderUsed: actual,
@@ -333,11 +339,8 @@ func (a *Aggregator) enrichSingleAnswer(
 			continue
 		}
 		resp.Answer = out.Answer
-		if len(out.Citations) > 0 || len(out.Results) > 0 {
-			cites := out.Citations
-			if len(cites) == 0 {
-				cites = deriveCitations(out.Results)
-			}
+		cites := providerCitations(out.Citations, out.Results)
+		if len(cites) > 0 {
 			resp.Citations = DedupeCitations(resp.Citations, cites)
 		}
 		return
@@ -417,11 +420,7 @@ func multiLegCitations(legs []directLegOutcome) []provider.Citation {
 		if !leg.ok {
 			continue
 		}
-		if len(leg.out.Citations) > 0 {
-			citationLists = append(citationLists, leg.out.Citations)
-			continue
-		}
-		citationLists = append(citationLists, deriveCitations(leg.out.Results))
+		citationLists = append(citationLists, providerCitations(leg.out.Citations, leg.out.Results))
 	}
 	return DedupeCitations(citationLists...)
 }
@@ -476,7 +475,7 @@ func (a *Aggregator) executeExplicit(
 	answer := ""
 	if p.includeAnswer && p.responseFormat != "concise" {
 		for _, leg := range legs {
-			if leg.ok && supportsAnswer(leg.name) && leg.out.Answer != "" {
+			if leg.ok && supportsAnswer(leg.name) && strings.TrimSpace(leg.out.Answer) != "" {
 				answer = leg.out.Answer
 				break
 			}
@@ -547,7 +546,7 @@ func (a *Aggregator) executeBlend(
 		reason = "Verify " + label + " — corroboration counts attached"
 	} else if includeAnswer && p.responseFormat != "concise" {
 		for _, leg := range legs {
-			if leg.ok && supportsAnswer(leg.name) && leg.out.Answer != "" {
+			if leg.ok && supportsAnswer(leg.name) && strings.TrimSpace(leg.out.Answer) != "" {
 				answer = leg.out.Answer
 				break
 			}
@@ -723,7 +722,7 @@ func (a *Aggregator) executeMax(
 	answer := ""
 	if p.includeAnswer && p.responseFormat != "concise" {
 		for _, leg := range legs {
-			if leg.ok && supportsAnswer(leg.name) && leg.out.Answer != "" {
+			if leg.ok && supportsAnswer(leg.name) && strings.TrimSpace(leg.out.Answer) != "" {
 				answer = leg.out.Answer
 				break
 			}
