@@ -590,6 +590,12 @@ type DoOptions struct {
 	// envelopes). Returning non-nil skips key/breaker success and applies the
 	// returned HTTPError's effective status through the normal error path.
 	ResponseError func() *HTTPError
+	// ResponseRetryAfter optionally extracts a retry delay from an error
+	// response status and body (for providers that return retry hints inside
+	// the JSON envelope). It is consulted for 429/exhausted cooldowns and
+	// 408/504/5xx retry backoff when no header or ResponseError RetryAfter hint
+	// is present.
+	ResponseRetryAfter func(status int, body []byte) time.Duration
 }
 
 // DoWithKeys sends a provider request using pooled API keys with default
@@ -820,11 +826,15 @@ func DoWithKeysOpts[T any](
 			case keyQuota:
 				cooldown := exhaustedCooldown
 				if effectiveStatus == http.StatusTooManyRequests {
-					cooldown = rateLimitCooldown(opts, resp.Header, responseErr)
+					cooldown = rateLimitCooldown(opts, resp.Header, responseErr, effectiveStatus, body)
 				} else if opts.TerminalCooldown != nil {
 					if _, keyCooldown := opts.TerminalCooldown(effectiveStatus, body); keyCooldown > 0 {
 						cooldown = keyCooldown
+					} else {
+						cooldown = exhaustedCooldownFor(opts, resp.Header, responseErr, effectiveStatus, body)
 					}
+				} else {
+					cooldown = exhaustedCooldownFor(opts, resp.Header, responseErr, effectiveStatus, body)
 				}
 				keys.Exhaust(idx, cooldown)
 				lastErr = errorFor(effectiveStatus, true, cooldown)
@@ -832,7 +842,7 @@ func DoWithKeysOpts[T any](
 				applyTerminalCooldown()
 				return errorFor(effectiveStatus, false, 0)
 			case effectiveStatus == http.StatusTooManyRequests:
-				cooldown := rateLimitCooldown(opts, resp.Header, responseErr)
+				cooldown := rateLimitCooldown(opts, resp.Header, responseErr, effectiveStatus, body)
 				keys.Exhaust(idx, cooldown)
 				lastErr = errorFor(effectiveStatus, true, cooldown)
 				if opts.TeamCooldown {
@@ -848,14 +858,15 @@ func DoWithKeysOpts[T any](
 					return lastErr
 				}
 			case IsExhaustedStatus(name, effectiveStatus):
-				keys.Exhaust(idx, exhaustedCooldown)
-				lastErr = errorFor(effectiveStatus, true, exhaustedCooldown)
+				cooldown := exhaustedCooldownFor(opts, resp.Header, responseErr, effectiveStatus, body)
+				keys.Exhaust(idx, cooldown)
+				lastErr = errorFor(effectiveStatus, true, cooldown)
 				if opts.TeamCooldown {
-					recordTeamCooldown(name, keys, exhaustedCooldown)
+					recordTeamCooldown(name, keys, cooldown)
 					return lastErr
 				}
 			case effectiveStatus == http.StatusRequestTimeout || effectiveStatus == http.StatusGatewayTimeout:
-				retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), 0)
+				retryAfter := retryAfterFromResponse(opts, resp.Header, responseErr, effectiveStatus, body)
 				err := errorFor(effectiveStatus, !opts.StopOnTimeout, retryAfter)
 				if opts.StopOnTimeout {
 					return err
@@ -875,7 +886,7 @@ func DoWithKeysOpts[T any](
 				keys.Fail(idx)
 				lastErr = errorFor(effectiveStatus, true, 0)
 			case effectiveStatus >= 500:
-				retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), 0)
+				retryAfter := retryAfterFromResponse(opts, resp.Header, responseErr, effectiveStatus, body)
 				lastErr = errorFor(effectiveStatus, true, retryAfter)
 				if attempt+1 < attempts && !sleepBackoffAfter(ctx, attempt, opts, retryAfter) {
 					return lastErr
@@ -929,10 +940,44 @@ func waitForRetry(ctx context.Context, wait time.Duration) bool {
 	}
 }
 
+// responseRetryAfter asks the provider hook for a body-derived retry delay and
+// clamps it to the shared maximum cooldown.
+func responseRetryAfter(opts DoOptions, status int, body []byte) time.Duration {
+	if opts.ResponseRetryAfter == nil {
+		return 0
+	}
+	retryAfter := opts.ResponseRetryAfter(status, body)
+	if retryAfter <= 0 {
+		return 0
+	}
+	return min(retryAfter, maxCooldown)
+}
+
+// retryAfterFromResponse resolves a retry delay from Retry-After, a 2xx
+// envelope HTTPError, or the provider ResponseRetryAfter hook.
+func retryAfterFromResponse(opts DoOptions, header http.Header, responseErr *HTTPError, status int, body []byte) time.Duration {
+	if retryAfter := parseRetryAfter(header.Get("Retry-After"), 0); retryAfter > 0 {
+		return retryAfter
+	}
+	if responseErr != nil && responseErr.RetryAfter > 0 {
+		return min(responseErr.RetryAfter, maxCooldown)
+	}
+	return responseRetryAfter(opts, status, body)
+}
+
+// exhaustedCooldownFor resolves the cooldown for a quota-exhausted response,
+// honoring response retry hints before falling back to exhaustedCooldown.
+func exhaustedCooldownFor(opts DoOptions, header http.Header, responseErr *HTTPError, status int, body []byte) time.Duration {
+	if cooldown := retryAfterFromResponse(opts, header, responseErr, status, body); cooldown > 0 {
+		return cooldown
+	}
+	return exhaustedCooldown
+}
+
 // rateLimitCooldown resolves the per-key cooldown for a 429 response from the
 // standard Retry-After header, optional alternate headers, response envelope
-// RetryAfter, DefaultCooldown, or the 60s fallback.
-func rateLimitCooldown(opts DoOptions, header http.Header, responseErr *HTTPError) time.Duration {
+// RetryAfter, ResponseRetryAfter, DefaultCooldown, or the 60s fallback.
+func rateLimitCooldown(opts DoOptions, header http.Header, responseErr *HTTPError, status int, body []byte) time.Duration {
 	cooldown := parseRetryAfter(header.Get("Retry-After"), 0)
 	if cooldown <= 0 && opts.RetryAfterHeader != "" {
 		cooldown = parseRateLimitReset(header.Get(opts.RetryAfterHeader))
@@ -942,6 +987,9 @@ func rateLimitCooldown(opts DoOptions, header http.Header, responseErr *HTTPErro
 	}
 	if cooldown <= 0 && responseErr != nil && responseErr.RetryAfter > 0 {
 		cooldown = min(responseErr.RetryAfter, maxCooldown)
+	}
+	if cooldown <= 0 {
+		cooldown = responseRetryAfter(opts, status, body)
 	}
 	if cooldown <= 0 {
 		cooldown = opts.DefaultCooldown
@@ -990,24 +1038,25 @@ func parseRateLimitResetUnix(value string) time.Duration {
 	if raw <= 0 {
 		return 0
 	}
-	var d time.Duration
-	if raw >= 1_000_000_000 {
+	// Treat modern Unix epochs as absolute timestamps; small values below the
+	// max cooldown are clearly delta seconds. Anything in between is neither a
+	// plausible epoch nor a bounded delta, so ignore it and let the caller fall
+	// back to its configured/default cooldown.
+	const minPlausibleUnixEpoch = 1_000_000_000
+	if raw >= minPlausibleUnixEpoch {
 		if raw > time.Now().Unix()+int64(maxCooldown/time.Second) {
 			return maxCooldown
 		}
-		d = time.Until(time.Unix(raw, 0))
-	} else if raw >= int64(maxCooldown/time.Second) {
-		return maxCooldown
-	} else {
-		d = time.Duration(raw) * time.Second
+		d := time.Until(time.Unix(raw, 0))
+		if d <= 0 {
+			return 0
+		}
+		return min(d, maxCooldown)
 	}
-	if d <= 0 {
-		return 0
+	if raw < int64(maxCooldown/time.Second) {
+		return time.Duration(raw) * time.Second
 	}
-	if d > maxCooldown {
-		return maxCooldown
-	}
-	return d
+	return 0
 }
 
 func parseRetryAfter(value string, fallback time.Duration) time.Duration {

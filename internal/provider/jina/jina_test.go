@@ -356,6 +356,9 @@ func TestKeylessAndAuthGating(t *testing.T) {
 		if err == nil {
 			t.Fatal("Extract() error = nil, want configuration error")
 		}
+		if !errors.Is(err, provider.ErrNoKeys) {
+			t.Fatalf("error = %v, want wrapping provider.ErrNoKeys", err)
+		}
 		if !strings.Contains(err.Error(), "jina: no API keys configured") {
 			t.Fatalf("error = %q, want jina: no API keys configured", err)
 		}
@@ -363,6 +366,26 @@ func TestKeylessAndAuthGating(t *testing.T) {
 			t.Fatalf("requests = %d, want 0", got)
 		}
 	})
+}
+
+func TestExtractWarningRedactsActiveKey(t *testing.T) {
+	t.Parallel()
+	const secret = "jina-secret-warning"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, `{"code":200,"status":20000,"data":{"content":"body","warning":"target leaked `+secret+`"}}`)
+	}))
+	defer srv.Close()
+	p := jina.New(jina.Config{APIKeys: []string{secret}, BaseURL: srv.URL, Client: srv.Client()})
+	out, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	if len(out.Warnings) != 1 || out.Warnings[0] != "target leaked [redacted]" {
+		t.Fatalf("Warnings = %v, want [target leaked [redacted]]", out.Warnings)
+	}
+	if strings.Contains(strings.Join(out.Warnings, " "), secret) {
+		t.Fatalf("Warnings leaked API key: %v", out.Warnings)
+	}
 }
 
 func TestExtractResponseMapping(t *testing.T) {
@@ -938,6 +961,63 @@ func TestExtractHTTPErrorHandling(t *testing.T) {
 		}
 	})
 
+	t.Run("keyed 429 body retryAfter sets cooldown", func(t *testing.T) {
+		t.Parallel()
+		var log requestLog
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			log.add(r)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"code":429,"message":"slow down","retryAfter":7}`)
+		}))
+		defer srv.Close()
+		pool := keypool.New([]string{"only"})
+		p := jina.New(jina.Config{Keys: pool, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
+			httpErr.RetryAfter != 7*time.Second {
+			t.Fatalf("HTTPError = %+v, want retryable 429 with RetryAfter 7s from body", *httpErr)
+		}
+		if got := log.count(); got != 1 {
+			t.Fatalf("requests = %d, want 1", got)
+		}
+		if got := pool.Failures(0); got != 0 {
+			t.Fatalf("Failures(0) = %d, want 0 (429 must not strike key)", got)
+		}
+		if wait := pool.RetryAfter(); wait <= 0 || wait > 7*time.Second {
+			t.Fatalf("RetryAfter() = %v, want in (0, 7s]", wait)
+		}
+	})
+
+	t.Run("keyed 429 body retryAfterDate sets cooldown", func(t *testing.T) {
+		t.Parallel()
+		date := time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"code":429,"message":"slow down","retryAfterDate":"`+date+`"}`)
+		}))
+		defer srv.Close()
+		pool := keypool.New([]string{"only"})
+		p := jina.New(jina.Config{Keys: pool, BaseURL: srv.URL, Client: srv.Client()})
+		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
+			httpErr.RetryAfter <= 20*time.Second || httpErr.RetryAfter > 30*time.Second {
+			t.Fatalf("HTTPError = %+v, want 429 RetryAfter in (20s, 30s] from body retryAfterDate", *httpErr)
+		}
+		if wait := pool.RetryAfter(); wait <= 20*time.Second || wait > 30*time.Second {
+			t.Fatalf("RetryAfter() = %v, want in (20s, 30s]", wait)
+		}
+	})
+
 	t.Run("429 with Retry-After returns retryable without budget", func(t *testing.T) {
 		t.Parallel()
 		var log requestLog
@@ -1166,7 +1246,7 @@ func TestKeylessRetryAfterDateFormats(t *testing.T) {
 
 	t.Run("nested RFC3339 retryAfterDate in data", func(t *testing.T) {
 		t.Parallel()
-		date := time.Now().Add(3 * time.Second).UTC().Format(time.RFC3339Nano)
+		date := time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339Nano)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, `{"data":{"retryAfterDate":"`+date+`"}}`)
@@ -1178,8 +1258,8 @@ func TestKeylessRetryAfterDateFormats(t *testing.T) {
 		if !errors.As(err, &httpErr) {
 			t.Fatalf("error = %v, want *provider.HTTPError", err)
 		}
-		if !httpErr.Retryable || httpErr.RetryAfter <= time.Second || httpErr.RetryAfter > 3*time.Second {
-			t.Fatalf("HTTPError = %+v, want RetryAfter in (1s, 3s] from nested retryAfterDate", *httpErr)
+		if !httpErr.Retryable || httpErr.RetryAfter <= 20*time.Second || httpErr.RetryAfter > 30*time.Second {
+			t.Fatalf("HTTPError = %+v, want RetryAfter in (20s, 30s] from nested retryAfterDate", *httpErr)
 		}
 	})
 
@@ -1452,7 +1532,7 @@ func TestHTTP200EnvelopeErrors(t *testing.T) {
 
 	t.Run("keyless envelope 429 uses retryAfterDate and clamps huge retryAfter", func(t *testing.T) {
 		t.Parallel()
-		date := time.Now().Add(2 * time.Second).UTC().Format(time.RFC3339)
+		date := time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, `{"code":429,"message":"slow down","retryAfterDate":"`+date+`"}`)
 		}))
@@ -1463,8 +1543,8 @@ func TestHTTP200EnvelopeErrors(t *testing.T) {
 		if !errors.As(err, &httpErr) || httpErr.Status != http.StatusTooManyRequests {
 			t.Fatalf("error = %v, want keyless envelope 429", err)
 		}
-		if httpErr.RetryAfter <= time.Second || httpErr.RetryAfter > 3*time.Second {
-			t.Fatalf("RetryAfter = %v, want in (1s, 3s] from retryAfterDate", httpErr.RetryAfter)
+		if httpErr.RetryAfter <= 20*time.Second || httpErr.RetryAfter > 30*time.Second {
+			t.Fatalf("RetryAfter = %v, want in (20s, 30s] from retryAfterDate", httpErr.RetryAfter)
 		}
 
 		hugeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

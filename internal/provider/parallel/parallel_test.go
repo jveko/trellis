@@ -1451,6 +1451,36 @@ func TestExtractErrorRedactsActiveKey(t *testing.T) {
 	}
 }
 
+func TestExtractWarningsRedactActiveKey(t *testing.T) {
+	t.Parallel()
+	const secret = "par-secret-warning"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"url":"https://example.com/page","title":"T","full_content":"ok"}],`+
+			`"warnings":[{"type":"warning","message":"message leaked `+secret+`"},{"type":"type leaked `+secret+`","message":"  "}],`+
+			`"errors":[{"url":"https://other.test/a","error_type":"fetch_error","content":"other content leaked `+secret+`"},`+
+			`{"url":"https://other.test/b","error_type":"other type leaked `+secret+`","content":"  "}]}`)
+	}))
+	defer srv.Close()
+	p := parallel.New(parallel.Config{APIKeys: []string{secret}, BaseURL: srv.URL, Client: srv.Client()})
+	res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	want := []string{
+		"message leaked [redacted]",
+		"type leaked [redacted]",
+		"other content leaked [redacted]",
+		"other type leaked [redacted]",
+	}
+	if !reflect.DeepEqual(res.Warnings, want) {
+		t.Fatalf("Warnings = %v, want %v", res.Warnings, want)
+	}
+	if strings.Contains(strings.Join(res.Warnings, " "), secret) {
+		t.Fatalf("Warnings leaked API key: %v", res.Warnings)
+	}
+}
+
 func TestExtractKeyFailoverOn401(t *testing.T) {
 	t.Parallel()
 	var (

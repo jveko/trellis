@@ -729,10 +729,12 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	}
 	var warnings []string
 	for _, warning := range resp.Warnings {
-		if msg := strings.TrimSpace(warning.Message); msg != "" {
-			warnings = append(warnings, msg)
-		} else if typ := strings.TrimSpace(warning.Type); typ != "" {
-			warnings = append(warnings, typ)
+		msg := strings.TrimSpace(warning.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(warning.Type)
+		}
+		if msg != "" {
+			warnings = append(warnings, provider.RedactKey(msg, usedKey))
 		}
 	}
 	for _, terr := range resp.Errors {
@@ -744,7 +746,7 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 			msg = strings.TrimSpace(terr.ErrorType)
 		}
 		if msg != "" {
-			warnings = append(warnings, msg)
+			warnings = append(warnings, provider.RedactKey(msg, usedKey))
 		}
 	}
 	return provider.ExtractResult{

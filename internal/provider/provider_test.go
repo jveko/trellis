@@ -1994,6 +1994,24 @@ func TestDoWithKeysRetryAfterUnixHeader(t *testing.T) {
 			minWait: 2 * time.Second,
 			maxWait: 2 * time.Second,
 		},
+		{
+			name:    "small delta seconds parsed as wait",
+			header:  "30",
+			minWait: 30 * time.Second,
+			maxWait: 30 * time.Second,
+		},
+		{
+			name:    "value above cooldown bound but below epoch falls back to default",
+			header:  "700",
+			minWait: 2 * time.Second,
+			maxWait: 2 * time.Second,
+		},
+		{
+			name:    "sub-epoch timestamp falls back to default cooldown",
+			header:  "999999999",
+			minWait: 2 * time.Second,
+			maxWait: 2 * time.Second,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2716,6 +2734,31 @@ func TestErrorDetailsTruncateMultibyteRuneSafe(t *testing.T) {
 			t.Fatalf("RequestID rune count = %d, want 128", got)
 		}
 	})
+}
+
+func TestHealthStatusIsHealthyRecoversAfterSuccessfulRecord(t *testing.T) {
+	t.Parallel()
+	tracker := health.NewTracker()
+	tracker.Record("exa", true, 100*time.Millisecond)
+	tracker.RecordProviderError("exa", "quota_exceeded", http.StatusPaymentRequired, "HTTP 402 credits exhausted")
+
+	status := provider.HealthStatus{Name: "exa", Status: provider.HealthOK}
+	if details := tracker.Details("exa"); !details.QuotaExhaustedAt.IsZero() {
+		quota := details.QuotaExhaustedAt
+		status.QuotaExhaustedAt = &quota
+	}
+	if status.IsHealthy() {
+		t.Fatal("IsHealthy() = true with quota exhaustion, want false")
+	}
+
+	tracker.Record("exa", true, 100*time.Millisecond)
+	if details := tracker.Details("exa"); !details.QuotaExhaustedAt.IsZero() {
+		t.Fatalf("QuotaExhaustedAt = %v after success, want zero", details.QuotaExhaustedAt)
+	}
+	status.QuotaExhaustedAt = nil
+	if !status.IsHealthy() {
+		t.Fatal("IsHealthy() = false after successful record, want true")
+	}
 }
 
 func TestCountryCode(t *testing.T) {

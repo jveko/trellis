@@ -1068,6 +1068,8 @@ func isASCIIWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f'
 }
 
+const maxRetryAfter = 24 * time.Hour
+
 func parseRetryAfter(value string) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -1077,15 +1079,16 @@ func parseRetryAfter(value string) time.Duration {
 		if seconds <= 0 {
 			return 0
 		}
-		const maxRetryAfterSeconds = int64(24 * time.Hour / time.Second)
-		if seconds > maxRetryAfterSeconds {
-			seconds = maxRetryAfterSeconds
+		if seconds >= int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
 		}
 		return time.Duration(seconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(value, "-") {
+		return maxRetryAfter
 	}
 	if t, err := http.ParseTime(value); err == nil {
 		if d := time.Until(t); d > 0 {
-			return d
+			return min(d, maxRetryAfter)
 		}
 	}
 	return 0
@@ -1153,15 +1156,6 @@ func looksLikeHTML(body []byte) bool {
 
 func tagBoundaryByte(c byte) bool {
 	return isASCIIWhitespace(c) || c == '>' || c == '/'
-}
-
-// tagBoundary reports whether s[end] is a tag-terminating byte. Kept as a
-// helper for callers that inspect a decoded snippet by index.
-func tagBoundary(s string, end int) bool {
-	if end < 0 || end >= len(s) {
-		return false
-	}
-	return tagBoundaryByte(s[end])
 }
 
 func snippetText(body []byte) string {

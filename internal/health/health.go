@@ -59,6 +59,7 @@ func (t *Tracker) Record(provider string, success bool, latency time.Duration) {
 	now := time.Now()
 	if success {
 		h.successCount++
+		h.quotaExhaustedAt = time.Time{}
 	} else {
 		h.failureCount++
 		h.errorCount++

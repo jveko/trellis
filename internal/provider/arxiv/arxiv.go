@@ -172,10 +172,15 @@ func arxivID(query string) string {
 	if rel := strings.IndexByte(query, ':'); rel >= 0 {
 		query = strings.TrimSpace(query[rel+1:])
 	}
-	// Old-style identifiers (archive/number) reject a version suffix in
-	// id_list on the live API; new-style identifiers accept it.
-	if strings.Contains(query, "/") {
-		query = versionSuffix.ReplaceAllString(query, "")
+	// Old-style identifiers accept an explicit version suffix in id_list, but
+	// the optional subject class (for example math.GT) is not part of the
+	// archive identifier and is dropped.
+	if slash := strings.IndexByte(query, '/'); slash >= 0 {
+		archive := query[:slash]
+		if dot := strings.IndexByte(archive, '.'); dot >= 0 {
+			archive = archive[:dot]
+		}
+		query = archive + query[slash:]
 	}
 	return query
 }
@@ -488,8 +493,6 @@ func (p *Provider) httpError(resp *http.Response, body []byte) *provider.HTTPErr
 	}
 	return httpErr
 }
-
-var versionSuffix = regexp.MustCompile(`v[0-9]+$`)
 
 func mapFeed(feed atomFeed, maxResults int) provider.SearchOutput {
 	results := make([]provider.SearchResult, 0, min(len(feed.Entries), maxResults))

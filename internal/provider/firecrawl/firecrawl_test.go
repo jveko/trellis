@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jveko/trellis/internal/health"
 	"github.com/jveko/trellis/internal/keypool"
 	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/provider/firecrawl"
@@ -1084,6 +1085,16 @@ func TestExtractWarningPlumbing(t *testing.T) {
 			name:     "blank warning omitted",
 			response: `{"success":true,"data":{"markdown":"body","warning":"   ","metadata":{}}}`,
 		},
+		{
+			name:     "data warning redacts active key",
+			response: `{"success":true,"data":{"markdown":"body","warning":"retry with fc-key","metadata":{}}}`,
+			want:     []string{"retry with [redacted]"},
+		},
+		{
+			name:     "top level warning redacts active key",
+			response: `{"success":true,"warning":"retry with fc-key","data":{"markdown":"body","metadata":{}}}`,
+			want:     []string{"retry with [redacted]"},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1750,6 +1761,104 @@ func TestExtract200FailureResponses(t *testing.T) {
 				t.Fatalf("AvailableKeys() = %d, want 2 (200 failure must not penalize key)", got)
 			}
 		})
+	}
+}
+
+func TestHTTP200EnvelopeFailureSkipsSuccessAccounting(t *testing.T) {
+	t.Parallel()
+	calls := []struct {
+		name string
+		call func(*firecrawl.Provider) error
+	}{
+		{
+			name: "search",
+			call: func(p *firecrawl.Provider) error {
+				_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+				return err
+			},
+		},
+		{
+			name: "extract",
+			call: func(p *firecrawl.Provider) error {
+				_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+				return err
+			},
+		},
+		{
+			name: "map",
+			call: func(p *firecrawl.Provider) error {
+				_, err := p.Map(context.Background(), provider.MapQuery{URL: "https://example.com/page"})
+				return err
+			},
+		},
+	}
+	for _, tc := range calls {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"success":false,"error":"rejected"}`)
+			}))
+			defer srv.Close()
+
+			pool := keypool.NewWithOptions([]keypool.Key{
+				{Value: "fc-first", Fails: 1},
+				{Value: "fc-second"},
+			}, keypool.Options{})
+			breaker := health.NewCircuitBreaker()
+			breaker.Restore(health.BreakerSnapshot{
+				State:               "open",
+				ConsecutiveFailures: 5,
+				OpenedAt:            time.Now().Add(-11 * time.Second),
+			})
+			p := firecrawl.New(firecrawl.Config{
+				Keys:    pool,
+				Breaker: breaker,
+				BaseURL: srv.URL,
+				Client:  srv.Client(),
+			})
+			err := tc.call(p)
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.Status != 0 || httpErr.Body != "rejected" {
+				t.Fatalf("error = %v, want firecrawl status 0 envelope error", err)
+			}
+			if got := pool.Failures(0); got != 1 {
+				t.Fatalf("Failures(0) = %d, want 1 (envelope failure must not reset key state)", got)
+			}
+			if got := breaker.State(); got != "half-open" {
+				t.Fatalf("CircuitState() = %q, want half-open (probe released, not recorded as success)", got)
+			}
+			if ok, _ := breaker.Allow(); !ok {
+				t.Fatal("Allow() after envelope failure = false, want released half-open probe")
+			}
+		})
+	}
+}
+
+func TestHTTP200InsufficientCreditsMapsTo402(t *testing.T) {
+	t.Parallel()
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"success":false,"error":"insufficient_credits"}`)
+	}))
+	defer srv.Close()
+	pool := keypool.New([]string{"fc-first", "fc-second"})
+	p := firecrawl.New(firecrawl.Config{Keys: pool, BaseURL: srv.URL, Client: srv.Client()})
+	_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+	var httpErr *provider.HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("error = %v, want *provider.HTTPError", err)
+	}
+	if httpErr.Status != http.StatusPaymentRequired || httpErr.Retryable || httpErr.Body != "insufficient_credits" {
+		t.Fatalf("HTTPError = %+v, want non-retryable 402 with body", *httpErr)
+	}
+	if calls != 1 {
+		t.Fatalf("requests = %d, want 1 (402 envelope failure is terminal)", calls)
+	}
+	if got := p.AvailableKeys(); got != 2 {
+		t.Fatalf("AvailableKeys() = %d, want 2 (402 must not penalize keys)", got)
 	}
 }
 

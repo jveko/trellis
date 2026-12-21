@@ -78,14 +78,6 @@ func (e ErrorInfo) ErrorText() string {
 	return msg
 }
 
-// FriendlyError returns an explicit, actionable string for any error.
-func FriendlyError(err error) string {
-	if err == nil {
-		return ""
-	}
-	return ClassifyError(err).ErrorText()
-}
-
 // ClassifyError maps provider/client errors to a stable code, retryability,
 // retry hint, and friendly explanation. It never includes API keys.
 func ClassifyError(err error) ErrorInfo {
@@ -359,6 +351,7 @@ func extractBodyMetadata(body string) (upstreamCode, requestID, param string) {
 		return "", "", ""
 	}
 	var errObj map[string]any
+	var errorsObj map[string]any
 	fastapiDetail := false
 	if nested, ok := root["error"].(map[string]any); ok {
 		errObj = nested
@@ -369,6 +362,14 @@ func extractBodyMetadata(body string) (upstreamCode, requestID, param string) {
 		for _, item := range items {
 			if nested, ok := item.(map[string]any); ok {
 				errObj = nested
+				break
+			}
+		}
+	}
+	if items, ok := root["errors"].([]any); ok {
+		for _, item := range items {
+			if nested, ok := item.(map[string]any); ok {
+				errorsObj = nested
 				break
 			}
 		}
@@ -384,14 +385,22 @@ func extractBodyMetadata(body string) (upstreamCode, requestID, param string) {
 		}
 		return ""
 	}
+	rootErrorCode := ""
+	if pick(root, "message") != "" {
+		rootErrorCode = pick(root, "error")
+	}
 	upstreamCode = firstMetadataValue(
 		pick(errObj, "code"),
+		pick(errorsObj, "code"),
 		pick(root, "code"),
+		rootErrorCode,
 	)
 	if upstreamCode == "" && !fastapiDetail {
 		upstreamCode = firstMetadataValue(
 			pick(errObj, "tag"),
+			pick(errorsObj, "title"),
 			pick(root, "tag"),
+			pick(errorsObj, "type"),
 			pick(errObj, "type"),
 			pick(root, "type"),
 		)
@@ -494,11 +503,27 @@ func extractErrorText(raw string) string {
 			}
 		}
 	}
-	if errText, ok := root["error"].(string); ok && strings.TrimSpace(errText) != "" {
-		return strings.TrimSpace(errText)
+	if items, ok := root["errors"].([]any); ok {
+		for _, item := range items {
+			switch entry := item.(type) {
+			case string:
+				if trimmed := strings.TrimSpace(entry); trimmed != "" {
+					return trimmed
+				}
+			case map[string]any:
+				for _, key := range []string{"message", "title", "error", "detail"} {
+					if v, ok := entry[key].(string); ok && strings.TrimSpace(v) != "" {
+						return strings.TrimSpace(v)
+					}
+				}
+			}
+		}
 	}
 	if message, ok := root["message"].(string); ok && strings.TrimSpace(message) != "" {
 		return strings.TrimSpace(message)
+	}
+	if errText, ok := root["error"].(string); ok && strings.TrimSpace(errText) != "" {
+		return strings.TrimSpace(errText)
 	}
 	return ""
 }

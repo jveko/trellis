@@ -25,7 +25,7 @@ var registry = []ProviderInfo{
 	{
 		Name: "epochal", Env: "EPOCHAL", Search: true, Extract: true, SearchRank: 1, ExtractRank: 5,
 		SearchCaps:  SearchCaps{TimeRange: true, Content: true, Domains: true},
-		ExtractCaps: ExtractCaps{Formats: []ExtractFormat{FormatMarkdown, FormatText}, ForceFresh: true},
+		ExtractCaps: ExtractCaps{Formats: []ExtractFormat{FormatMarkdown}, ForceFresh: true},
 	},
 	{
 		Name: "exa", Env: "EXA", Search: true, Extract: true, SearchRank: 2, ExtractRank: 4,
@@ -35,7 +35,7 @@ var registry = []ProviderInfo{
 	{
 		Name: "firecrawl", Env: "FIRECRAWL", Search: true, Extract: true, Map: true, SearchRank: 3, ExtractRank: 1,
 		SearchCaps:  SearchCaps{TimeRange: true, ForceFresh: true, Content: true, Domains: true},
-		ExtractCaps: ExtractCaps{Formats: []ExtractFormat{FormatMarkdown, FormatText, FormatJSON}, Schema: true, Prompt: true, FullPage: true, ForceFresh: true},
+		ExtractCaps: ExtractCaps{Formats: []ExtractFormat{FormatMarkdown, FormatJSON}, Schema: true, Prompt: true, FullPage: true, ForceFresh: true},
 		MapCaps:     MapCaps{Subdomains: true, Query: true, ForceFresh: true},
 	},
 	{
@@ -88,10 +88,21 @@ var removedProviders = map[string]struct{}{
 	"xai":              {},
 }
 
+// cloneProviderInfo returns a copy safe for callers to mutate, including the
+// Formats slice nested in ExtractCaps.
+func cloneProviderInfo(info ProviderInfo) ProviderInfo {
+	if info.ExtractCaps.Formats != nil {
+		info.ExtractCaps.Formats = append([]ExtractFormat(nil), info.ExtractCaps.Formats...)
+	}
+	return info
+}
+
 // Registry returns a copy of the supported provider metadata in default order.
 func Registry() []ProviderInfo {
 	out := make([]ProviderInfo, len(registry))
-	copy(out, registry)
+	for i, info := range registry {
+		out[i] = cloneProviderInfo(info)
+	}
 	return out
 }
 
@@ -100,7 +111,7 @@ func ProviderInfoByName(name string) (ProviderInfo, bool) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	for _, info := range registry {
 		if info.Name == name {
-			return info, true
+			return cloneProviderInfo(info), true
 		}
 	}
 	return ProviderInfo{}, false

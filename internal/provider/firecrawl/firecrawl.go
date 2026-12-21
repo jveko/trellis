@@ -200,6 +200,9 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		ForbiddenTerminal: true,
 		DefaultCooldown:   2 * time.Second,
 		RateLimitTerminal: firecrawlTerminalRateLimit,
+		ResponseError: func() *provider.HTTPError {
+			return p.envelopeHTTPError(resp.Success, resp.Error, usedKey)
+		},
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		usedKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v2/search", bytes.NewReader(body))
@@ -214,11 +217,6 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	if err != nil {
 		return provider.SearchOutput{}, err
 	}
-	if resp.Error != "" || (resp.Success != nil && !*resp.Success) {
-		msg := provider.RedactKey(firstNonEmpty(strings.TrimSpace(resp.Error), "request unsuccessful"), usedKey)
-		return provider.SearchOutput{}, &provider.HTTPError{Provider: p.Name(), Body: msg}
-	}
-
 	results := make([]provider.SearchResult, 0, len(resp.Data.Web)+len(resp.Data.News))
 	for _, item := range resp.Data.Web {
 		url := validResultURL(item.URL)
@@ -446,6 +444,9 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		ForbiddenTerminal: true,
 		DefaultCooldown:   2 * time.Second,
 		RateLimitTerminal: firecrawlTerminalRateLimit,
+		ResponseError: func() *provider.HTTPError {
+			return p.envelopeHTTPError(resp.Success, resp.Error, usedKey)
+		},
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		usedKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v2/scrape", bytes.NewReader(body))
@@ -459,10 +460,6 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	}, &resp)
 	if err != nil {
 		return provider.ExtractResult{}, err
-	}
-	if resp.Error != "" || (resp.Success != nil && !*resp.Success) {
-		msg := provider.RedactKey(firstNonEmpty(strings.TrimSpace(resp.Error), "request unsuccessful"), usedKey)
-		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: msg}
 	}
 	var rawJSON jsontext.Value
 	switch {
@@ -480,6 +477,9 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 			contentFromJSON = true
 		}
 	}
+	// Target-page errors are host-specific, not provider failures: keep them
+	// neutral (status 0) instead of routing them through ResponseError, which
+	// would affect provider breaker/key health accounting.
 	targetErr := provider.RedactKey(scrapeTargetError(resp.Data.Metadata.StatusCode, string(resp.Data.Metadata.Error)), usedKey)
 	if targetErr != "" && (resp.Data.Metadata.StatusCode >= 400 || strings.TrimSpace(content) == "") {
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: targetErr}
@@ -494,7 +494,7 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	resultURL := firstNonEmpty(resp.Data.Metadata.URL, resp.Data.Metadata.SourceURL, q.URL)
 	var warnings []string
 	if warning := firstNonEmpty(strings.TrimSpace(resp.Data.Warning), strings.TrimSpace(resp.Warning)); warning != "" {
-		warnings = []string{warning}
+		warnings = []string{provider.RedactKey(warning, usedKey)}
 	}
 	return provider.ExtractResult{
 		URL:         resultURL,
@@ -588,6 +588,9 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 		ForbiddenTerminal: true,
 		DefaultCooldown:   2 * time.Second,
 		RateLimitTerminal: firecrawlTerminalRateLimit,
+		ResponseError: func() *provider.HTTPError {
+			return p.envelopeHTTPError(resp.Success, resp.Error, usedKey)
+		},
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		usedKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v2/map", bytes.NewReader(body))
@@ -601,10 +604,6 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 	}, &resp)
 	if err != nil {
 		return nil, err
-	}
-	if resp.Error != "" || (resp.Success != nil && !*resp.Success) {
-		msg := provider.RedactKey(firstNonEmpty(strings.TrimSpace(resp.Error), "request unsuccessful"), usedKey)
-		return nil, &provider.HTTPError{Provider: p.Name(), Body: msg}
 	}
 	links, err := decodeFirecrawlMapLinks(resp)
 	if err != nil {
@@ -626,6 +625,23 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 		})
 	}
 	return results, nil
+}
+
+// envelopeHTTPError inspects a decoded 2xx Firecrawl envelope and returns a
+// provider error for success:false/non-empty error responses so shared key and
+// breaker success accounting is skipped. Credit-exhaustion envelopes map to
+// HTTP 402 so callers classify them as terminal quota failures.
+func (p *Provider) envelopeHTTPError(success *bool, errText, key string) *provider.HTTPError {
+	if errText == "" && (success == nil || *success) {
+		return nil
+	}
+	msg := provider.RedactKey(firstNonEmpty(strings.TrimSpace(errText), "request unsuccessful"), key)
+	status := 0
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "insufficient_credits") || strings.Contains(lower, "insufficient credits") {
+		status = http.StatusPaymentRequired
+	}
+	return &provider.HTTPError{Provider: p.Name(), Status: status, Body: msg}
 }
 
 // resolveTimeFilter returns either a relative tbs range or a structured ISO

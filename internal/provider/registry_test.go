@@ -15,6 +15,54 @@ import (
 	"github.com/jveko/trellis/internal/provider/you"
 )
 
+func TestRegistryReturnsIndependentCapabilitySlices(t *testing.T) {
+	t.Parallel()
+
+	first := provider.Registry()
+	idx := -1
+	for i := range first {
+		if first[i].Name == "firecrawl" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || len(first[idx].ExtractCaps.Formats) == 0 {
+		t.Fatal("Registry() missing firecrawl extract formats")
+	}
+	original := first[idx].ExtractCaps.Formats[0]
+
+	first[idx].ExtractCaps.Formats[0] = provider.FormatHTML
+	if info, ok := provider.ProviderInfoByName("firecrawl"); !ok {
+		t.Fatal("ProviderInfoByName(firecrawl) = not found")
+	} else if info.ExtractCaps.Formats[0] != original {
+		t.Fatalf("ProviderInfoByName formats[0] = %q after mutating Registry(), want %q",
+			info.ExtractCaps.Formats[0], original)
+	}
+
+	byName, ok := provider.ProviderInfoByName("firecrawl")
+	if !ok {
+		t.Fatal("ProviderInfoByName(firecrawl) = not found")
+	}
+	byName.ExtractCaps.Formats[0] = provider.FormatJSON
+	if again, ok := provider.ProviderInfoByName("firecrawl"); !ok {
+		t.Fatal("ProviderInfoByName(firecrawl) = not found on second lookup")
+	} else if again.ExtractCaps.Formats[0] != original {
+		t.Fatalf("ProviderInfoByName formats[0] = %q after mutating prior lookup, want %q",
+			again.ExtractCaps.Formats[0], original)
+	}
+
+	fresh := provider.Registry()
+	for _, info := range fresh {
+		if info.Name == "firecrawl" {
+			if info.ExtractCaps.Formats[0] != original {
+				t.Fatalf("fresh Registry() formats[0] = %q, want %q", info.ExtractCaps.Formats[0], original)
+			}
+			return
+		}
+	}
+	t.Fatal("fresh Registry() missing firecrawl")
+}
+
 func TestRegistryCapabilitiesMatchAdapters(t *testing.T) {
 	t.Parallel()
 

@@ -170,6 +170,9 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 			ResponseError: func() *provider.HTTPError {
 				return p.envelopeHTTPError(resp, activeKey)
 			},
+			ResponseRetryAfter: func(_ int, body []byte) time.Duration {
+				return parseRetryAfterBody(body)
+			},
 		}, func(ctx context.Context, key string) (*http.Request, error) {
 			activeKey = key
 			return p.newRequest(ctx, key, payload, respondWith, q.ForceFresh)
@@ -182,9 +185,9 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 			return provider.ExtractResult{}, err
 		}
 	default:
-		return provider.ExtractResult{}, errors.New("jina: no API keys configured")
+		return provider.ExtractResult{}, fmt.Errorf("jina: %w", provider.ErrNoKeys)
 	}
-	return p.mapResponse(resp, q, respondWith)
+	return p.mapResponse(resp, q, respondWith, activeKey)
 }
 
 func (p *Provider) newRequest(
@@ -405,8 +408,9 @@ func (p *Provider) mapResponse(
 	resp extractResponse,
 	q provider.ExtractQuery,
 	respondWith string,
+	key string,
 ) (provider.ExtractResult, error) {
-	if envErr := p.envelopeHTTPError(resp, ""); envErr != nil {
+	if envErr := p.envelopeHTTPError(resp, key); envErr != nil {
 		return provider.ExtractResult{}, envErr
 	}
 	if resp.Data == nil {
@@ -431,8 +435,8 @@ func (p *Provider) mapResponse(
 	}
 	content, truncated := provider.Truncate(content, maxChars)
 	var warnings []string
-	if data.Warning != "" {
-		warnings = append(warnings, data.Warning)
+	if warning := provider.RedactKey(data.Warning, key); warning != "" {
+		warnings = append(warnings, warning)
 	}
 	return provider.ExtractResult{
 		URL:         firstNonEmpty(data.FinalURL, data.URL, q.URL),

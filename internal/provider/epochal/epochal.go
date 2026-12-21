@@ -625,6 +625,9 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		RateLimitTerminal: epochalTerminal,
 		TerminalCooldown:  epochalTerminalCooldown,
 		DefaultCooldown:   defaultCooldown,
+		ResponseError: func() *provider.HTTPError {
+			return p.fetchEnvelopeHTTPError(resp, activeKey)
+		},
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		activeKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/fetch", bytes.NewReader(body))
@@ -639,22 +642,6 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	}, &resp)
 	if err != nil {
 		return provider.ExtractResult{}, err
-	}
-	if resp.Status != "" && resp.Status != "success" {
-		msg := "fetch failed"
-		if resp.PageError != nil {
-			switch {
-			case resp.PageError.HTTPStatusCode != nil && *resp.PageError.HTTPStatusCode > 0:
-				msg = fmt.Sprintf("page HTTP %d: %s", *resp.PageError.HTTPStatusCode, resp.PageError.Message)
-			case strings.TrimSpace(resp.PageError.Message) != "":
-				msg = resp.PageError.Message
-			}
-		}
-		return provider.ExtractResult{}, &provider.HTTPError{
-			Provider:  p.Name(),
-			Body:      provider.RedactKey(msg, activeKey),
-			RequestID: provider.RedactKey(resp.RequestID, activeKey),
-		}
 	}
 	if strings.TrimSpace(resp.Content) == "" {
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}
@@ -687,6 +674,30 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		Provider:    p.Name(),
 		Warnings:    warnings,
 	}, nil
+}
+
+// fetchEnvelopeHTTPError inspects a decoded 2xx fetch envelope so non-success
+// statuses fail through ResponseError and skip key/breaker success accounting.
+// Target-page errors stay neutral (status 0), preserving request metadata and
+// redacting the active API key from both body and request id.
+func (p *Provider) fetchEnvelopeHTTPError(resp fetchResponse, key string) *provider.HTTPError {
+	if resp.Status == "" || resp.Status == "success" {
+		return nil
+	}
+	msg := "fetch failed"
+	if resp.PageError != nil {
+		switch {
+		case resp.PageError.HTTPStatusCode != nil && *resp.PageError.HTTPStatusCode > 0:
+			msg = fmt.Sprintf("page HTTP %d: %s", *resp.PageError.HTTPStatusCode, resp.PageError.Message)
+		case strings.TrimSpace(resp.PageError.Message) != "":
+			msg = resp.PageError.Message
+		}
+	}
+	return &provider.HTTPError{
+		Provider:  p.Name(),
+		Body:      provider.RedactKey(msg, key),
+		RequestID: provider.RedactKey(resp.RequestID, key),
+	}
 }
 
 func epochalStaleSource(source string) bool {

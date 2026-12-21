@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jveko/trellis/internal/health"
+	"github.com/jveko/trellis/internal/keypool"
 	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/provider/epochal"
 )
@@ -1665,6 +1667,46 @@ func TestExtractTerminalStatusesNoKeyRotation(t *testing.T) {
 				t.Fatalf("requests = %d keys = %v, want single request with first key", gotRequests, gotKeys)
 			}
 		})
+	}
+}
+
+func TestExtractEnvelopeFailureSkipsSuccessAccounting(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"request_id":"req-fetch","status":"error","page_error":{"http_status_code":404,"message":"Not Found"}}`)
+	}))
+	defer srv.Close()
+
+	pool := keypool.NewWithOptions([]keypool.Key{
+		{Value: "epochal-first", Fails: 1},
+		{Value: "epochal-second"},
+	}, keypool.Options{})
+	breaker := health.NewCircuitBreaker()
+	breaker.Restore(health.BreakerSnapshot{
+		State:               "open",
+		ConsecutiveFailures: 5,
+		OpenedAt:            time.Now().Add(-11 * time.Second),
+	})
+	p := epochal.New(epochal.Config{
+		Keys:    pool,
+		Breaker: breaker,
+		BaseURL: srv.URL,
+		Client:  srv.Client(),
+	})
+	_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+	var httpErr *provider.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Status != 0 || httpErr.Body != "page HTTP 404: Not Found" {
+		t.Fatalf("error = %v, want neutral epochal envelope error", err)
+	}
+	if got := pool.Failures(0); got != 1 {
+		t.Fatalf("Failures(0) = %d, want 1 (envelope failure must not reset key state)", got)
+	}
+	if got := breaker.State(); got != "half-open" {
+		t.Fatalf("CircuitState() = %q, want half-open (probe released, not recorded as success)", got)
+	}
+	if ok, _ := breaker.Allow(); !ok {
+		t.Fatal("Allow() after envelope failure = false, want released half-open probe")
 	}
 }
 

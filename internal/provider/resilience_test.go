@@ -100,6 +100,28 @@ func TestDoWithKeysExtractsUpstreamMetadata(t *testing.T) {
 			wantCode: provider.ErrorCodeInvalidRequest,
 			wantUp:   "INVALID_REQUEST",
 		},
+		{
+			name:     "flat error string with message is upstream code",
+			status:   http.StatusBadRequest,
+			body:     `{"error":"invalid_query","message":"query must not be empty"}`,
+			wantCode: provider.ErrorCodeInvalidRequest,
+			wantUp:   "invalid_query",
+		},
+		{
+			name:     "flat error string without message is not upstream code",
+			status:   http.StatusBadRequest,
+			body:     `{"error":"query is invalid"}`,
+			wantCode: provider.ErrorCodeInvalidRequest,
+			wantUp:   "",
+		},
+		{
+			name:      "errors array title is upstream code",
+			status:    http.StatusTooManyRequests,
+			body:      `{"errors":[{"title":"RATE_LIMITED","message":"Too many requests"}]}`,
+			wantCode:  provider.ErrorCodeRateLimited,
+			wantUp:    "RATE_LIMITED",
+			wantRetry: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -153,6 +175,9 @@ func TestDoWithKeysExtractsJSONErrorEnvelopeText(t *testing.T) {
 		{name: "detail string", body: `{"detail":"bad parameter"}`, wantBody: "bad parameter"},
 		{name: "error object message", body: `{"error":{"message":"invalid key"}}`, wantBody: "invalid key"},
 		{name: "error string", body: `{"error":"query is invalid"}`, wantBody: "query is invalid"},
+		{name: "root message preferred over error string", body: `{"error":"invalid_query","message":"query is required"}`, wantBody: "query is required"},
+		{name: "errors array message", body: `{"errors":[{"title":"RATE_LIMITED","message":"Too many requests"}]}`, wantBody: "Too many requests"},
+		{name: "errors array title fallback", body: `{"errors":[{"title":"Rate limit exceeded"}]}`, wantBody: "Rate limit exceeded"},
 		{name: "message string", body: `{"message":"slow down"}`, wantBody: "slow down"},
 		{name: "plain text unchanged", body: "plain upstream failure", wantBody: "plain upstream failure"},
 		{name: "malformed JSON unchanged", body: `{not json`, wantBody: `{not json`},
@@ -1303,6 +1328,243 @@ func TestDoWithKeysServerErrorRetryAfter(t *testing.T) {
 		if elapsed > 3*time.Second {
 			t.Fatalf("elapsed = %v, want bounded Retry-After backoff", elapsed)
 		}
+	})
+}
+
+func TestDoWithKeysResponseRetryAfterHook(t *testing.T) {
+	t.Run("cooldown statuses use body hook when headers are absent", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name         string
+			providerName string
+			status       int
+			wantRetry    time.Duration
+		}{
+			{name: "429", providerName: "hook-429", status: http.StatusTooManyRequests, wantRetry: 3 * time.Second},
+			{name: "402 exhausted", providerName: "exa", status: http.StatusPaymentRequired, wantRetry: 4 * time.Second},
+			{name: "432 exhausted", providerName: "tavily", status: 432, wantRetry: 4 * time.Second},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				body := `{"retry_after_seconds":4}`
+				var (
+					hookCalls  atomic.Int32
+					hookStatus atomic.Int32
+					hookBody   atomic.Value
+				)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, body)
+				}))
+				defer srv.Close()
+
+				pool := keypool.New([]string{"k1"})
+				var out testOut
+				err := provider.DoWithKeysOpts(context.Background(), tc.providerName, srv.Client(), pool, provider.DoOptions{
+					MaxAttempts:    1,
+					DisableBackoff: true,
+					ResponseRetryAfter: func(status int, got []byte) time.Duration {
+						hookCalls.Add(1)
+						hookStatus.Store(int32(status))
+						hookBody.Store(string(got))
+						return tc.wantRetry
+					},
+				}, jsonGET(srv.URL, nil), &out)
+				var httpErr *provider.HTTPError
+				if !errors.As(err, &httpErr) {
+					t.Fatalf("error = %v, want *provider.HTTPError", err)
+				}
+				if httpErr.Status != tc.status || !httpErr.Retryable || httpErr.RetryAfter != tc.wantRetry {
+					t.Fatalf("HTTPError = %+v, want status %d retryable with RetryAfter %v", *httpErr, tc.status, tc.wantRetry)
+				}
+				if got := hookCalls.Load(); got != 1 {
+					t.Fatalf("ResponseRetryAfter calls = %d, want 1", got)
+				}
+				if got := int(hookStatus.Load()); got != tc.status {
+					t.Fatalf("ResponseRetryAfter status = %d, want %d", got, tc.status)
+				}
+				if got, _ := hookBody.Load().(string); got != body {
+					t.Fatalf("ResponseRetryAfter body = %q, want %q", got, body)
+				}
+				if got := pool.Available(); got != 0 {
+					t.Fatalf("Available() = %d, want 0 (key cooled by hook retry-after)", got)
+				}
+			})
+		}
+	})
+
+	t.Run("timeouts and 5xx surface and honor body hook", func(t *testing.T) {
+		t.Parallel()
+		for _, status := range []int{http.StatusRequestTimeout, http.StatusGatewayTimeout} {
+			t.Run(http.StatusText(status), func(t *testing.T) {
+				t.Parallel()
+				var requests atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, `{"retry_after_seconds":1}`)
+				}))
+				defer srv.Close()
+
+				pool := keypool.New([]string{"k1", "k2"})
+				var out testOut
+				start := time.Now()
+				err := provider.DoWithKeysOpts(context.Background(), fmt.Sprintf("hook-timeout-%d", status), srv.Client(), pool, provider.DoOptions{
+					BackoffBase: time.Millisecond,
+					ResponseRetryAfter: func(status int, body []byte) time.Duration {
+						if status >= 400 && strings.Contains(string(body), "retry_after_seconds") {
+							return 120 * time.Millisecond
+						}
+						return 0
+					},
+				}, jsonGET(srv.URL, nil), &out)
+				elapsed := time.Since(start)
+				var httpErr *provider.HTTPError
+				if !errors.As(err, &httpErr) {
+					t.Fatalf("error = %v, want *provider.HTTPError", err)
+				}
+				if httpErr.Status != status || !httpErr.Retryable || httpErr.RetryAfter != 120*time.Millisecond {
+					t.Fatalf("HTTPError = %+v, want retryable %d with RetryAfter 120ms", *httpErr, status)
+				}
+				if got := requests.Load(); got != 2 {
+					t.Fatalf("server requests = %d, want 2", got)
+				}
+				if elapsed < 90*time.Millisecond || elapsed > 3*time.Second {
+					t.Fatalf("elapsed = %v, want backoff honoring hook RetryAfter 120ms", elapsed)
+				}
+			})
+		}
+
+		t.Run("5xx hook retry-after extends backoff", func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = io.WriteString(w, `{"retry_after_seconds":1}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"value":"ok"}`)
+			}))
+			defer srv.Close()
+
+			pool := keypool.New([]string{"k1", "k2"})
+			var out testOut
+			start := time.Now()
+			err := provider.DoWithKeysOpts(context.Background(), "hook-5xx-backoff", srv.Client(), pool, provider.DoOptions{
+				BackoffBase: time.Millisecond,
+				ResponseRetryAfter: func(status int, body []byte) time.Duration {
+					if status == http.StatusInternalServerError && strings.Contains(string(body), "retry_after_seconds") {
+						return 150 * time.Millisecond
+					}
+					return 0
+				},
+			}, jsonGET(srv.URL, nil), &out)
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("DoWithKeysOpts() error = %v, want nil", err)
+			}
+			if out.Value != "ok" {
+				t.Fatalf("out.Value = %q, want ok", out.Value)
+			}
+			if got := requests.Load(); got != 2 {
+				t.Fatalf("server requests = %d, want 2", got)
+			}
+			if elapsed < 120*time.Millisecond || elapsed > 3*time.Second {
+				t.Fatalf("elapsed = %v, want backoff honoring hook RetryAfter 150ms", elapsed)
+			}
+		})
+	})
+
+	t.Run("header and response error hints take precedence over hook", func(t *testing.T) {
+		t.Parallel()
+		t.Run("retry-after header wins", func(t *testing.T) {
+			t.Parallel()
+			var hookCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"retry_after_seconds":30}`)
+			}))
+			defer srv.Close()
+
+			pool := keypool.New([]string{"k"})
+			var out testOut
+			err := provider.DoWithKeysOpts(context.Background(), "hook-header-precedence", srv.Client(), pool, provider.DoOptions{
+				MaxAttempts: 1,
+				ResponseRetryAfter: func(status int, body []byte) time.Duration {
+					hookCalls.Add(1)
+					return 30 * time.Second
+				},
+			}, jsonGET(srv.URL, nil), &out)
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.RetryAfter != 2*time.Second {
+				t.Fatalf("error = %v, want HTTPError with RetryAfter 2s", err)
+			}
+			if got := hookCalls.Load(); got != 0 {
+				t.Fatalf("ResponseRetryAfter calls = %d, want 0 when Retry-After header present", got)
+			}
+		})
+
+		t.Run("response error RetryAfter wins", func(t *testing.T) {
+			t.Parallel()
+			var hookCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"value":"ok","retry_after_seconds":30}`)
+			}))
+			defer srv.Close()
+
+			pool := keypool.New([]string{"k"})
+			var out testOut
+			err := provider.DoWithKeysOpts(context.Background(), "hook-envelope-precedence", srv.Client(), pool, provider.DoOptions{
+				MaxAttempts: 1,
+				ResponseError: func() *provider.HTTPError {
+					return &provider.HTTPError{
+						Status:     http.StatusTooManyRequests,
+						Body:       "slow down",
+						Retryable:  true,
+						RetryAfter: 5 * time.Second,
+					}
+				},
+				ResponseRetryAfter: func(status int, body []byte) time.Duration {
+					hookCalls.Add(1)
+					return 30 * time.Second
+				},
+			}, jsonGET(srv.URL, nil), &out)
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.RetryAfter != 5*time.Second {
+				t.Fatalf("error = %v, want HTTPError with RetryAfter 5s", err)
+			}
+			if got := hookCalls.Load(); got != 0 {
+				t.Fatalf("ResponseRetryAfter calls = %d, want 0 when ResponseError has RetryAfter", got)
+			}
+		})
+
+		t.Run("zero hook result falls back to default cooldown", func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, "slow down")
+			}))
+			defer srv.Close()
+
+			pool := keypool.New([]string{"k"})
+			var out testOut
+			err := provider.DoWithKeysOpts(context.Background(), "hook-zero-fallback", srv.Client(), pool, provider.DoOptions{
+				MaxAttempts:     1,
+				DefaultCooldown: 2 * time.Second,
+				ResponseRetryAfter: func(status int, body []byte) time.Duration {
+					return 0
+				},
+			}, jsonGET(srv.URL, nil), &out)
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.RetryAfter != 2*time.Second {
+				t.Fatalf("error = %v, want HTTPError with default RetryAfter 2s", err)
+			}
+		})
 	})
 }
 

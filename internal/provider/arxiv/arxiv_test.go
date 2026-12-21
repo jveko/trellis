@@ -254,16 +254,28 @@ func TestSearchRequestParameters(t *testing.T) {
 			wantIDList: "2401.12345v2", wantMax: "10", wantUA: "Trellis/1.0 (+https://github.com/jveko/trellis)", wantSortBy: "relevance", wantStartAt: "0",
 		},
 		{
-			name:       "old style arxiv id uses id_list",
+			name:       "old style versioned arxiv id preserves version suffix",
 			baseURL:    func(u string) string { return u },
 			query:      provider.SearchQuery{Query: "hep-th/9901001v2"},
-			wantIDList: "hep-th/9901001", wantMax: "10", wantUA: "Trellis/1.0 (+https://github.com/jveko/trellis)", wantSortBy: "relevance", wantStartAt: "0",
+			wantIDList: "hep-th/9901001v2", wantMax: "10", wantUA: "Trellis/1.0 (+https://github.com/jveko/trellis)", wantSortBy: "relevance", wantStartAt: "0",
 		},
 		{
-			name:       "hyphenated old style subject class uses id_list",
+			name:       "hyphenated old style subject class is stripped",
 			baseURL:    func(u string) string { return u },
 			query:      provider.SearchQuery{Query: "cond-mat.mes-hall/0101001"},
-			wantIDList: "cond-mat.mes-hall/0101001", wantMax: "10", wantUA: "Trellis/1.0 (+https://github.com/jveko/trellis)", wantSortBy: "relevance", wantStartAt: "0",
+			wantIDList: "cond-mat/0101001", wantMax: "10", wantUA: "Trellis/1.0 (+https://github.com/jveko/trellis)", wantSortBy: "relevance", wantStartAt: "0",
+		},
+		{
+			name:       "subject class is stripped and version preserved",
+			baseURL:    func(u string) string { return u },
+			query:      provider.SearchQuery{Query: "arXiv:math.GT/0309136v2"},
+			wantIDList: "math/0309136v2", wantMax: "10", wantUA: "Trellis/1.0 (+https://github.com/jveko/trellis)", wantSortBy: "relevance", wantStartAt: "0",
+		},
+		{
+			name:       "old style subject class without version is stripped",
+			baseURL:    func(u string) string { return u },
+			query:      provider.SearchQuery{Query: "math.GT/0309136"},
+			wantIDList: "math/0309136", wantMax: "10", wantUA: "Trellis/1.0 (+https://github.com/jveko/trellis)", wantSortBy: "relevance", wantStartAt: "0",
 		},
 		{
 			name:       "boolean NOT token is quoted",
