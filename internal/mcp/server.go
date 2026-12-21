@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -184,6 +185,11 @@ func NewServer(opts Options) *sdk.Server {
 		if err != nil {
 			return errorToolResult(err), search.Response{}, nil
 		}
+		if resp != nil && resp.Results == nil {
+			cp := *resp
+			cp.Results = []provider.SearchResult{}
+			resp = &cp
+		}
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: formatSearchMarkdown(resp, in.ResponseFormat)}},
 		}, *resp, nil
@@ -191,7 +197,7 @@ func NewServer(opts Options) *sdk.Server {
 
 	sdk.AddTool(server, &sdk.Tool{
 		Name: "extract_url",
-		Description: "Extract clean readable content from one or more URLs using a fallback chain of native HTML extraction and configured API extractors (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Jina). " +
+		Description: "Extract clean readable content from one or more URLs using a fallback chain of hosted extractors first (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Jina), with native HTML extraction as the last resort. " +
 			"Supports prompt, extraction_depth, and schema for structured JSON extraction; returns markdown-style content, title, description, language, provider, optional json, truncation flag, warnings, and per-URL errors. " +
 			"To discover URLs for a site instead, use trellis_map. " +
 			"Do not use extract_url to discover pages or answer questions across the web — use search instead; do not use extract_url for multi-source investigations — use research instead. " +
@@ -236,6 +242,11 @@ func NewServer(opts Options) *sdk.Server {
 		if err != nil {
 			return errorToolResult(err), extract.Response{}, nil
 		}
+		if resp != nil && resp.Results == nil {
+			cp := *resp
+			cp.Results = []provider.ExtractResult{}
+			resp = &cp
+		}
 		result := &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: formatExtractMarkdown(resp)}},
 			IsError: len(resp.Results) == 0 && len(resp.Errors) > 0,
@@ -276,6 +287,11 @@ func NewServer(opts Options) *sdk.Server {
 		})
 		if err != nil {
 			return errorToolResult(&mapToolError{err: err}), extract.MapResponse{}, nil
+		}
+		if resp != nil && resp.Results == nil {
+			cp := *resp
+			cp.Results = []provider.MapResult{}
+			resp = &cp
 		}
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: formatMapMarkdown(resp)}},
@@ -333,6 +349,11 @@ func NewServer(opts Options) *sdk.Server {
 		if err != nil {
 			return errorToolResult(err), research.Response{}, nil
 		}
+		if resp != nil && resp.WebResults == nil {
+			cp := *resp
+			cp.WebResults = []provider.SearchResult{}
+			resp = &cp
+		}
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: formatResearchMarkdown(resp)}},
 		}, *resp, nil
@@ -356,17 +377,37 @@ func NewServer(opts Options) *sdk.Server {
 		if opts.Health != nil {
 			statuses = opts.Health(ctx)
 		}
+		if statuses == nil {
+			statuses = []provider.HealthStatus{}
+		}
 		result := HealthResult{Providers: statuses, Healthy: provider.HealthyStatuses(statuses)}
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: formatHealthMarkdown(result)}},
 		}, result, nil
 	})
 
+	server.AddReceivingMiddleware(panicRecoveryMiddleware)
 	if opts.Telemetry != nil {
 		server.AddReceivingMiddleware(telemetryMiddleware(opts.Telemetry, opts.Costs))
 	}
 
 	return server
+}
+
+func panicRecoveryMiddleware(next sdk.MethodHandler) sdk.MethodHandler {
+	return func(ctx context.Context, method string, req sdk.Request) (res sdk.Result, err error) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				panicErr := fmt.Errorf("panic in MCP %s handler: %v", method, rec)
+				if method == telemetryMethodToolsCall {
+					res, err = internalErrorToolResult(panicErr), nil
+					return
+				}
+				res, err = nil, panicErr
+			}
+		}()
+		return next(ctx, method, req)
+	}
 }
 
 func isTimeoutError(err error) bool {
@@ -483,6 +524,9 @@ type telemetryStructuredErrorProbe struct {
 	Errors []struct {
 		Code              string `json:"code"`
 		RetryAfterSeconds int    `json:"retry_after_seconds"`
+		Attempts          []struct {
+			Code string `json:"code"`
+		} `json:"attempts"`
 	} `json:"errors"`
 }
 
@@ -525,6 +569,11 @@ func errorMetadataFromStructured(structured any) (code string, retryAfter, provi
 			}
 			if isRateLimitCode(e.Code) {
 				rateLimitedHint = true
+			}
+			for _, attempt := range e.Attempts {
+				if isRateLimitCode(attempt.Code) {
+					rateLimitedHint = true
+				}
 			}
 		}
 	}

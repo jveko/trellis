@@ -536,7 +536,7 @@ func (s *Server) doExtract(w http.ResponseWriter, r *http.Request, req extract.R
 		}
 		providerRateLimited := false
 		for i := range resp.Errors {
-			if isRateLimitCode(string(resp.Errors[i].Code)) {
+			if isRateLimitCode(string(resp.Errors[i].Code)) || errorAttemptsRateLimited(resp.Errors[i].Attempts) {
 				providerRateLimited = true
 				break
 			}
@@ -551,6 +551,15 @@ func (s *Server) doExtract(w http.ResponseWriter, r *http.Request, req extract.R
 
 func isRateLimitCode(code string) bool {
 	return code == "rate_limited" || code == "quota_exceeded"
+}
+
+func errorAttemptsRateLimited(attempts []provider.ErrorInfo) bool {
+	for i := range attempts {
+		if isRateLimitCode(string(attempts[i].Code)) {
+			return true
+		}
+	}
+	return false
 }
 
 func extractRetryAfter(resp *extract.Response) int {

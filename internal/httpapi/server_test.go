@@ -2316,7 +2316,7 @@ type parityExtractResult struct {
 }
 
 type parityExtractAttempt struct {
-	Provider          string             `json:"provider"`
+	Provider          string             `json:"provider,omitempty"`
 	Message           string             `json:"message"`
 	Detail            string             `json:"detail,omitempty"`
 	Code              provider.ErrorCode `json:"code"`
@@ -3336,6 +3336,19 @@ func TestEncoderParity(t *testing.T) {
 						Retryable:         true,
 						RetryAfterSeconds: 10,
 						StatusCode:        429,
+					}},
+				},
+			},
+			{
+				name: "attempts_omit_empty_provider",
+				e: apiErrorEnvelope{
+					Code:    "provider_error",
+					Message: "all providers failed",
+					Status:  http.StatusBadGateway,
+					Attempts: []provider.ErrorInfo{{
+						Message:   "no provider left",
+						Code:      provider.ErrorCodeUnknown,
+						Retryable: false,
 					}},
 				},
 			},
@@ -4643,6 +4656,62 @@ func TestHTTPErrorEnrichmentFromProviderInfo(t *testing.T) {
 	}
 	if got := rec.Header().Get("X-Request-ID"); got != env.RequestID {
 		t.Errorf("X-Request-ID = %q, body request_id = %q", got, env.RequestID)
+	}
+}
+
+func TestHTTPTelemetryExtractNestedAttemptRateLimit(t *testing.T) {
+	t.Parallel()
+	_, path, logger := openTelemetryEnv(t)
+	srv := New(Options{
+		Telemetry: logger,
+		Extractor: extractFunc(func(context.Context, extract.Request) (*extract.Response, error) {
+			return &extract.Response{Errors: []extract.URLError{{
+				URL:               "https://a.example/",
+				Message:           "all extraction providers failed for one or more URLs",
+				Error:             "tavily: HTTP 429",
+				Code:              provider.ErrorCodeExtractFailed,
+				Retryable:         true,
+				RetryAfterSeconds: 4,
+				Attempts: []provider.ErrorInfo{{
+					Provider:          "tavily",
+					Message:           "HTTP 429 rate limit exceeded",
+					Code:              provider.ErrorCodeRateLimited,
+					Retryable:         true,
+					RetryAfterSeconds: 4,
+					StatusCode:        429,
+				}},
+			}}}, nil
+		}),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/extract", strings.NewReader(`{"urls":["https://a.example/"]}`))
+	req.Header.Set("X-Request-ID", "nested-attempt-1")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("extract status = %d, want 502", rec.Code)
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("telemetry.Close: %v", err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	var (
+		errorCode   string
+		rateLimited int
+		retryAfter  int
+		providers   int
+	)
+	if err := db.QueryRow(`SELECT error_code, rate_limited, retry_after_seconds, provider_errors
+		FROM request_log WHERE request_id = 'nested-attempt-1'`).
+		Scan(&errorCode, &rateLimited, &retryAfter, &providers); err != nil {
+		t.Fatalf("query request_log: %v", err)
+	}
+	if errorCode != "provider_error" || rateLimited != 1 || retryAfter != 4 || providers != 1 {
+		t.Errorf("HTTP nested-attempt error row = code:%q rate_limited:%d retry_after:%d provider_errors:%d",
+			errorCode, rateLimited, retryAfter, providers)
 	}
 }
 

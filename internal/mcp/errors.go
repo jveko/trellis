@@ -74,9 +74,10 @@ func classifyToolError(err error) ToolError {
 	}
 	if mapCall && errors.Is(err, errMapNotConfigured) {
 		return ToolError{
-			Code:    "unavailable",
-			Message: err.Error(),
-			Hint:    "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
+			Code:      "unavailable",
+			Message:   err.Error(),
+			Hint:      "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
+			Retryable: true,
 		}
 	}
 	var allFailed *search.AllFailedError
@@ -128,9 +129,10 @@ func classifyToolError(err error) ToolError {
 			hint = "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health"
 		}
 		return ToolError{
-			Code:    "no_providers",
-			Message: err.Error(),
-			Hint:    hint,
+			Code:      "no_providers",
+			Message:   err.Error(),
+			Hint:      hint,
+			Retryable: true,
 		}
 	case errors.As(err, &searchUnknown):
 		return ToolError{
@@ -185,9 +187,10 @@ func classifyToolError(err error) ToolError {
 		}
 	case errors.Is(err, research.ErrSynthesisUnavailable):
 		return ToolError{
-			Code:    "synthesis_unavailable",
-			Message: err.Error(),
-			Hint:    "research synthesis is not configured; set synthesize=false",
+			Code:      "synthesis_unavailable",
+			Message:   err.Error(),
+			Hint:      "research synthesis is not configured; set synthesize=false",
+			Retryable: true,
 		}
 	case errors.Is(err, research.ErrEmptyQuery), errors.Is(err, search.ErrEmptyQuery):
 		return ToolError{
@@ -222,9 +225,10 @@ func classifyToolError(err error) ToolError {
 		}
 	case errors.Is(err, context.Canceled):
 		return ToolError{
-			Code:    "canceled",
-			Message: "request canceled",
-			Hint:    "retry the tool call if the result is still needed",
+			Code:      "canceled",
+			Message:   "request canceled",
+			Hint:      "retry the tool call if the result is still needed",
+			Retryable: true,
 		}
 	}
 	info := provider.ClassifyError(err)
@@ -336,5 +340,22 @@ func errorToolResult(err error) *sdk.CallToolResult {
 		StructuredContent: toolErrorPayload{Error: te},
 	}
 	res.SetError(err)
+	return res
+}
+
+func internalErrorToolResult(err error) *sdk.CallToolResult {
+	te := ToolError{
+		Code:    "internal_error",
+		Message: "internal error",
+		Hint:    "retry later; if the problem persists, check server logs and trellis_health",
+	}
+	res := &sdk.CallToolResult{
+		IsError:           true,
+		Content:           []sdk.Content{&sdk.TextContent{Text: toolErrorMessage(te)}},
+		StructuredContent: toolErrorPayload{Error: te},
+	}
+	if err != nil {
+		res.SetError(err)
+	}
 	return res
 }

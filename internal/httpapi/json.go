@@ -172,9 +172,13 @@ func appendErrorAttempts(dst []byte, attempts []provider.ErrorInfo) []byte {
 			dst = append(dst, ',')
 		}
 		a := &attempts[i]
-		dst = append(dst, `{"provider":`...)
-		dst = appendJSONString(dst, a.Provider)
-		dst = append(dst, `,"message":`...)
+		dst = append(dst, '{')
+		if a.Provider != "" {
+			dst = append(dst, `"provider":`...)
+			dst = appendJSONString(dst, a.Provider)
+			dst = append(dst, ',')
+		}
+		dst = append(dst, `"message":`...)
 		dst = appendJSONString(dst, a.Message)
 		if a.Detail != "" {
 			dst = append(dst, `,"detail":`...)
