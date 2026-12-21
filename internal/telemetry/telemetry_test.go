@@ -45,8 +45,8 @@ func TestEstimateCost(t *testing.T) {
 		"tavily":    0.01,
 		"firecrawl": 0.005,
 		"exa":       0.004,
-		"brave":     0.003,
-		"xai":       0.02,
+		"parallel":  0.003,
+		"you":       0.02,
 	}
 	tests := []struct {
 		name string
@@ -55,16 +55,16 @@ func TestEstimateCost(t *testing.T) {
 	}{
 		{name: "single", used: "tavily", want: 0.01},
 		{name: "single trimmed and case insensitive", used: "  TAVILY  ", want: 0.01},
-		{name: "blended two", used: "blended(tavily+xai)", want: 0.03},
+		{name: "blended two", used: "blended(tavily+you)", want: 0.03},
 		{name: "blended three", used: "blended(tavily+firecrawl+exa)", want: 0.019},
 		{name: "blended comma separated", used: "blended(tavily, exa)", want: 0.014},
 		{name: "verify", used: "verify(tavily+firecrawl+exa)", want: 0.019},
-		{name: "max", used: "max(tavily+xai+brave)", want: 0.033},
-		{name: "hybrid", used: "hybrid", want: 0.03},
+		{name: "max", used: "max(tavily+you+parallel)", want: 0.033},
+		{name: "hybrid word contributes nothing", used: "hybrid", want: 0},
 		{name: "native plus firecrawl", used: "native+firecrawl", want: 0.005},
-		{name: "plus joined", used: "tavily+xai", want: 0.03},
-		{name: "dedupe repeated provider", used: "blended(tavily+tavily+xai)", want: 0.03},
-		{name: "dedupe hybrid overlap", used: "hybrid+tavily", want: 0.03},
+		{name: "plus joined", used: "tavily+you", want: 0.03},
+		{name: "dedupe repeated provider", used: "blended(tavily+tavily+you)", want: 0.03},
+		{name: "hybrid overlap only counts providers", used: "hybrid+tavily", want: 0.01},
 		{name: "skips native error timeout", used: "blended(native+error+timeout+tavily)", want: 0.01},
 		{name: "unknown provider", used: "unknown", want: 0},
 		{name: "unknown composite", used: "blended(unknown+other)", want: 0},

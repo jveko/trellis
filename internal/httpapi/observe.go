@@ -41,9 +41,8 @@ func recordTelemetryAPIError(ctx context.Context, code string, status, retryAfte
 	ev.ErrorCode = code
 	ev.RetryAfterSeconds = retryAfter
 	ev.ProviderErrors = providerErrors
-	ev.RateLimited = retryAfter > 0 &&
-		(code == "rate_limited" || code == "quota_exceeded" ||
-			status == http.StatusTooManyRequests || providerRateLimited)
+	ev.RateLimited = code == "rate_limited" || code == "quota_exceeded" ||
+		status == http.StatusTooManyRequests || providerRateLimited
 }
 
 // captureWriter records the response status and byte count while preserving
@@ -78,6 +77,10 @@ func (cw *captureWriter) Flush() {
 	if flusher, ok := cw.w.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+func (cw *captureWriter) Unwrap() http.ResponseWriter {
+	return cw.w
 }
 
 // validRequestID reports whether id is acceptable as an inbound request ID:

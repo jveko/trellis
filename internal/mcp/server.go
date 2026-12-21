@@ -62,26 +62,25 @@ type HealthResult struct {
 }
 
 type searchInput struct {
-	Query            string   `json:"query" jsonschema:"Natural-language search query."`
-	Mode             string   `json:"mode,omitempty" jsonschema:"Search mode: auto, web, news, social, docs, research, github, pdf."`
-	Intent           string   `json:"intent,omitempty" jsonschema:"Query intent: auto, factual, status, comparison, tutorial, exploratory, news, resource."`
-	Strategy         string   `json:"strategy,omitempty" jsonschema:"Evidence strategy: auto, fast (1 provider), balanced (2-provider blend), verify (3-provider corroboration), deep (blend + top-3 scrape), max (all configured providers + corroboration + top-5 scrape; maximum quality)."`
-	Provider         string   `json:"provider,omitempty" jsonschema:"Explicit provider: auto, tavily, firecrawl, exa, epochal, xai, brave, parallel, perplexity, you, linkup, kagi, serper, serpapi, searxng, arxiv, semantic_scholar, pubmed, social."`
-	Sources          []string `json:"sources,omitempty" jsonschema:"Sources: web and/or x; default web."`
-	MaxResults       int      `json:"max_results,omitempty" jsonschema:"Maximum results (1-20, default 5)."`
-	IncludeDomains   []string `json:"include_domains,omitempty" jsonschema:"Only include results from these domains."`
-	ExcludeDomains   []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results from these domains."`
-	AllowedXHandles  []string `json:"allowed_x_handles,omitempty" jsonschema:"Only include X posts from these handles."`
-	ExcludedXHandles []string `json:"excluded_x_handles,omitempty" jsonschema:"Exclude X posts from these handles."`
-	FromDate         string   `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
-	ToDate           string   `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
-	TimeRange        string   `json:"time_range,omitempty" jsonschema:"Relative range: day, week, month, year."`
-	Country          string   `json:"country,omitempty" jsonschema:"Country or location hint."`
-	ExactMatch       bool     `json:"exact_match,omitempty" jsonschema:"Prefer exact phrase match."`
-	SearchDepth      string   `json:"search_depth,omitempty" jsonschema:"Search depth. Tavily: basic, advanced, fast, ultra-fast. Exa deep modes: auto, lite, deep, deep-lite, deep-reasoning, fast, instant."`
-	ForceFresh       bool     `json:"force_fresh,omitempty" jsonschema:"Bypass soft provider caches and the service cache."`
-	IncludeContent   bool     `json:"include_content,omitempty" jsonschema:"Return extracted page content when supported."`
-	ResponseFormat   string   `json:"response_format,omitempty" jsonschema:"Response format: auto, concise, full."`
+	Query          string   `json:"query" jsonschema:"Natural-language search query."`
+	Mode           string   `json:"mode,omitempty" jsonschema:"Search mode: auto, web, news, docs, research, github, pdf."`
+	Intent         string   `json:"intent,omitempty" jsonschema:"Query intent: auto, factual, status, comparison, tutorial, exploratory, news, resource."`
+	Strategy       string   `json:"strategy,omitempty" jsonschema:"Evidence strategy: auto, fast (1 provider), balanced (2-provider blend), verify (3-provider corroboration), deep (blend + top-3 scrape), max (all configured providers + corroboration + top-5 scrape; maximum quality)."`
+	Provider       string   `json:"provider,omitempty" jsonschema:"Explicit provider override; omit or use auto for routing. Allowed values are the enum."`
+	Providers      []string `json:"providers,omitempty" jsonschema:"Optional explicit search provider chain (each item from the enum)."`
+	MaxResults     int      `json:"max_results,omitempty" jsonschema:"Maximum results (1-20, default 5)."`
+	IncludeDomains []string `json:"include_domains,omitempty" jsonschema:"Only include results from these domains."`
+	ExcludeDomains []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results from these domains."`
+	FromDate       string   `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
+	ToDate         string   `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
+	TimeRange      string   `json:"time_range,omitempty" jsonschema:"Relative range: day, week, month, year."`
+	Country        string   `json:"country,omitempty" jsonschema:"Country or location hint."`
+	ExactMatch     bool     `json:"exact_match,omitempty" jsonschema:"Prefer exact phrase match."`
+	SearchDepth    string   `json:"search_depth,omitempty" jsonschema:"Search depth. Tavily: basic, advanced, fast, ultra-fast. Exa deep modes: auto, lite, deep, deep-lite, deep-reasoning, fast, instant."`
+	ForceFresh     bool     `json:"force_fresh,omitempty" jsonschema:"Bypass soft provider caches and the service cache."`
+	IncludeContent bool     `json:"include_content,omitempty" jsonschema:"Return extracted page content when supported."`
+	IncludeAnswer  *bool    `json:"include_answer,omitempty" jsonschema:"Request a synthesized answer when supported; omit for provider default."`
+	ResponseFormat string   `json:"response_format,omitempty" jsonschema:"Response format: auto, concise, full."`
 }
 
 type extractURLInput struct {
@@ -92,7 +91,7 @@ type extractURLInput struct {
 	MaxChars        int            `json:"max_chars,omitempty" jsonschema:"Maximum characters per page (default 8000, max 200000)."`
 	MaxTotalChars   int            `json:"max_total_chars,omitempty" jsonschema:"Maximum total characters across all extracted pages."`
 	Concise         bool           `json:"concise,omitempty" jsonschema:"Return concise extracted content."`
-	Provider        string         `json:"provider,omitempty" jsonschema:"Extractor: auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify."`
+	Provider        string         `json:"provider,omitempty" jsonschema:"Extractor override; omit or use auto for the fallback chain. Allowed values are the enum."`
 	Providers       []string       `json:"providers,omitempty" jsonschema:"Optional extractor chain filter."`
 	ForceFresh      bool           `json:"force_fresh,omitempty" jsonschema:"Bypass extractor caches."`
 	Schema          map[string]any `json:"schema,omitempty" jsonschema:"Optional JSON Schema object for structured extraction; returns json when supported."`
@@ -111,22 +110,18 @@ type mapInput struct {
 }
 
 type researchInput struct {
-	Query            string   `json:"query,omitempty" jsonschema:"Research question or topic (required for fresh research; optional with cursor)."`
-	WebMaxResults    int      `json:"web_max_results,omitempty" jsonschema:"Web results to gather (1-20, default 5)."`
-	SocialMaxResults int      `json:"social_max_results,omitempty" jsonschema:"Social/X results to gather (0-10, default 0; skips X when 0)."`
-	ScrapeTopN       int      `json:"scrape_top_n,omitempty" jsonschema:"Top web results to scrape (1-10, default 1)."`
-	Mode             string   `json:"mode,omitempty" jsonschema:"Search mode: auto, web, news, social, docs, research, github, pdf."`
-	Intent           string   `json:"intent,omitempty" jsonschema:"Query intent: auto, factual, status, comparison, tutorial, exploratory, news, resource."`
-	Strategy         string   `json:"strategy,omitempty" jsonschema:"Evidence strategy: auto, fast, balanced, verify, deep; auto/fast/deep clamp to balanced."`
-	IncludeDomains   []string `json:"include_domains,omitempty" jsonschema:"Only include results from these domains."`
-	ExcludeDomains   []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results from these domains."`
-	AllowedXHandles  []string `json:"allowed_x_handles,omitempty" jsonschema:"Only include X posts from these handles."`
-	ExcludedXHandles []string `json:"excluded_x_handles,omitempty" jsonschema:"Exclude X posts from these handles."`
-	FromDate         string   `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
-	ToDate           string   `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
-	Cursor           string   `json:"cursor,omitempty" jsonschema:"Continuation cursor returned by a previous research response."`
-	PageSize         int      `json:"page_size,omitempty" jsonschema:"Scraped pages per results page."`
-	Synthesize       bool     `json:"synthesize,omitempty" jsonschema:"Request a synthesized answer when available."`
+	Query          string   `json:"query,omitempty" jsonschema:"Research question or topic (required for fresh research; optional with cursor)."`
+	WebMaxResults  int      `json:"web_max_results,omitempty" jsonschema:"Web results to gather (1-20, default 5)."`
+	ScrapeTopN     int      `json:"scrape_top_n,omitempty" jsonschema:"Top web results to scrape (1-10, default 1)."`
+	Mode           string   `json:"mode,omitempty" jsonschema:"Search mode: auto, web, news, docs, research, github, pdf."`
+	Intent         string   `json:"intent,omitempty" jsonschema:"Query intent: auto, factual, status, comparison, tutorial, exploratory, news, resource."`
+	Strategy       string   `json:"strategy,omitempty" jsonschema:"Evidence strategy: auto, fast, balanced, verify, deep; auto/fast/deep clamp to balanced."`
+	IncludeDomains []string `json:"include_domains,omitempty" jsonschema:"Only include results from these domains."`
+	ExcludeDomains []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results from these domains."`
+	FromDate       string   `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
+	ToDate         string   `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
+	Cursor         string   `json:"cursor,omitempty" jsonschema:"Continuation cursor returned by a previous research response."`
+	PageSize       int      `json:"page_size,omitempty" jsonschema:"Scraped pages per results page."`
 }
 
 type healthInput struct{}
@@ -143,19 +138,20 @@ func NewServer(opts Options) *sdk.Server {
 		},
 		&sdk.ServerOptions{
 			Instructions: "Use search to discover sources across providers (fast=1 provider, balanced=2-provider blend, verify=3-provider corroboration, deep=blend plus top-3 scrape, max=all configured providers + corroboration + top-5 scrape). " +
-				"Use extract_url to read full page content (including JSON-schema structured extraction) and trellis_map to discover URLs for a site; use research for multi-angle web + optional X investigations with citations. Cite result URLs.",
+				"Use extract_url to read full page content (including JSON-schema structured extraction) and trellis_map to discover URLs for a site; use research for multi-angle web investigations with citations. Cite result URLs.",
 		},
 	)
 
 	sdk.AddTool(server, &sdk.Tool{
 		Name: "search",
 		Description: "Search the internet for information. Default tool for any internet-based query. " +
-			"Resolution precedence: provider > sources > mode > intent > automatic query analysis. " +
+			"Resolution precedence: provider > mode > intent > automatic query analysis. " +
 			"Strategies: fast (1 provider + snippets), balanced (2-provider RRF blend), verify (3-provider blend with corroboration counts, answer suppressed), deep (balanced blend + scrape top-3), max (all configured providers + corroboration + top-5 scrape; maximum quality). " +
-			"For multi-angle investigations including social/X, use the research tool instead. " +
+			"For multi-angle investigations with citations, use the research tool instead. " +
 			"Do not use search to read a known URL's full content — use extract_url instead; do not use search for synthesized multi-source investigations — use research instead. " +
 			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds) and structuredContent.error.provider_errors.",
-		InputSchema: buildSearchInputSchema(),
+		InputSchema:  buildSearchInputSchema(),
+		OutputSchema: buildSearchOutputSchema(),
 		Annotations: &sdk.ToolAnnotations{
 			Title:           "Web Search",
 			ReadOnlyHint:    true,
@@ -165,26 +161,25 @@ func NewServer(opts Options) *sdk.Server {
 		},
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in searchInput) (*sdk.CallToolResult, search.Response, error) {
 		resp, err := opts.Searcher.Search(ctx, search.Request{
-			Query:            in.Query,
-			Mode:             in.Mode,
-			Intent:           in.Intent,
-			Strategy:         in.Strategy,
-			Provider:         in.Provider,
-			Sources:          provider.StringList(in.Sources),
-			MaxResults:       in.MaxResults,
-			IncludeDomains:   provider.StringList(in.IncludeDomains),
-			ExcludeDomains:   provider.StringList(in.ExcludeDomains),
-			AllowedXHandles:  provider.StringList(in.AllowedXHandles),
-			ExcludedXHandles: provider.StringList(in.ExcludedXHandles),
-			FromDate:         in.FromDate,
-			ToDate:           in.ToDate,
-			TimeRange:        in.TimeRange,
-			Country:          in.Country,
-			ExactMatch:       in.ExactMatch,
-			SearchDepth:      in.SearchDepth,
-			ForceFresh:       in.ForceFresh,
-			IncludeContent:   in.IncludeContent,
-			ResponseFormat:   in.ResponseFormat,
+			Query:          in.Query,
+			Mode:           in.Mode,
+			Intent:         in.Intent,
+			Strategy:       in.Strategy,
+			Provider:       in.Provider,
+			Providers:      in.Providers,
+			MaxResults:     in.MaxResults,
+			IncludeDomains: provider.StringList(in.IncludeDomains),
+			ExcludeDomains: provider.StringList(in.ExcludeDomains),
+			FromDate:       in.FromDate,
+			ToDate:         in.ToDate,
+			TimeRange:      in.TimeRange,
+			Country:        in.Country,
+			ExactMatch:     in.ExactMatch,
+			SearchDepth:    in.SearchDepth,
+			ForceFresh:     in.ForceFresh,
+			IncludeContent: in.IncludeContent,
+			IncludeAnswer:  in.IncludeAnswer,
+			ResponseFormat: in.ResponseFormat,
 		})
 		if err != nil {
 			return errorToolResult(err), search.Response{}, nil
@@ -196,7 +191,7 @@ func NewServer(opts Options) *sdk.Server {
 
 	sdk.AddTool(server, &sdk.Tool{
 		Name: "extract_url",
-		Description: "Extract clean readable content from one or more URLs using a fallback chain of native HTML extraction and configured API extractors (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Perplexity, Linkup, Kagi, Jina, Nimble, Brightdata, Apify). " +
+		Description: "Extract clean readable content from one or more URLs using a fallback chain of native HTML extraction and configured API extractors (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Jina). " +
 			"Supports prompt, extraction_depth, and schema for structured JSON extraction; returns markdown-style content, title, description, language, provider, optional json, truncation flag, warnings, and per-URL errors. " +
 			"To discover URLs for a site instead, use trellis_map. " +
 			"Do not use extract_url to discover pages or answer questions across the web — use search instead; do not use extract_url for multi-source investigations — use research instead. " +
@@ -257,7 +252,8 @@ func NewServer(opts Options) *sdk.Server {
 			"Returns the mapped site URL, the provider used, and discovered URLs with optional title and description. " +
 			"Do not use trellis_map to read page content — use extract_url instead; do not use trellis_map for web search — use search instead. " +
 			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds, attempts, upstream_code, request_id, param, docs_url).",
-		InputSchema: buildMapInputSchema(),
+		InputSchema:  buildMapInputSchema(),
+		OutputSchema: buildMapOutputSchema(),
 		Annotations: &sdk.ToolAnnotations{
 			Title:           "Site URL Map",
 			ReadOnlyHint:    true,
@@ -267,7 +263,7 @@ func NewServer(opts Options) *sdk.Server {
 		},
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in mapInput) (*sdk.CallToolResult, extract.MapResponse, error) {
 		if opts.Mapper == nil {
-			return errorToolResult(errors.New("map is not configured")), extract.MapResponse{}, nil
+			return errorToolResult(&mapToolError{err: errMapNotConfigured}), extract.MapResponse{}, nil
 		}
 		resp, err := opts.Mapper.Map(ctx, extract.MapRequest{
 			URL:               in.URL,
@@ -279,7 +275,7 @@ func NewServer(opts Options) *sdk.Server {
 			ForceFresh:        in.ForceFresh,
 		})
 		if err != nil {
-			return errorToolResult(err), extract.MapResponse{}, nil
+			return errorToolResult(&mapToolError{err: err}), extract.MapResponse{}, nil
 		}
 		return &sdk.CallToolResult{
 			Content: []sdk.Content{&sdk.TextContent{Text: formatMapMarkdown(resp)}},
@@ -288,14 +284,15 @@ func NewServer(opts Options) *sdk.Server {
 
 	sdk.AddTool(server, &sdk.Tool{
 		Name: "research",
-		Description: "Deep multi-source investigation: web search + optional social/X search + top-page scraping. " +
-			"Defaults: web_max_results=5, social_max_results=0 (skips X/xAI), scrape_top_n=1. " +
-			"Strategy auto/fast/deep clamp to balanced; verify adds corroboration counts. Set synthesize=true for a cited synthesis. " +
-			"Emits citations and providers consulted without fabricating synthesis. " +
+		Description: "Deep multi-source investigation: web search + top-page scraping. " +
+			"Synthesis is unavailable; responses include web sources, citations, providers consulted, provider errors, and per-page metadata (provider, truncation, warnings, and typed scrape errors). " +
+			"Defaults: web_max_results=5, scrape_top_n=1. " +
+			"Strategy auto/fast/deep clamp to balanced; verify adds corroboration counts. " +
 			"Do not use research for quick single-fact lookups — use search instead; do not use research to read one known URL — use extract_url instead. " +
 			"Pass the cursor from a previous research response to fetch more scraped pages. " +
 			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds); scraped_pages include typed error_code/error_hint when scraping fails.",
-		InputSchema: buildResearchInputSchema(),
+		InputSchema:  buildResearchInputSchema(),
+		OutputSchema: buildResearchOutputSchema(),
 		Annotations: &sdk.ToolAnnotations{
 			Title:           "Deep Research",
 			ReadOnlyHint:    true,
@@ -319,23 +316,19 @@ func NewServer(opts Options) *sdk.Server {
 			}
 		}
 		resp, err := opts.Researcher.Research(ctx, research.Request{
-			Query:            in.Query,
-			WebMaxResults:    in.WebMaxResults,
-			SocialMaxResults: in.SocialMaxResults,
-			ScrapeTopN:       in.ScrapeTopN,
-			Mode:             in.Mode,
-			Intent:           in.Intent,
-			Strategy:         in.Strategy,
-			IncludeDomains:   provider.StringList(in.IncludeDomains),
-			ExcludeDomains:   provider.StringList(in.ExcludeDomains),
-			AllowedXHandles:  provider.StringList(in.AllowedXHandles),
-			ExcludedXHandles: provider.StringList(in.ExcludedXHandles),
-			FromDate:         in.FromDate,
-			ToDate:           in.ToDate,
-			Cursor:           in.Cursor,
-			PageSize:         in.PageSize,
-			Synthesize:       in.Synthesize,
-			OnProgress:       onProgress,
+			Query:          in.Query,
+			WebMaxResults:  in.WebMaxResults,
+			ScrapeTopN:     in.ScrapeTopN,
+			Mode:           in.Mode,
+			Intent:         in.Intent,
+			Strategy:       in.Strategy,
+			IncludeDomains: provider.StringList(in.IncludeDomains),
+			ExcludeDomains: provider.StringList(in.ExcludeDomains),
+			FromDate:       in.FromDate,
+			ToDate:         in.ToDate,
+			Cursor:         in.Cursor,
+			PageSize:       in.PageSize,
+			OnProgress:     onProgress,
 		})
 		if err != nil {
 			return errorToolResult(err), research.Response{}, nil
@@ -349,7 +342,8 @@ func NewServer(opts Options) *sdk.Server {
 		Name: "trellis_health",
 		Description: "Check Trellis server health and provider status for search, extraction, map, and research providers. Use only when encountering errors. " +
 			"Do not use trellis_health as a routine status check — use search for normal queries; use trellis_health only to diagnose provider or configuration failures.",
-		InputSchema: schemaFor[healthInput](),
+		InputSchema:  schemaFor[healthInput](),
+		OutputSchema: buildHealthOutputSchema(),
 		Annotations: &sdk.ToolAnnotations{
 			Title:           "Health Check",
 			ReadOnlyHint:    true,
@@ -380,6 +374,33 @@ func isTimeoutError(err error) bool {
 }
 
 const telemetryMethodToolsCall = "tools/call"
+
+func toolErrorHTTPStatus(code string, hasStructured bool) int {
+	if code == "" {
+		if !hasStructured {
+			// Schema validation failures are produced by the SDK without a
+			// structured tool error payload.
+			return 400
+		}
+		return 500
+	}
+	switch code {
+	case "provider_error":
+		return 502
+	case "no_providers", "synthesis_unavailable", "unavailable":
+		return 503
+	case "timeout", "canceled":
+		return 504
+	case "cursor_expired":
+		return 410
+	case "rate_limited", "quota_exceeded":
+		return 429
+	case "invalid_request", "invalid_cursor", "validation", "not_found":
+		return 400
+	default:
+		return 500
+	}
+}
 
 func telemetryMiddleware(logger *telemetry.Logger, costs map[string]float64) sdk.Middleware {
 	return func(next sdk.MethodHandler) sdk.MethodHandler {
@@ -417,13 +438,12 @@ func telemetryMiddleware(logger *telemetry.Logger, costs map[string]float64) sdk
 			} else if result, ok := res.(*sdk.CallToolResult); ok && result != nil {
 				providerUsed = providerUsedFromStructured(result.StructuredContent)
 				if result.IsError {
-					status = 400
 					errText = callToolResultErrorText(result)
 					errorCode, retryAfter, providerErrors, rateLimitedHint = errorMetadataFromStructured(result.StructuredContent)
+					status = toolErrorHTTPStatus(errorCode, result.StructuredContent != nil)
 				}
 			}
-			rateLimited := retryAfter > 0 &&
-				(errorCode == "rate_limited" || errorCode == "quota_exceeded" || rateLimitedHint)
+			rateLimited := errorCode == "rate_limited" || errorCode == "quota_exceeded" || rateLimitedHint
 
 			logger.Enqueue(telemetry.Event{
 				Timestamp:         time.Now(),
@@ -521,6 +541,9 @@ type telemetryProviderProbe struct {
 	Results      []struct {
 		Provider string `json:"provider"`
 	} `json:"results"`
+	WebResults []struct {
+		Provider string `json:"provider"`
+	} `json:"web_results"`
 	Evidence *struct {
 		ProvidersConsulted []string `json:"providers_consulted"`
 	} `json:"evidence"`
@@ -562,6 +585,11 @@ func providerUsedFromStructured(structured any) string {
 	if len(providers) == 0 && probe.Evidence != nil {
 		for _, name := range probe.Evidence.ProvidersConsulted {
 			add(name)
+		}
+	}
+	if len(providers) == 0 {
+		for _, r := range probe.WebResults {
+			add(r.Provider)
 		}
 	}
 	return strings.Join(providers, "+")

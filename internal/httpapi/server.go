@@ -122,7 +122,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				s.opts.Logger.Error("panic serving request", "method", r.Method, "path", path, "panic", rec)
 			}
 			ev.Error = "internal_error"
-			writeError(r.Context(), cw, http.StatusInternalServerError, "internal_error", "internal server error")
+			if cw.status == 0 {
+				writeError(r.Context(), cw, http.StatusInternalServerError, "internal_error", "internal server error")
+			}
 		}
 		s.finishTelemetry(cw, ev, start)
 	}()
@@ -283,23 +285,20 @@ func (s *Server) decodeSearchBody(w http.ResponseWriter, r *http.Request) (searc
 
 func parseSearchQuery(q url.Values) (search.Request, error) {
 	req := search.Request{
-		Query:            firstNonEmpty(q.Get("q"), q.Get("query")),
-		Mode:             q.Get("mode"),
-		Intent:           q.Get("intent"),
-		Strategy:         q.Get("strategy"),
-		Provider:         q.Get("provider"),
-		Providers:        parseCSV(q["providers"]),
-		Sources:          provider.StringList(parseCSV(q["sources"])),
-		IncludeDomains:   provider.StringList(parseCSV(q["include_domains"])),
-		ExcludeDomains:   provider.StringList(parseCSV(q["exclude_domains"])),
-		AllowedXHandles:  provider.StringList(parseCSV(q["allowed_x_handles"])),
-		ExcludedXHandles: provider.StringList(parseCSV(q["excluded_x_handles"])),
-		FromDate:         q.Get("from_date"),
-		ToDate:           q.Get("to_date"),
-		TimeRange:        q.Get("time_range"),
-		Country:          q.Get("country"),
-		SearchDepth:      q.Get("search_depth"),
-		ResponseFormat:   q.Get("response_format"),
+		Query:          firstNonEmpty(q.Get("q"), q.Get("query")),
+		Mode:           q.Get("mode"),
+		Intent:         q.Get("intent"),
+		Strategy:       q.Get("strategy"),
+		Provider:       q.Get("provider"),
+		Providers:      parseCSV(q["providers"]),
+		IncludeDomains: provider.StringList(parseCSV(q["include_domains"])),
+		ExcludeDomains: provider.StringList(parseCSV(q["exclude_domains"])),
+		FromDate:       q.Get("from_date"),
+		ToDate:         q.Get("to_date"),
+		TimeRange:      q.Get("time_range"),
+		Country:        q.Get("country"),
+		SearchDepth:    q.Get("search_depth"),
+		ResponseFormat: q.Get("response_format"),
 	}
 	if raw := q.Get("max_results"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -511,9 +510,13 @@ func (s *Server) doExtract(w http.ResponseWriter, r *http.Request, req extract.R
 		)
 		switch {
 		case errors.As(err, &invalid), errors.As(err, &unknown):
-			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify")
+			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "use 1-20 valid http(s) URLs and an extractor name from auto, "+strings.Join(provider.ExtractPriority(), ", ")+", native")
 		case errors.Is(err, extract.ErrNoProviders):
 			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), "configure an extraction provider key or ensure native extraction is available")
+		case errors.Is(err, context.Canceled):
+			writeErrorHint(r.Context(), w, http.StatusGatewayTimeout, "canceled", "request canceled", "retry the request if the result is still needed")
+		case errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "timed out"):
+			writeErrorHint(r.Context(), w, http.StatusGatewayTimeout, "timeout", truncateMessage(err.Error()), "retry with fewer URLs or a longer TRELLIS_EXTRACT_TIMEOUT")
 		default:
 			if s.opts.Logger != nil {
 				s.opts.Logger.Error("extract failed", "error", err)
@@ -594,24 +597,21 @@ func (s *Server) handleResearchGet(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	req := research.Request{
-		Query:            firstNonEmpty(q.Get("q"), q.Get("query")),
-		Mode:             q.Get("mode"),
-		Intent:           q.Get("intent"),
-		Strategy:         q.Get("strategy"),
-		IncludeDomains:   provider.StringList(parseCSV(q["include_domains"])),
-		ExcludeDomains:   provider.StringList(parseCSV(q["exclude_domains"])),
-		AllowedXHandles:  provider.StringList(parseCSV(q["allowed_x_handles"])),
-		ExcludedXHandles: provider.StringList(parseCSV(q["excluded_x_handles"])),
-		FromDate:         q.Get("from_date"),
-		ToDate:           q.Get("to_date"),
-		Cursor:           q.Get("cursor"),
+		Query:          firstNonEmpty(q.Get("q"), q.Get("query")),
+		Mode:           q.Get("mode"),
+		Intent:         q.Get("intent"),
+		Strategy:       q.Get("strategy"),
+		IncludeDomains: provider.StringList(parseCSV(q["include_domains"])),
+		ExcludeDomains: provider.StringList(parseCSV(q["exclude_domains"])),
+		FromDate:       q.Get("from_date"),
+		ToDate:         q.Get("to_date"),
+		Cursor:         q.Get("cursor"),
 	}
 	for _, item := range []struct {
 		name string
 		dst  *int
 	}{
 		{"web_max_results", &req.WebMaxResults},
-		{"social_max_results", &req.SocialMaxResults},
 		{"scrape_top_n", &req.ScrapeTopN},
 		{"page_size", &req.PageSize},
 	} {
@@ -636,19 +636,26 @@ func (s *Server) handleResearchGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) doResearch(w http.ResponseWriter, r *http.Request, req research.Request) {
 	resp, err := s.opts.Researcher.Research(r.Context(), req)
 	if err != nil {
-		var allFailed *search.AllFailedError
+		var (
+			allFailed      *search.AllFailedError
+			unknownSearch  *search.UnknownProviderError
+			unknownExtract *extract.UnknownProviderError
+		)
 		switch {
 		case errors.Is(err, research.ErrInvalidCursor):
 			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_cursor", err.Error(), "start a new research request without a cursor")
 		case errors.Is(err, research.ErrCursorExpired):
 			writeErrorHint(r.Context(), w, http.StatusGone, "cursor_expired", err.Error(), "cursor expired; rerun research without a cursor")
 		case errors.Is(err, research.ErrSynthesisUnavailable):
-			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "synthesis_unavailable", err.Error(), "configure NEWAPI_API_KEY (or TRELLIS_NEWAPI_API_KEY) / TRELLIS_XAI_API_KEY or set synthesize=false")
-		case errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "timed out"):
-			writeErrorHint(r.Context(), w, http.StatusGatewayTimeout, "timeout", truncateMessage(err.Error()), "retry with fewer results or lower scrape_top_n")
-		case strings.Contains(err.Error(), "query must not be empty"),
-			strings.Contains(err.Error(), "cannot synthesize with cursor"):
-			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "fix the request fields; start a new research request when using synthesize=true")
+			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "synthesis_unavailable", err.Error(), "research synthesis is not configured; set synthesize=false")
+		case errors.Is(err, research.ErrEmptyQuery):
+			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "provide a non-empty query string")
+		case errors.Is(err, research.ErrUnsupportedMode):
+			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "use one of: auto, web, news, docs, research, github, pdf")
+		case errors.Is(err, research.ErrInvalidStrategy):
+			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "use strategy=auto, fast, balanced, verify, or deep")
+		case errors.Is(err, research.ErrSynthesizeWithCursor):
+			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "start a new research request without a cursor or omit synthesize")
 		case errors.As(err, &allFailed):
 			writeAPIError(r.Context(), w, http.StatusBadGateway, apiErrorEnvelope{
 				Code:              "provider_error",
@@ -660,6 +667,16 @@ func (s *Server) doResearch(w http.ResponseWriter, r *http.Request, req research
 				DocsURL:           allFailedDocsURL(allFailed.Errors),
 				ProviderErrors:    allFailed.Errors,
 			})
+		case errors.Is(err, search.ErrNoProviders), errors.Is(err, extract.ErrNoProviders):
+			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), "configure at least one provider API key, then retry or call trellis_health")
+		case errors.As(err, &unknownSearch), errors.As(err, &unknownExtract):
+			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "use one of the configured provider names (call trellis_health or GET /v1/health to see them)")
+		case errors.Is(err, search.ErrEmptyQuery):
+			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "provide a non-empty query string")
+		case errors.Is(err, context.Canceled):
+			writeErrorHint(r.Context(), w, http.StatusGatewayTimeout, "canceled", err.Error(), "retry the request if the result is still needed")
+		case errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "timed out"):
+			writeErrorHint(r.Context(), w, http.StatusGatewayTimeout, "timeout", truncateMessage(err.Error()), "retry with fewer results or lower scrape_top_n")
 		default:
 			info := provider.ClassifyError(err)
 			retryAfter := info.RetryAfterSeconds
@@ -853,12 +870,9 @@ func researchProviderUsed(resp *research.Response) string {
 		return strings.Join(resp.Evidence.ProvidersConsulted, "+")
 	}
 	var b strings.Builder
-	seen := make(map[string]struct{}, len(resp.WebResults)+len(resp.SocialResults))
+	seen := make(map[string]struct{}, len(resp.WebResults))
 	for i := range resp.WebResults {
 		appendProviderName(&b, seen, resp.WebResults[i].Provider)
-	}
-	for i := range resp.SocialResults {
-		appendProviderName(&b, seen, resp.SocialResults[i].Provider)
 	}
 	return b.String()
 }

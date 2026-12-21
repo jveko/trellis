@@ -34,9 +34,50 @@ type toolErrorPayload struct {
 	Error ToolError `json:"error"`
 }
 
+// errMapNotConfigured marks the trellis_map tool being called without a
+// configured map aggregator.
+var errMapNotConfigured = errors.New("map is not configured")
+
+// mapToolError marks errors raised by the trellis_map tool so provider and
+// validation hints can be map-specific while preserving the underlying error
+// classification and metadata.
+type mapToolError struct {
+	err error
+}
+
+func (e *mapToolError) Error() string {
+	if e == nil || e.err == nil {
+		return "map failed"
+	}
+	return e.err.Error()
+}
+
+func (e *mapToolError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
 func classifyToolError(err error) ToolError {
 	if err == nil {
 		return ToolError{}
+	}
+	var mapTool *mapToolError
+	mapCall := errors.As(err, &mapTool)
+	if mapCall {
+		if mapTool.err == nil {
+			err = errors.New("map failed")
+		} else {
+			err = mapTool.err
+		}
+	}
+	if mapCall && errors.Is(err, errMapNotConfigured) {
+		return ToolError{
+			Code:    "unavailable",
+			Message: err.Error(),
+			Hint:    "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
+		}
 	}
 	var allFailed *search.AllFailedError
 	if errors.As(err, &allFailed) {
@@ -82,22 +123,40 @@ func classifyToolError(err error) ToolError {
 	var extractFailures *extract.ProviderFailuresError
 	switch {
 	case errors.Is(err, search.ErrNoProviders), errors.Is(err, extract.ErrNoProviders):
+		hint := "configure a provider key or call trellis_health"
+		if mapCall {
+			hint = "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health"
+		}
 		return ToolError{
 			Code:    "no_providers",
 			Message: err.Error(),
-			Hint:    "configure a provider key or call trellis_health",
+			Hint:    hint,
 		}
-	case errors.As(err, &searchUnknown), errors.As(err, &extractUnknown):
+	case errors.As(err, &searchUnknown):
 		return ToolError{
 			Code:    "invalid_request",
 			Message: err.Error(),
-			Hint:    "provider options: auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; call trellis_health to see configured providers",
+			Hint:    "provider options: auto, " + strings.Join(provider.SearchPriority(), ", ") + "; call trellis_health to see configured providers",
+		}
+	case errors.As(err, &extractUnknown):
+		hint := "provider options: auto, " + strings.Join(provider.ExtractPriority(), ", ") + ", native; call trellis_health to see configured providers"
+		if mapCall {
+			hint = "provider options: auto, " + strings.Join(provider.MapProviders(), ", ") + "; call trellis_health to see configured providers"
+		}
+		return ToolError{
+			Code:    "invalid_request",
+			Message: err.Error(),
+			Hint:    hint,
 		}
 	case errors.As(err, &extractInvalid):
+		hint := "provider options: auto, " + strings.Join(provider.ExtractPriority(), ", ") + ", native; provide 1-20 valid http(s) URLs and valid formats"
+		if mapCall {
+			hint = "provider options: auto, " + strings.Join(provider.MapProviders(), ", ") + "; provide a valid http(s) URL and query"
+		}
 		return ToolError{
 			Code:    "invalid_request",
 			Message: err.Error(),
-			Hint:    "provider options: auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify; provide 1-20 valid http(s) URLs and valid formats",
+			Hint:    hint,
 		}
 	case errors.As(err, &extractFailures):
 		info := extract.ClassifyError(err)
@@ -128,7 +187,31 @@ func classifyToolError(err error) ToolError {
 		return ToolError{
 			Code:    "synthesis_unavailable",
 			Message: err.Error(),
-			Hint:    "configure TRELLIS_XAI_API_KEY or set synthesize=false",
+			Hint:    "research synthesis is not configured; set synthesize=false",
+		}
+	case errors.Is(err, research.ErrEmptyQuery), errors.Is(err, search.ErrEmptyQuery):
+		return ToolError{
+			Code:    "invalid_request",
+			Message: err.Error(),
+			Hint:    "provide a non-empty query string",
+		}
+	case errors.Is(err, research.ErrUnsupportedMode):
+		return ToolError{
+			Code:    "invalid_request",
+			Message: err.Error(),
+			Hint:    "use one of: auto, web, news, docs, research, github, pdf",
+		}
+	case errors.Is(err, research.ErrInvalidStrategy):
+		return ToolError{
+			Code:    "invalid_request",
+			Message: err.Error(),
+			Hint:    "use strategy=auto, fast, balanced, verify, or deep",
+		}
+	case errors.Is(err, research.ErrSynthesizeWithCursor):
+		return ToolError{
+			Code:    "invalid_request",
+			Message: err.Error(),
+			Hint:    "start a new research call without cursor or omit synthesize",
 		}
 	case errors.Is(err, context.DeadlineExceeded), isTimeoutError(err):
 		return ToolError{
@@ -142,27 +225,6 @@ func classifyToolError(err error) ToolError {
 			Code:    "canceled",
 			Message: "request canceled",
 			Hint:    "retry the tool call if the result is still needed",
-		}
-	}
-	if strings.Contains(strings.ToLower(err.Error()), "query must not be empty") {
-		return ToolError{
-			Code:    "invalid_request",
-			Message: err.Error(),
-			Hint:    "provide a non-empty query string",
-		}
-	}
-	if strings.Contains(strings.ToLower(err.Error()), "cannot synthesize with cursor") {
-		return ToolError{
-			Code:    "invalid_request",
-			Message: err.Error(),
-			Hint:    "start a new research call without cursor or set synthesize=false",
-		}
-	}
-	if strings.Contains(strings.ToLower(err.Error()), "map is not configured") {
-		return ToolError{
-			Code:    "unavailable",
-			Message: err.Error(),
-			Hint:    "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
 		}
 	}
 	info := provider.ClassifyError(err)

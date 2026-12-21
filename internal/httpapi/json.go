@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json/jsontext"
+	"math"
 	"strconv"
 	"time"
 
@@ -19,6 +20,9 @@ func appendJSONString(dst []byte, s string) []byte {
 }
 
 func appendFloat(dst []byte, v float64) []byte {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return append(dst, "null"...)
+	}
 	return strconv.AppendFloat(dst, v, 'g', -1, 64)
 }
 
@@ -101,7 +105,7 @@ func appendAPIError(dst []byte, e apiErrorEnvelope) []byte {
 		dst = append(dst, `,"provider_errors":`...)
 		dst = appendSearchProviderErrors(dst, e.ProviderErrors)
 	} else if len(e.Attempts) > 0 {
-		dst = append(dst, `,"provider_errors":`...)
+		dst = append(dst, `,"attempts":`...)
 		dst = appendErrorAttempts(dst, e.Attempts)
 	}
 	return append(dst, '}')
@@ -321,24 +325,15 @@ func appendSearchResponse(dst []byte, resp *search.Response) []byte {
 		dst = appendCitations(dst, resp.Citations)
 	}
 	if resp.RouteDebug != nil {
-		dst = append(dst, `,"route_debug":{`...)
-		if resp.RouteDebug.Intent != "" {
-			dst = append(dst, `"intent":`...)
-			dst = appendJSONString(dst, resp.RouteDebug.Intent)
-			dst = append(dst, ',')
+		dst = append(dst, `,"route_debug":{"intent":`...)
+		dst = appendJSONString(dst, resp.RouteDebug.Intent)
+		dst = append(dst, `,"strategy":`...)
+		dst = appendJSONString(dst, resp.RouteDebug.Strategy)
+		dst = append(dst, `,"reason":`...)
+		dst = appendJSONString(dst, resp.RouteDebug.Reason)
+		if resp.RouteDebug.Fallback {
+			dst = append(dst, `,"fallback":true`...)
 		}
-		if resp.RouteDebug.Strategy != "" {
-			dst = append(dst, `"strategy":`...)
-			dst = appendJSONString(dst, resp.RouteDebug.Strategy)
-			dst = append(dst, ',')
-		}
-		if resp.RouteDebug.Reason != "" {
-			dst = append(dst, `"reason":`...)
-			dst = appendJSONString(dst, resp.RouteDebug.Reason)
-			dst = append(dst, ',')
-		}
-		dst = append(dst, `"fallback":`...)
-		dst = strconv.AppendBool(dst, resp.RouteDebug.Fallback)
 		dst = append(dst, '}')
 	}
 	if len(resp.ProviderErrors) > 0 {
@@ -492,10 +487,14 @@ func appendMapResponse(dst []byte, resp *extract.MapResponse) []byte {
 		r := &resp.Results[i]
 		dst = append(dst, `{"url":`...)
 		dst = appendJSONString(dst, r.URL)
-		dst = append(dst, `,"title":`...)
-		dst = appendJSONString(dst, r.Title)
-		dst = append(dst, `,"description":`...)
-		dst = appendJSONString(dst, r.Description)
+		if r.Title != "" {
+			dst = append(dst, `,"title":`...)
+			dst = appendJSONString(dst, r.Title)
+		}
+		if r.Description != "" {
+			dst = append(dst, `,"description":`...)
+			dst = appendJSONString(dst, r.Description)
+		}
 		dst = append(dst, '}')
 	}
 	return append(dst, `]}`...)
@@ -506,10 +505,6 @@ func appendResearchResponse(dst []byte, resp *research.Response) []byte {
 	dst = appendJSONString(dst, resp.Query)
 	dst = append(dst, `,"web_results":`...)
 	dst = appendSearchResults(dst, resp.WebResults)
-	if len(resp.SocialResults) > 0 {
-		dst = append(dst, `,"social_results":`...)
-		dst = appendSearchResults(dst, resp.SocialResults)
-	}
 	if len(resp.ScrapedPages) > 0 {
 		dst = append(dst, `,"scraped_pages":[`...)
 		for i := range resp.ScrapedPages {
@@ -530,6 +525,17 @@ func appendResearchResponse(dst []byte, resp *research.Response) []byte {
 			if page.Excerpt != "" {
 				dst = append(dst, `,"excerpt":`...)
 				dst = appendJSONString(dst, page.Excerpt)
+			}
+			if page.Provider != "" {
+				dst = append(dst, `,"provider":`...)
+				dst = appendJSONString(dst, page.Provider)
+			}
+			if page.Truncated {
+				dst = append(dst, `,"truncated":true`...)
+			}
+			if len(page.Warnings) > 0 {
+				dst = append(dst, `,"warnings":`...)
+				dst = appendJSONStrings(dst, page.Warnings)
 			}
 			if page.Error != "" {
 				dst = append(dst, `,"error":`...)
@@ -558,6 +564,10 @@ func appendResearchResponse(dst []byte, resp *research.Response) []byte {
 		dst = append(dst, `,"citations":`...)
 		dst = appendCitations(dst, resp.Citations)
 	}
+	if len(resp.ProviderErrors) > 0 {
+		dst = append(dst, `,"provider_errors":`...)
+		dst = appendSearchProviderErrors(dst, resp.ProviderErrors)
+	}
 	if resp.Evidence != nil {
 		dst = append(dst, `,"evidence":{`...)
 		first := true
@@ -578,6 +588,13 @@ func appendResearchResponse(dst []byte, resp *research.Response) []byte {
 				dst = appendJSONString(dst, p)
 			}
 			dst = append(dst, ']')
+			first = false
+		}
+		if resp.Evidence.Partial {
+			if !first {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, `"partial":true`...)
 		}
 		dst = append(dst, '}')
 	}
@@ -588,6 +605,10 @@ func appendResearchResponse(dst []byte, resp *research.Response) []byte {
 		dst = strconv.AppendInt(dst, int64(resp.Pagination.PageSize), 10)
 		dst = append(dst, `,"has_more":`...)
 		dst = strconv.AppendBool(dst, resp.Pagination.HasMore)
+		if resp.Pagination.Total > 0 {
+			dst = append(dst, `,"total":`...)
+			dst = strconv.AppendInt(dst, int64(resp.Pagination.Total), 10)
+		}
 		if resp.Pagination.Cursor != "" {
 			dst = append(dst, `,"cursor":`...)
 			dst = appendJSONString(dst, resp.Pagination.Cursor)
@@ -612,10 +633,6 @@ func appendRouteExplanation(dst []byte, explanation *search.RouteExplanation) []
 	dst = appendJSONString(dst, explanation.Provider)
 	dst = append(dst, `,"reason":`...)
 	dst = appendJSONString(dst, explanation.Reason)
-	if len(explanation.Sources) > 0 {
-		dst = append(dst, `,"sources":`...)
-		dst = appendJSONStrings(dst, explanation.Sources)
-	}
 	dst = append(dst, `,"include_content":`...)
 	dst = strconv.AppendBool(dst, explanation.IncludeContent)
 	if len(explanation.BlendProviders) > 0 {
@@ -693,15 +710,15 @@ func appendHealthStatus(dst []byte, s *provider.HealthStatus) []byte {
 	}
 	if s.LastErrorAt != nil && !s.LastErrorAt.IsZero() {
 		dst = append(dst, `,"last_error_at":`...)
-		dst = appendJSONString(dst, s.LastErrorAt.UTC().Format(time.RFC3339))
+		dst = appendJSONString(dst, s.LastErrorAt.Format(time.RFC3339Nano))
 	}
 	if s.RateLimitedAt != nil && !s.RateLimitedAt.IsZero() {
 		dst = append(dst, `,"rate_limited_at":`...)
-		dst = appendJSONString(dst, s.RateLimitedAt.UTC().Format(time.RFC3339))
+		dst = appendJSONString(dst, s.RateLimitedAt.Format(time.RFC3339Nano))
 	}
 	if s.QuotaExhaustedAt != nil && !s.QuotaExhaustedAt.IsZero() {
 		dst = append(dst, `,"quota_exhausted_at":`...)
-		dst = appendJSONString(dst, s.QuotaExhaustedAt.UTC().Format(time.RFC3339))
+		dst = appendJSONString(dst, s.QuotaExhaustedAt.Format(time.RFC3339Nano))
 	}
 	if s.LastStatusCode != 0 {
 		dst = append(dst, `,"last_status_code":`...)

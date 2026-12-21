@@ -192,7 +192,7 @@ func TestHealthAndProviders(t *testing.T) {
 	healthyStatuses := []provider.HealthStatus{
 		{Name: "tavily", Configured: true, AvailableKeys: 2, Status: provider.HealthOK, HealthScore: 1, CircuitState: "closed", Search: true, Extract: true},
 		{Name: "native", Configured: true, Status: provider.HealthOK, CircuitState: "closed", Extract: true},
-		{Name: "brave", Configured: false, Status: provider.HealthNotConfigured, Search: true},
+		{Name: "exa", Configured: false, Status: provider.HealthNotConfigured, Search: true},
 	}
 
 	t.Run("health_healthy", func(t *testing.T) {
@@ -370,7 +370,7 @@ func testSearchResponse(query string) *search.Response {
 			Strategy: "fast",
 			Reason:   "Explicitly specified tavily",
 		},
-		ProviderErrors: []search.ProviderError{{Provider: "brave", Error: "HTTP 500"}},
+		ProviderErrors: []search.ProviderError{{Provider: "firecrawl", Error: "HTTP 500"}},
 	}
 }
 
@@ -392,12 +392,9 @@ func TestSearchPost(t *testing.T) {
 					"strategy":"verify",
 					"provider":"tavily",
 					"providers":["tavily","exa"],
-					"sources":"web",
 					"max_results":7,
 					"include_domains":"a.example",
 					"exclude_domains":["b.example","c.example"],
-					"allowed_x_handles":["@alice"],
-					"excluded_x_handles":"@bob",
 					"from_date":"2025-01-01",
 					"to_date":"2025-12-31",
 					"time_range":"month",
@@ -410,28 +407,25 @@ func TestSearchPost(t *testing.T) {
 					"response_format":"full"
 				}`,
 				want: search.Request{
-					Query:            "full query",
-					Mode:             "news",
-					Intent:           "status",
-					Strategy:         "verify",
-					Provider:         "tavily",
-					Providers:        []string{"tavily", "exa"},
-					Sources:          provider.StringList{"web"},
-					MaxResults:       7,
-					IncludeDomains:   provider.StringList{"a.example"},
-					ExcludeDomains:   provider.StringList{"b.example", "c.example"},
-					AllowedXHandles:  provider.StringList{"@alice"},
-					ExcludedXHandles: provider.StringList{"@bob"},
-					FromDate:         "2025-01-01",
-					ToDate:           "2025-12-31",
-					TimeRange:        "month",
-					Country:          "US",
-					ExactMatch:       true,
-					SearchDepth:      "advanced",
-					ForceFresh:       true,
-					IncludeContent:   true,
-					IncludeAnswer:    new(false),
-					ResponseFormat:   "full",
+					Query:          "full query",
+					Mode:           "news",
+					Intent:         "status",
+					Strategy:       "verify",
+					Provider:       "tavily",
+					Providers:      []string{"tavily", "exa"},
+					MaxResults:     7,
+					IncludeDomains: provider.StringList{"a.example"},
+					ExcludeDomains: provider.StringList{"b.example", "c.example"},
+					FromDate:       "2025-01-01",
+					ToDate:         "2025-12-31",
+					TimeRange:      "month",
+					Country:        "US",
+					ExactMatch:     true,
+					SearchDepth:    "advanced",
+					ForceFresh:     true,
+					IncludeContent: true,
+					IncludeAnswer:  new(false),
+					ResponseFormat: "full",
 				},
 			},
 			{
@@ -439,20 +433,14 @@ func TestSearchPost(t *testing.T) {
 				body: `{
 					"query":"array shapes",
 					"providers":["tavily"],
-					"sources":["web","x"],
 					"include_domains":["a.example"],
-					"exclude_domains":"b.example",
-					"allowed_x_handles":"@alice",
-					"excluded_x_handles":["@bob","@carol"]
+					"exclude_domains":"b.example"
 				}`,
 				want: search.Request{
-					Query:            "array shapes",
-					Providers:        []string{"tavily"},
-					Sources:          provider.StringList{"web", "x"},
-					IncludeDomains:   provider.StringList{"a.example"},
-					ExcludeDomains:   provider.StringList{"b.example"},
-					AllowedXHandles:  provider.StringList{"@alice"},
-					ExcludedXHandles: provider.StringList{"@bob", "@carol"},
+					Query:          "array shapes",
+					Providers:      []string{"tavily"},
+					IncludeDomains: provider.StringList{"a.example"},
+					ExcludeDomains: provider.StringList{"b.example"},
 				},
 			},
 			{
@@ -645,56 +633,50 @@ func TestSearchGet(t *testing.T) {
 			}),
 		})
 		values := url.Values{
-			"q":                  {"primary"},
-			"query":              {"ignored"},
-			"mode":               {"news"},
-			"intent":             {"status"},
-			"strategy":           {"verify"},
-			"provider":           {"tavily"},
-			"providers":          {" tavily ,,exa", "brave"},
-			"sources":            {"web,x"},
-			"include_domains":    {"a.example, b.example", "c.example"},
-			"exclude_domains":    {"d.example"},
-			"allowed_x_handles":  {"@alice,@bob"},
-			"excluded_x_handles": {"@carol"},
-			"from_date":          {"2025-01-01"},
-			"to_date":            {"2025-12-31"},
-			"time_range":         {"month"},
-			"country":            {"US"},
-			"exact_match":        {"true"},
-			"search_depth":       {"advanced"},
-			"force_fresh":        {"1"},
-			"include_content":    {"true"},
-			"include_answer":     {"false"},
-			"response_format":    {"full"},
-			"max_results":        {"7"},
+			"q":               {"primary"},
+			"query":           {"ignored"},
+			"mode":            {"news"},
+			"intent":          {"status"},
+			"strategy":        {"verify"},
+			"provider":        {"tavily"},
+			"providers":       {" tavily ,,exa", "parallel"},
+			"include_domains": {"a.example, b.example", "c.example"},
+			"exclude_domains": {"d.example"},
+			"from_date":       {"2025-01-01"},
+			"to_date":         {"2025-12-31"},
+			"time_range":      {"month"},
+			"country":         {"US"},
+			"exact_match":     {"true"},
+			"search_depth":    {"advanced"},
+			"force_fresh":     {"1"},
+			"include_content": {"true"},
+			"include_answer":  {"false"},
+			"response_format": {"full"},
+			"max_results":     {"7"},
 		}
 		rec := serve(t, srv, http.MethodGet, "/v1/search?"+values.Encode(), nil)
 		assertJSONResponse(t, rec, http.StatusOK)
 
 		want := search.Request{
-			Query:            "primary",
-			Mode:             "news",
-			Intent:           "status",
-			Strategy:         "verify",
-			Provider:         "tavily",
-			Providers:        []string{"tavily", "exa", "brave"},
-			Sources:          provider.StringList{"web", "x"},
-			MaxResults:       7,
-			IncludeDomains:   provider.StringList{"a.example", "b.example", "c.example"},
-			ExcludeDomains:   provider.StringList{"d.example"},
-			AllowedXHandles:  provider.StringList{"@alice", "@bob"},
-			ExcludedXHandles: provider.StringList{"@carol"},
-			FromDate:         "2025-01-01",
-			ToDate:           "2025-12-31",
-			TimeRange:        "month",
-			Country:          "US",
-			ExactMatch:       true,
-			SearchDepth:      "advanced",
-			ForceFresh:       true,
-			IncludeContent:   true,
-			IncludeAnswer:    new(false),
-			ResponseFormat:   "full",
+			Query:          "primary",
+			Mode:           "news",
+			Intent:         "status",
+			Strategy:       "verify",
+			Provider:       "tavily",
+			Providers:      []string{"tavily", "exa", "parallel"},
+			MaxResults:     7,
+			IncludeDomains: provider.StringList{"a.example", "b.example", "c.example"},
+			ExcludeDomains: provider.StringList{"d.example"},
+			FromDate:       "2025-01-01",
+			ToDate:         "2025-12-31",
+			TimeRange:      "month",
+			Country:        "US",
+			ExactMatch:     true,
+			SearchDepth:    "advanced",
+			ForceFresh:     true,
+			IncludeContent: true,
+			IncludeAnswer:  new(false),
+			ResponseFormat: "full",
 		}
 		if !reflect.DeepEqual(gotReq, want) {
 			t.Errorf("request = %+v, want %+v", gotReq, want)
@@ -771,10 +753,10 @@ func TestSearchErrorMapping(t *testing.T) {
 
 	allFailedErrors := []search.ProviderError{
 		{Provider: "tavily", Message: "tavily rate limited", Error: "HTTP 429", Code: provider.ErrorCodeRateLimited, Hint: "wait a minute", Retryable: true, RetryAfterSeconds: 45, StatusCode: 429},
-		{Provider: "brave", Message: "brave unavailable", Error: "HTTP 503", Code: provider.ErrorCodeUpstreamUnavailable, Hint: "retry later", Retryable: false, RetryAfterSeconds: 10, StatusCode: 503},
+		{Provider: "firecrawl", Message: "firecrawl unavailable", Error: "HTTP 503", Code: provider.ErrorCodeUpstreamUnavailable, Hint: "retry later", Retryable: false, RetryAfterSeconds: 10, StatusCode: 503},
 	}
 	wrappedFailedErrors := []search.ProviderError{
-		{Provider: "brave", Message: "brave unavailable", Error: "HTTP 503", Code: provider.ErrorCodeUpstreamUnavailable, Hint: "retry later", Retryable: false, StatusCode: 503},
+		{Provider: "firecrawl", Message: "firecrawl unavailable", Error: "HTTP 503", Code: provider.ErrorCodeUpstreamUnavailable, Hint: "retry later", Retryable: false, StatusCode: 503},
 	}
 	cases := []struct {
 		name             string
@@ -841,7 +823,7 @@ func TestSearchErrorMapping(t *testing.T) {
 			err:              wrappedTestError{prefix: "run", err: &search.AllFailedError{Errors: wrappedFailedErrors}},
 			wantStatus:       http.StatusBadGateway,
 			wantCode:         "provider_error",
-			messageSub:       "brave: HTTP 503",
+			messageSub:       "firecrawl: HTTP 503",
 			wantHint:         "call trellis_health to inspect provider status, retry with strategy=fast, or specify a provider",
 			wantRetryable:    false,
 			wantRetryAfter:   0,
@@ -1172,7 +1154,7 @@ func TestExtractErrorMapping(t *testing.T) {
 			wantStatus:    http.StatusBadRequest,
 			wantCode:      "invalid_request",
 			wantMessage:   "at least one url is required",
-			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify",
+			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, firecrawl, parallel, you, exa, epochal, tavily, jina, native",
 			wantRetryable: false,
 		},
 		{
@@ -1181,7 +1163,7 @@ func TestExtractErrorMapping(t *testing.T) {
 			wantStatus:    http.StatusBadRequest,
 			wantCode:      "invalid_request",
 			messageSub:    "invalid url",
-			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify",
+			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, firecrawl, parallel, you, exa, epochal, tavily, jina, native",
 			wantRetryable: false,
 		},
 		{
@@ -1190,7 +1172,7 @@ func TestExtractErrorMapping(t *testing.T) {
 			wantStatus:    http.StatusBadRequest,
 			wantCode:      "invalid_request",
 			messageSub:    `unknown extract provider "nope"`,
-			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, native, firecrawl, parallel, you, exa, epochal, tavily, perplexity, linkup, kagi, jina, nimble, brightdata, apify",
+			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, firecrawl, parallel, you, exa, epochal, tavily, jina, native",
 			wantRetryable: false,
 		},
 		{
@@ -1200,6 +1182,24 @@ func TestExtractErrorMapping(t *testing.T) {
 			wantCode:      "no_providers",
 			wantMessage:   extract.ErrNoProviders.Error(),
 			wantHint:      "configure an extraction provider key or ensure native extraction is available",
+			wantRetryable: true,
+		},
+		{
+			name:          "canceled",
+			err:           context.Canceled,
+			wantStatus:    http.StatusGatewayTimeout,
+			wantCode:      "canceled",
+			wantMessage:   "request canceled",
+			wantHint:      "retry the request if the result is still needed",
+			wantRetryable: true,
+		},
+		{
+			name:          "deadline_exceeded",
+			err:           fmt.Errorf("upstream: %w", context.DeadlineExceeded),
+			wantStatus:    http.StatusGatewayTimeout,
+			wantCode:      "timeout",
+			messageSub:    "context deadline exceeded",
+			wantHint:      "retry with fewer URLs or a longer TRELLIS_EXTRACT_TIMEOUT",
 			wantRetryable: true,
 		},
 		{
@@ -1433,15 +1433,12 @@ func TestResearchPost(t *testing.T) {
 				body: `{
 					"query":"research query",
 					"web_max_results":8,
-					"social_max_results":3,
 					"scrape_top_n":2,
 					"mode":"research",
 					"intent":"exploratory",
 					"strategy":"verify",
 					"include_domains":"a.example",
 					"exclude_domains":["b.example"],
-					"allowed_x_handles":["@alice"],
-					"excluded_x_handles":"@bob",
 					"from_date":"2025-01-01",
 					"to_date":"2025-02-01",
 					"cursor":"cursor-1",
@@ -1449,22 +1446,19 @@ func TestResearchPost(t *testing.T) {
 					"synthesize":true
 				}`,
 				want: research.Request{
-					Query:            "research query",
-					WebMaxResults:    8,
-					SocialMaxResults: 3,
-					ScrapeTopN:       2,
-					Mode:             "research",
-					Intent:           "exploratory",
-					Strategy:         "verify",
-					IncludeDomains:   provider.StringList{"a.example"},
-					ExcludeDomains:   provider.StringList{"b.example"},
-					AllowedXHandles:  provider.StringList{"@alice"},
-					ExcludedXHandles: provider.StringList{"@bob"},
-					FromDate:         "2025-01-01",
-					ToDate:           "2025-02-01",
-					Cursor:           "cursor-1",
-					PageSize:         3,
-					Synthesize:       true,
+					Query:          "research query",
+					WebMaxResults:  8,
+					ScrapeTopN:     2,
+					Mode:           "research",
+					Intent:         "exploratory",
+					Strategy:       "verify",
+					IncludeDomains: provider.StringList{"a.example"},
+					ExcludeDomains: provider.StringList{"b.example"},
+					FromDate:       "2025-01-01",
+					ToDate:         "2025-02-01",
+					Cursor:         "cursor-1",
+					PageSize:       3,
+					Synthesize:     true,
 				},
 			},
 			{
@@ -1472,16 +1466,12 @@ func TestResearchPost(t *testing.T) {
 				body: `{
 					"query":"research arrays",
 					"include_domains":["a.example","b.example"],
-					"exclude_domains":"c.example",
-					"allowed_x_handles":"@alice",
-					"excluded_x_handles":["@bob","@carol"]
+					"exclude_domains":"c.example"
 				}`,
 				want: research.Request{
-					Query:            "research arrays",
-					IncludeDomains:   provider.StringList{"a.example", "b.example"},
-					ExcludeDomains:   provider.StringList{"c.example"},
-					AllowedXHandles:  provider.StringList{"@alice"},
-					ExcludedXHandles: provider.StringList{"@bob", "@carol"},
+					Query:          "research arrays",
+					IncludeDomains: provider.StringList{"a.example", "b.example"},
+					ExcludeDomains: provider.StringList{"c.example"},
 				},
 			},
 			{
@@ -1563,32 +1553,56 @@ func testResearchResponse(query string) *research.Response {
 			Snippet:  "web snippet",
 			Provider: "tavily",
 		}},
-		SocialResults: []provider.SearchResult{{
-			Title:    "Social Result",
-			URL:      "https://x.com/user/status/1",
-			Provider: "xai",
-		}},
 		ScrapedPages: []research.ScrapedPage{{
-			URL:     "https://web.example/result",
-			Title:   "Web Result",
-			Content: "scraped page content",
-			Excerpt: "scraped...",
+			URL:       "https://web.example/result",
+			Title:     "Web Result",
+			Content:   "scraped page content",
+			Excerpt:   "scraped...",
+			Provider:  "firecrawl",
+			Truncated: true,
+			Warnings:  []string{"instruction_override"},
 		}},
 		Citations: []provider.Citation{{
 			Title: "Web Result",
 			URL:   "https://web.example/result",
 		}},
+		ProviderErrors: []search.ProviderError{{
+			Provider: "you",
+			Message:  "you rate limited",
+			Error:    "HTTP 429",
+			Code:     provider.ErrorCodeRateLimited,
+		}},
 		Evidence: &research.Evidence{
 			Summary:            "research summary",
-			ProvidersConsulted: []string{"tavily", "xai"},
+			ProvidersConsulted: []string{"tavily", "firecrawl"},
+			Partial:            true,
 		},
 		Pagination: &research.Pagination{
 			Page:     1,
 			PageSize: 2,
 			HasMore:  true,
+			Total:    7,
 			Cursor:   "cursor-1",
 		},
 		Answer: "research answer",
+	}
+}
+
+func TestResearchProviderUsedFallback(t *testing.T) {
+	t.Parallel()
+	resp := &research.Response{
+		WebResults: []provider.SearchResult{{Provider: "tavily"}},
+		ScrapedPages: []research.ScrapedPage{
+			{URL: "https://a.example/one", Provider: "native"},
+			{URL: "https://a.example/two", Provider: "firecrawl"},
+		},
+	}
+	if got := researchProviderUsed(resp); got != "tavily" {
+		t.Errorf("researchProviderUsed fallback = %q, want tavily (search providers only)", got)
+	}
+	resp.Evidence = &research.Evidence{ProvidersConsulted: []string{"exa", "jina"}}
+	if got := researchProviderUsed(resp); got != "exa+jina" {
+		t.Errorf("researchProviderUsed evidence = %q, want exa+jina", got)
 	}
 }
 
@@ -1604,44 +1618,38 @@ func TestResearchGet(t *testing.T) {
 			}),
 		})
 		values := url.Values{
-			"q":                  {"primary"},
-			"query":              {"ignored"},
-			"web_max_results":    {"8"},
-			"social_max_results": {"3"},
-			"scrape_top_n":       {"2"},
-			"mode":               {"research"},
-			"intent":             {"exploratory"},
-			"strategy":           {"verify"},
-			"include_domains":    {"a.example,b.example", "c.example"},
-			"exclude_domains":    {"d.example"},
-			"allowed_x_handles":  {"@alice,@bob"},
-			"excluded_x_handles": {"@carol"},
-			"from_date":          {"2025-01-01"},
-			"to_date":            {"2025-02-01"},
-			"cursor":             {"cursor-1"},
-			"page_size":          {"4"},
-			"synthesize":         {"true"},
+			"q":               {"primary"},
+			"query":           {"ignored"},
+			"web_max_results": {"8"},
+			"scrape_top_n":    {"2"},
+			"mode":            {"research"},
+			"intent":          {"exploratory"},
+			"strategy":        {"verify"},
+			"include_domains": {"a.example,b.example", "c.example"},
+			"exclude_domains": {"d.example"},
+			"from_date":       {"2025-01-01"},
+			"to_date":         {"2025-02-01"},
+			"cursor":          {"cursor-1"},
+			"page_size":       {"4"},
+			"synthesize":      {"true"},
 		}
 		rec := serve(t, srv, http.MethodGet, "/v1/research?"+values.Encode(), nil)
 		assertJSONResponse(t, rec, http.StatusOK)
 
 		want := research.Request{
-			Query:            "primary",
-			WebMaxResults:    8,
-			SocialMaxResults: 3,
-			ScrapeTopN:       2,
-			Mode:             "research",
-			Intent:           "exploratory",
-			Strategy:         "verify",
-			IncludeDomains:   provider.StringList{"a.example", "b.example", "c.example"},
-			ExcludeDomains:   provider.StringList{"d.example"},
-			AllowedXHandles:  provider.StringList{"@alice", "@bob"},
-			ExcludedXHandles: provider.StringList{"@carol"},
-			FromDate:         "2025-01-01",
-			ToDate:           "2025-02-01",
-			Cursor:           "cursor-1",
-			PageSize:         4,
-			Synthesize:       true,
+			Query:          "primary",
+			WebMaxResults:  8,
+			ScrapeTopN:     2,
+			Mode:           "research",
+			Intent:         "exploratory",
+			Strategy:       "verify",
+			IncludeDomains: provider.StringList{"a.example", "b.example", "c.example"},
+			ExcludeDomains: provider.StringList{"d.example"},
+			FromDate:       "2025-01-01",
+			ToDate:         "2025-02-01",
+			Cursor:         "cursor-1",
+			PageSize:       4,
+			Synthesize:     true,
 		}
 		if !reflect.DeepEqual(gotReq, want) {
 			t.Errorf("request = %+v, want %+v", gotReq, want)
@@ -1674,7 +1682,6 @@ func TestResearchGet(t *testing.T) {
 			wantMessage string
 		}{
 			{"web_max_results=abc", "web_max_results must be an integer"},
-			{"social_max_results=abc", "social_max_results must be an integer"},
 			{"scrape_top_n=abc", "scrape_top_n must be an integer"},
 			{"page_size=abc", "page_size must be an integer"},
 			{"synthesize=maybe", "synthesize must be a boolean"},
@@ -1739,11 +1746,56 @@ func TestResearchErrorMapping(t *testing.T) {
 		},
 		{
 			name:          "empty_query",
-			err:           errors.New("query must not be empty"),
+			err:           research.ErrEmptyQuery,
 			wantStatus:    http.StatusBadRequest,
 			wantCode:      "invalid_request",
 			messageSub:    "query must not be empty",
-			wantHint:      "fix the request fields; start a new research request when using synthesize=true",
+			wantHint:      "provide a non-empty query string",
+			wantRetryable: false,
+		},
+		{
+			name:          "wrapped_empty_query",
+			err:           wrappedTestError{prefix: "research", err: research.ErrEmptyQuery},
+			wantStatus:    http.StatusBadRequest,
+			wantCode:      "invalid_request",
+			messageSub:    "query must not be empty",
+			wantHint:      "provide a non-empty query string",
+			wantRetryable: false,
+		},
+		{
+			name:          "unsupported_mode_social",
+			err:           &research.ModeError{Mode: "social"},
+			wantStatus:    http.StatusBadRequest,
+			wantCode:      "invalid_request",
+			messageSub:    "social research is not available",
+			wantHint:      "use one of: auto, web, news, docs, research, github, pdf",
+			wantRetryable: false,
+		},
+		{
+			name:          "unsupported_mode_other",
+			err:           &research.ModeError{Mode: "bogus"},
+			wantStatus:    http.StatusBadRequest,
+			wantCode:      "invalid_request",
+			messageSub:    `unsupported research mode "bogus"`,
+			wantHint:      "use one of: auto, web, news, docs, research, github, pdf",
+			wantRetryable: false,
+		},
+		{
+			name:          "invalid_strategy",
+			err:           &research.StrategyError{Strategy: "bogus"},
+			wantStatus:    http.StatusBadRequest,
+			wantCode:      "invalid_request",
+			messageSub:    `invalid research strategy "bogus"`,
+			wantHint:      "use strategy=auto, fast, balanced, verify, or deep",
+			wantRetryable: false,
+		},
+		{
+			name:          "synthesize_with_cursor",
+			err:           research.ErrSynthesizeWithCursor,
+			wantStatus:    http.StatusBadRequest,
+			wantCode:      "invalid_request",
+			messageSub:    "cannot synthesize with cursor",
+			wantHint:      "start a new research request without a cursor or omit synthesize",
 			wantRetryable: false,
 		},
 		{
@@ -1765,15 +1817,6 @@ func TestResearchErrorMapping(t *testing.T) {
 			wantRetryable:    true,
 			wantRetryAfter:   5,
 			wantProviderErrs: researchAllFailed.Errors,
-		},
-		{
-			name:          "cannot_synthesize_with_cursor",
-			err:           errors.New("cannot synthesize with cursor"),
-			wantStatus:    http.StatusBadRequest,
-			wantCode:      "invalid_request",
-			messageSub:    "cannot synthesize with cursor",
-			wantHint:      "fix the request fields; start a new research request when using synthesize=true",
-			wantRetryable: false,
 		},
 		{
 			name:          "invalid_cursor",
@@ -1804,12 +1847,30 @@ func TestResearchErrorMapping(t *testing.T) {
 		},
 		{
 			name:          "synthesis_unavailable",
-			err:           fmt.Errorf("%w: configure xAI", research.ErrSynthesisUnavailable),
+			err:           fmt.Errorf("%w: research synthesis is not configured", research.ErrSynthesisUnavailable),
 			wantStatus:    http.StatusServiceUnavailable,
 			wantCode:      "synthesis_unavailable",
 			messageSub:    "research synthesis unavailable",
-			wantHint:      "configure NEWAPI_API_KEY (or TRELLIS_NEWAPI_API_KEY) / TRELLIS_XAI_API_KEY or set synthesize=false",
+			wantHint:      "research synthesis is not configured; set synthesize=false",
 			wantRetryable: true,
+		},
+		{
+			name:          "search_no_providers",
+			err:           fmt.Errorf("research search: %w", search.ErrNoProviders),
+			wantStatus:    http.StatusServiceUnavailable,
+			wantCode:      "no_providers",
+			messageSub:    "no search providers configured",
+			wantHint:      "configure at least one provider API key, then retry or call trellis_health",
+			wantRetryable: true,
+		},
+		{
+			name:          "search_unknown_provider",
+			err:           wrappedTestError{prefix: "research search", err: &search.UnknownProviderError{Name: "bogus"}},
+			wantStatus:    http.StatusBadRequest,
+			wantCode:      "invalid_request",
+			messageSub:    `unknown search provider "bogus"`,
+			wantHint:      "use one of the configured provider names (call trellis_health or GET /v1/health to see them)",
+			wantRetryable: false,
 		},
 	}
 
@@ -1953,6 +2014,34 @@ func TestGenericErrorEnvelopeFields(t *testing.T) {
 	}
 }
 
+func TestPanicAfterResponseStarted(t *testing.T) {
+	t.Parallel()
+	srv := New(Options{
+		Logger: discardLogger(),
+		MCPHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte("partial"))
+			panic("late panic")
+		}),
+	})
+	rec := serve(t, srv, http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	if rec.Code != http.StatusAccepted {
+		t.Errorf("status = %d, want 202", rec.Code)
+	}
+	if got := rec.Body.String(); got != "partial" {
+		t.Errorf("body = %q, want partial response untouched", got)
+	}
+}
+
+func TestCaptureWriterUnwrap(t *testing.T) {
+	t.Parallel()
+	base := httptest.NewRecorder()
+	cw := &captureWriter{w: base}
+	if got := cw.Unwrap(); got != base {
+		t.Errorf("Unwrap() = %v, want underlying writer", got)
+	}
+}
+
 func TestPanicRecovery(t *testing.T) {
 	t.Parallel()
 
@@ -2049,10 +2138,34 @@ func TestPanicRecovery(t *testing.T) {
 // --- encoder parity ---
 
 type parityRouteDebug struct {
-	Intent   *string `json:"intent,omitempty"`
-	Strategy *string `json:"strategy,omitempty"`
-	Reason   *string `json:"reason,omitempty"`
-	Fallback bool    `json:"fallback"`
+	Intent   string `json:"intent"`
+	Strategy string `json:"strategy"`
+	Reason   string `json:"reason"`
+	Fallback *bool  `json:"fallback,omitempty"`
+}
+
+type parityMapResult struct {
+	URL         string `json:"url"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+type parityMapResponse struct {
+	URL      string            `json:"url"`
+	Provider string            `json:"provider"`
+	Results  []parityMapResult `json:"results"`
+}
+
+func toParityMapResponse(resp *extract.MapResponse) parityMapResponse {
+	out := parityMapResponse{
+		URL:      resp.URL,
+		Provider: resp.Provider,
+		Results:  make([]parityMapResult, len(resp.Results)),
+	}
+	for i, r := range resp.Results {
+		out.Results[i] = parityMapResult{URL: r.URL, Title: r.Title, Description: r.Description}
+	}
+	return out
 }
 
 type paritySearchResult struct {
@@ -2112,21 +2225,31 @@ type paritySearchProviderError struct {
 	Error             string             `json:"error"`
 	Code              provider.ErrorCode `json:"code"`
 	Hint              string             `json:"hint,omitempty"`
+	Detail            string             `json:"detail,omitempty"`
 	Retryable         bool               `json:"retryable"`
 	RetryAfterSeconds *int               `json:"retry_after_seconds,omitempty"`
 	StatusCode        *int               `json:"status_code,omitempty"`
+	UpstreamCode      string             `json:"upstream_code,omitempty"`
+	RequestID         string             `json:"request_id,omitempty"`
+	Param             string             `json:"param,omitempty"`
+	DocsURL           string             `json:"docs_url,omitempty"`
 }
 
 func toParitySearchProviderErrors(errs []search.ProviderError) []paritySearchProviderError {
 	out := make([]paritySearchProviderError, len(errs))
 	for i, e := range errs {
 		out[i] = paritySearchProviderError{
-			Provider:  e.Provider,
-			Message:   e.Message,
-			Error:     e.Error,
-			Code:      e.Code,
-			Hint:      e.Hint,
-			Retryable: e.Retryable,
+			Provider:     e.Provider,
+			Message:      e.Message,
+			Error:        e.Error,
+			Code:         e.Code,
+			Hint:         e.Hint,
+			Detail:       e.Detail,
+			Retryable:    e.Retryable,
+			UpstreamCode: e.UpstreamCode,
+			RequestID:    e.RequestID,
+			Param:        e.Param,
+			DocsURL:      e.DocsURL,
 		}
 		if e.RetryAfterSeconds != 0 {
 			out[i].RetryAfterSeconds = new(e.RetryAfterSeconds)
@@ -2168,17 +2291,14 @@ func toParitySearchResponse(resp *search.Response) paritySearchResponse {
 		out.ProviderErrors = toParitySearchProviderErrors(resp.ProviderErrors)
 	}
 	if resp.RouteDebug != nil {
-		rd := &parityRouteDebug{Fallback: resp.RouteDebug.Fallback}
-		if resp.RouteDebug.Intent != "" {
-			rd.Intent = new(resp.RouteDebug.Intent)
+		out.RouteDebug = &parityRouteDebug{
+			Intent:   resp.RouteDebug.Intent,
+			Strategy: resp.RouteDebug.Strategy,
+			Reason:   resp.RouteDebug.Reason,
 		}
-		if resp.RouteDebug.Strategy != "" {
-			rd.Strategy = new(resp.RouteDebug.Strategy)
+		if resp.RouteDebug.Fallback {
+			out.RouteDebug.Fallback = new(true)
 		}
-		if resp.RouteDebug.Reason != "" {
-			rd.Reason = new(resp.RouteDebug.Reason)
-		}
-		out.RouteDebug = rd
 	}
 	return out
 }
@@ -2342,6 +2462,9 @@ type parityScrapedPage struct {
 	Title             string             `json:"title,omitempty"`
 	Content           string             `json:"content,omitempty"`
 	Excerpt           string             `json:"excerpt,omitempty"`
+	Provider          string             `json:"provider,omitempty"`
+	Truncated         *bool              `json:"truncated,omitempty"`
+	Warnings          []string           `json:"warnings,omitempty"`
 	Error             string             `json:"error,omitempty"`
 	ErrorCode         provider.ErrorCode `json:"error_code,omitempty"`
 	ErrorHint         string             `json:"error_hint,omitempty"`
@@ -2352,24 +2475,26 @@ type parityScrapedPage struct {
 type parityEvidence struct {
 	Summary            string   `json:"summary,omitempty"`
 	ProvidersConsulted []string `json:"providers_consulted,omitempty"`
+	Partial            *bool    `json:"partial,omitempty"`
 }
 
 type parityPagination struct {
 	Page     int     `json:"page"`
 	PageSize int     `json:"page_size"`
 	HasMore  bool    `json:"has_more"`
+	Total    *int    `json:"total,omitempty"`
 	Cursor   *string `json:"cursor,omitempty"`
 }
 
 type parityResearchResponse struct {
-	Query         string               `json:"query"`
-	WebResults    []paritySearchResult `json:"web_results"`
-	SocialResults []paritySearchResult `json:"social_results,omitempty"`
-	ScrapedPages  []parityScrapedPage  `json:"scraped_pages,omitempty"`
-	Citations     []parityCitation     `json:"citations,omitempty"`
-	Evidence      *parityEvidence      `json:"evidence,omitzero"`
-	Pagination    *parityPagination    `json:"pagination,omitempty"`
-	Answer        string               `json:"answer,omitempty"`
+	Query          string                      `json:"query"`
+	WebResults     []paritySearchResult        `json:"web_results"`
+	ScrapedPages   []parityScrapedPage         `json:"scraped_pages,omitempty"`
+	Citations      []parityCitation            `json:"citations,omitempty"`
+	ProviderErrors []paritySearchProviderError `json:"provider_errors,omitempty"`
+	Evidence       *parityEvidence             `json:"evidence,omitzero"`
+	Pagination     *parityPagination           `json:"pagination,omitempty"`
+	Answer         string                      `json:"answer,omitempty"`
 }
 
 func toParityResearchResponse(resp *research.Response) parityResearchResponse {
@@ -2380,12 +2505,6 @@ func toParityResearchResponse(resp *research.Response) parityResearchResponse {
 	for i, r := range resp.WebResults {
 		out.WebResults[i] = toParitySearchResult(r)
 	}
-	if len(resp.SocialResults) > 0 {
-		out.SocialResults = make([]paritySearchResult, len(resp.SocialResults))
-		for i, r := range resp.SocialResults {
-			out.SocialResults[i] = toParitySearchResult(r)
-		}
-	}
 	if len(resp.ScrapedPages) > 0 {
 		out.ScrapedPages = make([]parityScrapedPage, len(resp.ScrapedPages))
 		for i, page := range resp.ScrapedPages {
@@ -2394,9 +2513,16 @@ func toParityResearchResponse(resp *research.Response) parityResearchResponse {
 				Title:     page.Title,
 				Content:   page.Content,
 				Excerpt:   page.Excerpt,
+				Provider:  page.Provider,
 				Error:     page.Error,
 				ErrorCode: page.ErrorCode,
 				ErrorHint: page.ErrorHint,
+			}
+			if page.Truncated {
+				out.ScrapedPages[i].Truncated = new(true)
+			}
+			if len(page.Warnings) > 0 {
+				out.ScrapedPages[i].Warnings = append([]string(nil), page.Warnings...)
 			}
 			if page.Retryable {
 				out.ScrapedPages[i].Retryable = new(true)
@@ -2412,10 +2538,16 @@ func toParityResearchResponse(resp *research.Response) parityResearchResponse {
 			out.Citations[i] = toParityCitation(c)
 		}
 	}
+	if len(resp.ProviderErrors) > 0 {
+		out.ProviderErrors = toParitySearchProviderErrors(resp.ProviderErrors)
+	}
 	if resp.Evidence != nil {
 		ev := &parityEvidence{Summary: resp.Evidence.Summary}
 		if len(resp.Evidence.ProvidersConsulted) > 0 {
 			ev.ProvidersConsulted = append([]string(nil), resp.Evidence.ProvidersConsulted...)
+		}
+		if resp.Evidence.Partial {
+			ev.Partial = new(true)
 		}
 		out.Evidence = ev
 	}
@@ -2424,6 +2556,9 @@ func toParityResearchResponse(resp *research.Response) parityResearchResponse {
 			Page:     resp.Pagination.Page,
 			PageSize: resp.Pagination.PageSize,
 			HasMore:  resp.Pagination.HasMore,
+		}
+		if resp.Pagination.Total > 0 {
+			pg.Total = new(resp.Pagination.Total)
 		}
 		if resp.Pagination.Cursor != "" {
 			pg.Cursor = new(resp.Pagination.Cursor)
@@ -2452,7 +2587,6 @@ type parityRouteExplanation struct {
 	Strategy       string                      `json:"strategy"`
 	Provider       string                      `json:"provider"`
 	Reason         string                      `json:"reason"`
-	Sources        []string                    `json:"sources,omitempty"`
 	IncludeContent bool                        `json:"include_content"`
 	BlendProviders []string                    `json:"blend_providers,omitempty"`
 	FallbackChain  []string                    `json:"fallback_chain,omitempty"`
@@ -2468,9 +2602,6 @@ func toParityRouteExplanation(explanation *search.RouteExplanation) parityRouteE
 		Reason:         explanation.Reason,
 		IncludeContent: explanation.IncludeContent,
 		Providers:      make([]parityProviderExplanation, len(explanation.Providers)),
-	}
-	if len(explanation.Sources) > 0 {
-		out.Sources = append([]string(nil), explanation.Sources...)
 	}
 	if len(explanation.BlendProviders) > 0 {
 		out.BlendProviders = append([]string(nil), explanation.BlendProviders...)
@@ -2563,6 +2694,7 @@ type parityAPIError struct {
 	DocsURL           string `json:"docs_url,omitempty"`
 	UpstreamCode      string `json:"upstream_code,omitempty"`
 	ProviderErrors    any    `json:"provider_errors,omitempty"`
+	Attempts          any    `json:"attempts,omitempty"`
 }
 
 func toParityAPIError(e apiErrorEnvelope) parityAPIError {
@@ -2590,7 +2722,7 @@ func toParityAPIError(e apiErrorEnvelope) parityAPIError {
 	if len(e.ProviderErrors) > 0 {
 		out.ProviderErrors = toParitySearchProviderErrors(e.ProviderErrors)
 	} else if len(e.Attempts) > 0 {
-		out.ProviderErrors = toParityExtractAttempts(e.Attempts)
+		out.Attempts = toParityExtractAttempts(e.Attempts)
 	}
 	return out
 }
@@ -2603,6 +2735,35 @@ func assertEncoderParity(t *testing.T, got []byte, want any) {
 	}
 	assertNoRawControlChars(t, got)
 	assertSemanticEqualJSON(t, got, wantJSON)
+}
+
+func TestAppendFloatNonFinite(t *testing.T) {
+	t.Parallel()
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if got := string(appendFloat(nil, v)); got != "null" {
+			t.Errorf("appendFloat(%v) = %q, want null", v, got)
+		}
+	}
+	if got := string(appendFloat(nil, 1.25)); got != "1.25" {
+		t.Errorf("appendFloat(1.25) = %q, want 1.25", got)
+	}
+}
+
+func TestTelemetryRateLimitedIndependentOfRetryAfter(t *testing.T) {
+	t.Parallel()
+	ev := &telemetry.Event{}
+	ctx := withTelemetryEvent(context.Background(), ev)
+	recordTelemetryAPIError(ctx, "rate_limited", http.StatusBadRequest, 0, 0, false)
+	if !ev.RateLimited {
+		t.Error("rate_limited code without retry_after must set RateLimited")
+	}
+
+	ev = &telemetry.Event{}
+	ctx = withTelemetryEvent(context.Background(), ev)
+	recordTelemetryAPIError(ctx, "other", http.StatusTooManyRequests, 0, 0, false)
+	if !ev.RateLimited {
+		t.Error("429 status without retry_after must set RateLimited")
+	}
 }
 
 func TestEncoderParity(t *testing.T) {
@@ -2685,8 +2846,8 @@ func TestEncoderParity(t *testing.T) {
 					},
 					ProviderErrors: []search.ProviderError{
 						{
-							Provider:          "brave",
-							Message:           "Brave is temporarily unavailable",
+							Provider:          "firecrawl",
+							Message:           "Firecrawl is temporarily unavailable",
 							Error:             "HTTP 500",
 							Code:              provider.ErrorCodeUpstreamUnavailable,
 							Hint:              "retry in a moment",
@@ -2747,6 +2908,35 @@ func TestEncoderParity(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				got := appendSearchResponse(nil, tc.resp)
 				assertEncoderParity(t, got, toParitySearchResponse(tc.resp))
+			})
+		}
+	})
+
+	t.Run("map_response", func(t *testing.T) {
+		cases := []struct {
+			name string
+			resp *extract.MapResponse
+		}{
+			{
+				name: "empty_results",
+				resp: &extract.MapResponse{URL: "https://example.com", Provider: "firecrawl", Results: []provider.MapResult{}},
+			},
+			{
+				name: "omits_empty_optional_fields",
+				resp: &extract.MapResponse{
+					URL:      "https://example.com",
+					Provider: "tavily",
+					Results: []provider.MapResult{
+						{URL: "https://example.com/plain"},
+						{URL: "https://example.com/full", Title: "Title", Description: special},
+					},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := appendMapResponse(nil, tc.resp)
+				assertEncoderParity(t, got, toParityMapResponse(tc.resp))
 			})
 		}
 	})
@@ -2900,6 +3090,14 @@ func TestEncoderParity(t *testing.T) {
 				},
 			},
 			{
+				name: "evidence_partial_only",
+				resp: &research.Response{
+					Query:      "partial evidence",
+					WebResults: []provider.SearchResult{},
+					Evidence:   &research.Evidence{Partial: true},
+				},
+			},
+			{
 				name: "pagination_with_cursor",
 				resp: &research.Response{
 					Query:      "paged",
@@ -2934,15 +3132,19 @@ func TestEncoderParity(t *testing.T) {
 						Snippet:  special,
 						Provider: "tavily",
 					}},
-					SocialResults: []provider.SearchResult{{
-						Title:    special,
-						URL:      "https://x.com/u/status/1",
-						Provider: "xai",
-					}},
 					ScrapedPages: []research.ScrapedPage{
-						{URL: "https://example.com/web", Title: special, Content: special, Excerpt: special},
+						{
+							URL:       "https://example.com/web",
+							Title:     special,
+							Content:   special,
+							Excerpt:   special,
+							Provider:  special,
+							Truncated: true,
+							Warnings:  []string{special, "warn"},
+						},
 						{
 							URL:               "https://example.com/error",
+							Provider:          "native",
 							Error:             special,
 							ErrorCode:         provider.ErrorCodeUpstreamUnavailable,
 							ErrorHint:         special,
@@ -2951,11 +3153,27 @@ func TestEncoderParity(t *testing.T) {
 						},
 					},
 					Citations: []provider.Citation{{Title: special, URL: "https://example.com/web", Snippet: special, Content: special, Score: 0.5}},
+					ProviderErrors: []search.ProviderError{{
+						Provider:          special,
+						Message:           special,
+						Error:             special,
+						Code:              provider.ErrorCodeRateLimited,
+						Hint:              special,
+						Detail:            special,
+						Retryable:         true,
+						RetryAfterSeconds: 4,
+						StatusCode:        429,
+						UpstreamCode:      special,
+						RequestID:         special,
+						Param:             special,
+						DocsURL:           special,
+					}},
 					Evidence: &research.Evidence{
 						Summary:            special,
-						ProvidersConsulted: []string{special, "xai"},
+						ProvidersConsulted: []string{special, "firecrawl"},
+						Partial:            true,
 					},
-					Pagination: &research.Pagination{Page: 2, PageSize: 3, HasMore: true, Cursor: special},
+					Pagination: &research.Pagination{Page: 2, PageSize: 3, HasMore: true, Total: 9, Cursor: special},
 					Answer:     special,
 				},
 			},
@@ -2991,7 +3209,6 @@ func TestEncoderParity(t *testing.T) {
 					Strategy:       "verify",
 					Provider:       "blended(tavily+firecrawl)",
 					Reason:         "Verify tavily+firecrawl — corroboration counts attached",
-					Sources:        []string{"web", "x"},
 					IncludeContent: true,
 					BlendProviders: []string{"tavily", "firecrawl"},
 					FallbackChain:  []string{"tavily", "exa", "firecrawl"},
@@ -3009,7 +3226,6 @@ func TestEncoderParity(t *testing.T) {
 					Strategy:       special,
 					Provider:       special,
 					Reason:         special,
-					Sources:        []string{special, ""},
 					IncludeContent: false,
 					BlendProviders: []string{special},
 					FallbackChain:  []string{special},
@@ -3539,7 +3755,6 @@ func testRouteExplanation() *search.RouteExplanation {
 		Strategy:       "verify",
 		Provider:       "blended(tavily+firecrawl)",
 		Reason:         "Verify tavily+firecrawl — corroboration counts attached",
-		Sources:        []string{"web", "x"},
 		IncludeContent: true,
 		BlendProviders: []string{"tavily", "firecrawl"},
 		FallbackChain:  []string{"tavily", "exa", "firecrawl"},
@@ -3561,37 +3776,33 @@ func TestRouteEndpoint(t *testing.T) {
 			return explanation, nil
 		})})
 		values := url.Values{
-			"q":                 {"route query"},
-			"mode":              {"news"},
-			"intent":            {"status"},
-			"strategy":          {"verify"},
-			"provider":          {"tavily"},
-			"providers":         {"tavily,exa"},
-			"sources":           {"web,x"},
-			"max_results":       {"7"},
-			"search_depth":      {"advanced"},
-			"include_content":   {"true"},
-			"include_domains":   {"a.example"},
-			"exclude_domains":   {"b.example"},
-			"allowed_x_handles": {"@alice"},
+			"q":               {"route query"},
+			"mode":            {"news"},
+			"intent":          {"status"},
+			"strategy":        {"verify"},
+			"provider":        {"tavily"},
+			"providers":       {"tavily,exa"},
+			"max_results":     {"7"},
+			"search_depth":    {"advanced"},
+			"include_content": {"true"},
+			"include_domains": {"a.example"},
+			"exclude_domains": {"b.example"},
 		}
 		rec := serve(t, srv, http.MethodGet, "/v1/route?"+values.Encode(), nil)
 		assertJSONResponse(t, rec, http.StatusOK)
 
 		want := search.Request{
-			Query:           "route query",
-			Mode:            "news",
-			Intent:          "status",
-			Strategy:        "verify",
-			Provider:        "tavily",
-			Providers:       []string{"tavily", "exa"},
-			Sources:         provider.StringList{"web", "x"},
-			MaxResults:      7,
-			SearchDepth:     "advanced",
-			IncludeContent:  true,
-			IncludeDomains:  provider.StringList{"a.example"},
-			ExcludeDomains:  provider.StringList{"b.example"},
-			AllowedXHandles: provider.StringList{"@alice"},
+			Query:          "route query",
+			Mode:           "news",
+			Intent:         "status",
+			Strategy:       "verify",
+			Provider:       "tavily",
+			Providers:      []string{"tavily", "exa"},
+			MaxResults:     7,
+			SearchDepth:    "advanced",
+			IncludeContent: true,
+			IncludeDomains: provider.StringList{"a.example"},
+			ExcludeDomains: provider.StringList{"b.example"},
 		}
 		if !reflect.DeepEqual(gotReq, want) {
 			t.Errorf("explain request = %+v, want %+v", gotReq, want)
@@ -3849,7 +4060,7 @@ func TestTelemetryEvents(t *testing.T) {
 			t.Fatalf("CreateToken: %v", err)
 		}
 		guard := tokenauth.NewGuard(st, true, 0, 0)
-		costs := map[string]float64{"tavily": 0.1, "firecrawl": 0.25, "xai": 0.2}
+		costs := map[string]float64{"tavily": 0.1, "firecrawl": 0.25, "exa": 0.2}
 		srv := New(Options{
 			Auth:      guard,
 			Telemetry: logger,
@@ -3875,7 +4086,7 @@ func TestTelemetryEvents(t *testing.T) {
 				return &research.Response{
 					Query:      req.Query,
 					WebResults: []provider.SearchResult{},
-					Evidence:   &research.Evidence{ProvidersConsulted: []string{"tavily", "xai"}},
+					Evidence:   &research.Evidence{ProvidersConsulted: []string{"tavily", "exa"}},
 				}, nil
 			}),
 			RouteExplainer: routeExplainerFunc(func(_ context.Context, req search.Request) (*search.RouteExplanation, error) {
@@ -3928,7 +4139,7 @@ func TestTelemetryEvents(t *testing.T) {
 				bytes: extractRec.Body.Len(), cost: 0.25,
 			},
 			"req-research": {
-				method: http.MethodPost, path: "/v1/research", providerUsed: "tavily+xai",
+				method: http.MethodPost, path: "/v1/research", providerUsed: "tavily+exa",
 				bytes: researchRec.Body.Len(), cost: 0.3,
 			},
 			"req-route": {
@@ -4259,6 +4470,7 @@ func TestMapEndpoint(t *testing.T) {
 			UpstreamCode      string               `json:"upstream_code"`
 			Param             string               `json:"param"`
 			DocsURL           string               `json:"docs_url"`
+			Attempts          []provider.ErrorInfo `json:"attempts"`
 			ProviderErrors    []provider.ErrorInfo `json:"provider_errors"`
 		}
 		decodeBody(t, rec.Body.Bytes(), &env)
@@ -4272,10 +4484,16 @@ func TestMapEndpoint(t *testing.T) {
 		if env.RequestID != "map-req-1" || rec.Header().Get("X-Request-ID") != env.RequestID {
 			t.Errorf("request_id = %q, header = %q, want map-req-1", env.RequestID, rec.Header().Get("X-Request-ID"))
 		}
-		if len(env.ProviderErrors) != 1 {
-			t.Fatalf("provider_errors = %+v, want 1 attempt", env.ProviderErrors)
+		if len(env.ProviderErrors) != 0 {
+			t.Errorf("map error provider_errors = %+v, want omitted in favor of attempts", env.ProviderErrors)
 		}
-		attempt := env.ProviderErrors[0]
+		if strings.Contains(rec.Body.String(), `"provider_errors"`) {
+			t.Errorf("map error JSON unexpectedly includes provider_errors: %s", rec.Body.Bytes())
+		}
+		if len(env.Attempts) != 1 {
+			t.Fatalf("map error attempts = %+v, want 1 attempt", env.Attempts)
+		}
+		attempt := env.Attempts[0]
 		if attempt.Provider != "firecrawl" || attempt.UpstreamCode != "RATE_LIMIT" || attempt.RequestID != "upstream-1" ||
 			attempt.Param != "url" || attempt.DocsURL != "https://docs.example/errors#rate_limited" ||
 			attempt.RetryAfterSeconds != 9 || attempt.StatusCode != 429 || !attempt.Retryable {

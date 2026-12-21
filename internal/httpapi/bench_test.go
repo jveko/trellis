@@ -34,7 +34,7 @@ func benchmarkSearchPayload() *search.Response {
 			Reason:   "Blended tavily+firecrawl",
 		},
 		ProviderErrors: []search.ProviderError{
-			{Provider: "brave", Error: "HTTP 503: upstream temporarily unavailable"},
+			{Provider: "firecrawl", Error: "HTTP 503: upstream temporarily unavailable"},
 		},
 	}
 	for i := range resp.Results {

@@ -212,9 +212,9 @@ var (
 )
 
 // EstimateCost estimates the USD cost of a provider_used value. It understands
-// single provider names, blended(a+b), verify(a+b+c), max(a+b+...), hybrid
-// (tavily+xai), and plus-joined names such as native+firecrawl. Unknown or
-// empty values return zero.
+// single provider names, blended(a+b), verify(a+b+c), max(a+b+...), and
+// plus-joined names such as native+firecrawl. Unknown or empty values return
+// zero.
 func EstimateCost(providerUsed string, costs map[string]float64) float64 {
 	s := strings.ToLower(strings.TrimSpace(providerUsed))
 	if s == "" || len(costs) == 0 {
@@ -238,11 +238,6 @@ func EstimateCost(providerUsed string, costs map[string]float64) float64 {
 		names = append(names, name)
 	}
 	for _, field := range fields {
-		if field == "hybrid" {
-			add("tavily")
-			add("xai")
-			continue
-		}
 		add(field)
 	}
 	var total float64

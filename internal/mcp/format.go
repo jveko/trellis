@@ -55,7 +55,7 @@ func formatSearchMarkdown(resp *search.Response, responseFormat string) string {
 	if resp.RouteDebug != nil {
 		intent, strategy, reason = resp.RouteDebug.Intent, resp.RouteDebug.Strategy, resp.RouteDebug.Reason
 	}
-	fmt.Fprintf(&b, "**Intent:** %s | **Strategy:** %s | **Provider:** %s | **Results:** %d\n", intent, strategy, resp.ProviderUsed, len(resp.Results))
+	fmt.Fprintf(&b, "**Intent:** %s | **Strategy:** %s | **Provider:** %s | **Results:** %d\n", intent, strategy, escapeUntrustedDelimiters(resp.ProviderUsed), len(resp.Results))
 	if reason != "" {
 		b.WriteString("*")
 		b.WriteString(reason)
@@ -133,16 +133,19 @@ func formatExtractMarkdown(resp *extract.Response) string {
 			block.Write(r.JSON)
 			block.WriteString("\n")
 		}
-		writeUntrustedWebContent(&b, block.String())
 		if len(r.Warnings) > 0 {
-			fmt.Fprintf(&b, "**Warnings:** %s\n", strings.Join(r.Warnings, "; "))
+			fmt.Fprintf(&block, "\n**Warnings:** %s\n", strings.Join(r.Warnings, "; "))
 		}
+		writeUntrustedWebContent(&b, block.String())
 		if r.Truncated {
 			b.WriteString("*[content truncated]*\n")
 		}
 	}
 	if len(resp.Errors) > 0 {
 		if len(resp.Results) > 0 {
+			b.WriteString("\n")
+		} else {
+			b.WriteString(untrustedWebNotice)
 			b.WriteString("\n")
 		}
 		b.WriteString("**Errors:**\n")
@@ -197,8 +200,9 @@ func formatResearchMarkdown(resp *research.Response) string {
 		fmt.Fprintf(&b, "[More scraped pages available. Call research with cursor=%q to see the next page.]\n", resp.Pagination.Cursor)
 	}
 	const maxChars = 15000
-	if runeLen := len([]rune(b.String())); runeLen > maxChars {
-		truncated := truncateRunes(b.String(), maxChars)
+	out := b.String()
+	if runeLen := len([]rune(out)); runeLen > maxChars {
+		truncated := truncateRunes(out, maxChars)
 		open := strings.Count(truncated, "<untrusted_web_content>")
 		closed := strings.Count(truncated, "</untrusted_web_content>")
 		for i := closed; i < open; i++ {
@@ -206,7 +210,7 @@ func formatResearchMarkdown(resp *research.Response) string {
 		}
 		return truncated + "\n\n[Output truncated...]"
 	}
-	return b.String()
+	return out
 }
 
 func formatResearchPageOne(b *strings.Builder, resp *research.Response) {
@@ -217,34 +221,37 @@ func formatResearchPageOne(b *strings.Builder, resp *research.Response) {
 		fmt.Fprintf(b, "**Synthesis:** %s\n", escapeUntrustedDelimiters(resp.Answer))
 	}
 	fmt.Fprintf(b, "**Web sources:** %d results\n", len(resp.WebResults))
-	for i := 0; i < len(resp.WebResults) && i < 5; i++ {
-		r := &resp.WebResults[i]
-		fmt.Fprintf(b, "%d. [%s](%s)\n", i+1, escapeUntrustedDelimiters(r.Title), escapeUntrustedDelimiters(r.URL))
-	}
-	if len(resp.SocialResults) > 0 {
-		fmt.Fprintf(b, "**Social sources:** %d results\n", len(resp.SocialResults))
-		for i := 0; i < len(resp.SocialResults) && i < 3; i++ {
-			r := &resp.SocialResults[i]
-			fmt.Fprintf(b, "%d. [%s](%s)\n", i+1, escapeUntrustedDelimiters(r.Title), escapeUntrustedDelimiters(r.URL))
+	if len(resp.WebResults) > 0 {
+		var block strings.Builder
+		for i := 0; i < len(resp.WebResults) && i < 5; i++ {
+			r := &resp.WebResults[i]
+			fmt.Fprintf(&block, "%d. [%s](%s)\n", i+1, escapeUntrustedDelimiters(r.Title), escapeUntrustedDelimiters(r.URL))
 		}
+		writeUntrustedWebContent(b, block.String())
 	}
 	if resp.Evidence != nil && len(resp.Evidence.ProvidersConsulted) > 0 {
-		fmt.Fprintf(b, "**Providers consulted:** %s\n", strings.Join(resp.Evidence.ProvidersConsulted, ", "))
+		fmt.Fprintf(b, "**Providers consulted:** %s\n", escapeUntrustedDelimiters(strings.Join(resp.Evidence.ProvidersConsulted, ", ")))
 	}
-	fmt.Fprintf(b, "**Scraped pages:** %d\n", len(resp.ScrapedPages))
+	if resp.Evidence != nil && resp.Evidence.Partial {
+		b.WriteString("**Evidence:** partial\n")
+	}
+	writeScrapedPagesSummary(b, resp)
 	for i := range resp.ScrapedPages {
 		writeScrapedPage(b, &resp.ScrapedPages[i])
 	}
 	if len(resp.Citations) > 0 {
 		fmt.Fprintf(b, "**Citations:** %d\n", len(resp.Citations))
+		var block strings.Builder
 		for i := 0; i < len(resp.Citations) && i < 20; i++ {
 			c := &resp.Citations[i]
-			fmt.Fprintf(b, "- [%s](%s)\n", escapeUntrustedDelimiters(c.Title), escapeUntrustedDelimiters(c.URL))
+			fmt.Fprintf(&block, "- [%s](%s)\n", escapeUntrustedDelimiters(c.Title), escapeUntrustedDelimiters(c.URL))
 		}
+		writeUntrustedWebContent(b, block.String())
 	}
 	if resp.Evidence != nil && resp.Evidence.Summary != "" {
 		fmt.Fprintf(b, "**Note:** %s\n", escapeUntrustedDelimiters(resp.Evidence.Summary))
 	}
+	writeResearchProviderErrors(b, resp.ProviderErrors)
 }
 
 func formatResearchContinuation(b *strings.Builder, resp *research.Response) {
@@ -255,15 +262,46 @@ func formatResearchContinuation(b *strings.Builder, resp *research.Response) {
 		fmt.Fprintf(b, "**Synthesis:** %s\n", escapeUntrustedDelimiters(resp.Answer))
 	}
 	if resp.Evidence != nil && len(resp.Evidence.ProvidersConsulted) > 0 {
-		fmt.Fprintf(b, "**Providers consulted:** %s\n", strings.Join(resp.Evidence.ProvidersConsulted, ", "))
+		fmt.Fprintf(b, "**Providers consulted:** %s\n", escapeUntrustedDelimiters(strings.Join(resp.Evidence.ProvidersConsulted, ", ")))
+	}
+	if resp.Evidence != nil && resp.Evidence.Partial {
+		b.WriteString("**Evidence:** partial\n")
 	}
 	if len(resp.ScrapedPages) == 0 {
 		b.WriteString("No more scraped pages available.\n")
+		writeResearchProviderErrors(b, resp.ProviderErrors)
+		return
+	}
+	writeScrapedPagesSummary(b, resp)
+	for i := range resp.ScrapedPages {
+		writeScrapedPage(b, &resp.ScrapedPages[i])
+	}
+	writeResearchProviderErrors(b, resp.ProviderErrors)
+}
+
+func writeScrapedPagesSummary(b *strings.Builder, resp *research.Response) {
+	total := len(resp.ScrapedPages)
+	if resp.Pagination != nil && resp.Pagination.Total > total {
+		total = resp.Pagination.Total
+	}
+	if total > len(resp.ScrapedPages) {
+		fmt.Fprintf(b, "**Scraped pages:** %d of %d\n", len(resp.ScrapedPages), total)
 		return
 	}
 	fmt.Fprintf(b, "**Scraped pages:** %d\n", len(resp.ScrapedPages))
-	for i := range resp.ScrapedPages {
-		writeScrapedPage(b, &resp.ScrapedPages[i])
+}
+
+func writeResearchProviderErrors(b *strings.Builder, errs []search.ProviderError) {
+	if len(errs) == 0 {
+		return
+	}
+	b.WriteString("\n**Provider errors:**\n")
+	for _, pe := range errs {
+		code := ""
+		if pe.Code != "" {
+			code = " [" + string(pe.Code) + "]"
+		}
+		fmt.Fprintf(b, "- %s%s: %s\n", escapeUntrustedDelimiters(pe.Provider), escapeUntrustedDelimiters(code), escapeUntrustedDelimiters(pe.Error))
 	}
 }
 
@@ -275,6 +313,9 @@ func writeScrapedPage(b *strings.Builder, page *research.ScrapedPage) {
 	var block strings.Builder
 	fmt.Fprintf(&block, "### %s\n", title)
 	fmt.Fprintf(&block, "[%s](%s)\n", page.URL, page.URL)
+	if page.Provider != "" {
+		fmt.Fprintf(&block, "*Provider:* %s\n", page.Provider)
+	}
 	switch {
 	case page.Error != "":
 		if page.ErrorCode != "" {
@@ -287,8 +328,20 @@ func writeScrapedPage(b *strings.Builder, page *research.ScrapedPage) {
 		}
 	case page.Content != "":
 		block.WriteString(truncateRunes(page.Content, 500))
+		if !strings.HasSuffix(block.String(), "\n") {
+			block.WriteString("\n")
+		}
 	case page.Excerpt != "":
 		block.WriteString(page.Excerpt)
+		if !strings.HasSuffix(block.String(), "\n") {
+			block.WriteString("\n")
+		}
+	}
+	if page.Truncated {
+		block.WriteString("*[content truncated]*\n")
+	}
+	if len(page.Warnings) > 0 {
+		fmt.Fprintf(&block, "*Warnings:* %s\n", strings.Join(page.Warnings, "; "))
 	}
 	writeUntrustedWebContent(b, block.String())
 }
