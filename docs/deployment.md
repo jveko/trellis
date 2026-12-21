@@ -6,7 +6,7 @@ Trellis deploys as a **single self-contained container**. This guide covers the 
 
 - **One static binary** at `/usr/local/bin/trellis`, built with `CGO_ENABLED=0` and running on `gcr.io/distroless/static-debian12:nonroot` (non-root uid/gid `65532`, CA certificates, timezone data, no shell, no package manager, no curl/wget).
 - **Embedded SQLite** via pure-Go `modernc.org/sqlite` at `/data/trellis.db` (plus SQLite WAL/SHM files in `/data`). Provider keys, client API tokens, health/breaker snapshots, and request telemetry all live in this database.
-- **Outbound HTTPS only** to configured search/extraction/synthesis providers. The container listens on plain HTTP at `:8080` (`TRELLIS_ADDR`).
+- **Outbound HTTPS only** to configured search/extraction providers. The container listens on plain HTTP at `:8080` (`TRELLIS_ADDR`).
 - **State is the `/data` volume.** Everything else, including the root filesystem, can be read-only. Mount a writable `/data` volume owned by `65532:65532`; mount a small tmpfs at `/tmp`.
 - **Run one container per deployment.** SQLite uses one connection, and caches, health snapshots, and research pagination snapshots are in-process. Sharing one SQLite volume between multiple replicas or horizontally scaling one deployment is not supported. To scale out, run independent instances with independent `/data` volumes (for example, sharded by tenant), accepting that keys, tokens, and stats are per-instance.
 - **Graceful shutdown** via `STOPSIGNAL SIGTERM`; provider state is flushed to SQLite before exit (`TRELLIS_SHUTDOWN_TIMEOUT`, default `5s`).
@@ -127,7 +127,7 @@ docker inspect --format '{{json .State.Health}}' trellis
 ```
 
 - `/healthz` and `/live` are public liveness endpoints.
-- `/v1/health` reports the `healthy` boolean and the full provider list (22 providers) with per-provider status. Providers without keys show `not_configured`; search returns `503 no_providers` until a search provider is configured. Liveness (`/healthz`) remains `200` regardless of provider configuration.
+- `/v1/health` reports the `healthy` boolean and the full provider list (9 providers: `epochal`, `exa`, `firecrawl`, `parallel`, `tavily`, `you`, `arxiv`, `jina`, `native`) with per-provider status. Providers without keys show `not_configured`; search returns `503 no_providers` until a search provider is configured. Liveness (`/healthz`) remains `200` regardless of provider configuration.
 - If you change `TRELLIS_ADDR`, also set `TRELLIS_HEALTHCHECK_URL` to the matching loopback URL so the image healthcheck continues to work; keep the container port mapping aligned.
 - Docker marks a failing container `unhealthy` but does not restart it automatically. Monitor the health status (or `/v1/health` for provider readiness) with your host tooling; `--restart unless-stopped` only restarts containers that exit.
 
@@ -308,7 +308,7 @@ Schema migrations run automatically when the database is opened. Rolling back to
 
 ### Smoke test locally
 
-Before deploying, run the image smoke test. It creates a temporary named `/data` volume, starts the container with a read-only root filesystem, tmpfs `/tmp`, dropped capabilities, and `no-new-privileges`, then verifies `/healthz`, `/v1/health` (22 providers plus boolean `healthy`), the container's `healthy` inspection status, and prints the image size:
+Before deploying, run the image smoke test. It creates a temporary named `/data` volume, starts the container with a read-only root filesystem, tmpfs `/tmp`, dropped capabilities, and `no-new-privileges`, then verifies `/healthz`, `/v1/health` (9 providers plus boolean `healthy`), the container's `healthy` inspection status, and prints the image size:
 
 ```bash
 bash scripts/docker-smoke.sh trellis:local

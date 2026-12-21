@@ -43,13 +43,14 @@ Fields:
 | `message` | Human-readable, single-line explanation of what failed. |
 | `status` | HTTP status (matches the response). |
 | `retryable` | Always emitted. Whether retrying the same request can succeed. |
-| `retry_after_seconds` | Optional earliest plausible retry delay (minimum across retryable provider failures). Whenever it is present and positive, the response also sets the HTTP `Retry-After` header to the same integer seconds (without overwriting an existing header). |
+| `retry_after_seconds` | Optional earliest plausible retry delay (minimum across provider failures with a positive retry delay). Whenever it is present and positive, the response also sets the HTTP `Retry-After` header to the same integer seconds (without overwriting an existing header). |
 | `request_id` | Same value as the `X-Request-ID` response header (inbound ID when valid, else generated). |
 | `param` | Optional request parameter associated with the failure when the provider names one. |
 | `upstream_code` | Optional provider-specific error code (such as `RATE_LIMIT`). |
 | `docs_url` | Optional documentation link for the error code. |
 | `hint` | Optional imperative next step for an agent. |
-| `provider_errors` | Optional typed per-provider failures for search/research all-failed responses; for `map` all-failed responses this carries the typed attempt list. |
+| `provider_errors` | Optional typed per-provider failures for search/research all-failed responses. |
+| `attempts` | Optional typed attempt list for `map` all-failed responses (`provider.ErrorInfo` items). |
 
 `application/json` is retained for backward compatibility. Partial-success
 responses (`200`) keep `provider_errors[]`, `errors[]`, and typed fields.
@@ -94,10 +95,11 @@ Research `scraped_pages[]` failures include `error`, `error_code`,
 A missing/invalid URL or unknown provider returns `400 invalid_request`; no
 configured map provider returns `503 no_providers`; nil mapper returns `503
 unavailable`. When every map provider fails the response is `502 provider_error`
-with `provider_errors[]` carrying the typed attempts (`provider`, `code`,
+with top-level `attempts[]` carrying the typed attempt list (`provider`, `code`,
 `hint`, `detail`, `retryable`, `retry_after_seconds`, `status_code`,
 `upstream_code`, `request_id`, `param`, `docs_url`), plus top-level `retryable`,
 `retry_after_seconds` (and `Retry-After` header), `hint`, and `request_id`.
+`provider_errors[]` is not emitted for map failures.
 
 ## Structured extraction
 
@@ -108,6 +110,8 @@ invalid_request` before calling extractors. MCP `extract_url` accepts the same
 `schema`, `prompt`, and `extraction_depth` fields.
 
 ## Provider error codes
+
+<a id="invalid_request"></a><a id="authentication_failed"></a><a id="permission_denied"></a><a id="quota_exceeded"></a><a id="rate_limited"></a><a id="not_found"></a><a id="timeout"></a><a id="canceled"></a><a id="upstream_unavailable"></a><a id="circuit_open"></a><a id="no_usable_content"></a><a id="no_results"></a><a id="extract_failed"></a><a id="not_configured"></a><a id="unknown"></a>
 
 | Code | Meaning | Retryable |
 |---|---|---|
@@ -121,7 +125,8 @@ invalid_request` before calling extractors. MCP `extract_url` accepts the same
 | `canceled` | Caller canceled request | no |
 | `upstream_unavailable` | Provider 5xx/transient failure | yes |
 | `circuit_open` | Circuit breaker open after failures | yes |
-| `no_usable_content` | Empty, anti-bot, or too-short extraction content / no results | no |
+| `no_usable_content` | Empty, anti-bot, or too-short extraction content / no usable map URLs | no |
+| `no_results` | Provider returned zero results (counted as a failure so search fallback continues) | conditional |
 | `extract_failed` | All extractors failed for one URL (see `attempts`) | conditional |
 | `not_configured` | Provider has no API key / disabled | no |
 | `unknown` | Unclassified failure; inspect `detail`/logs | no |
@@ -131,11 +136,20 @@ invalid_request` before calling extractors. MCP `extract_url` accepts the same
 On HTTP 429 (and Tavily 434), Trellis rotates to ready keys first. If all keys
 are cooling and the caller's timeout has remaining budget, it waits for the
 earliest cooldown and retries up to 3 rounds seamlessly. Cooldowns use
-`Retry-After`, Brave's delta-seconds `X-RateLimit-Reset`, or You.com's
-Unix-epoch `X-RateLimit-Reset`; otherwise providers get a 1–2s fallback cooldown.
-Terminal quota errors (Brave `QUOTA_LIMITED`, You.com `spend_cap_exceeded`,
-Perplexity Time Machine quota, Firecrawl index daily limit) and `402` credit
-exhaustion are not retried.
+`Retry-After` or You.com's Unix-epoch `X-RateLimit-Reset`; otherwise providers
+get a 60s fallback cooldown (clamped to 10m). Terminal quota errors (You.com
+`spend_cap_exceeded`, Firecrawl index daily limit, and provider quota statuses)
+and `402` credit exhaustion are not retried. Team-rate-limited providers
+(Firecrawl, Exa, Epochal, Tavily, You.com) cool the whole provider key pool on
+the first 429/exhaustion so concurrent callers stop retrying until the cooldown
+expires.
+
+Only credential/auth failures (`401`, non-terminal `403`, provider
+`AuthFailure`) count as key strikes and apply the exponential key cooldown.
+Provider outages (`5xx` except `503`, `504`, `408`, transport/read errors)
+rotate to another ready key and retry with backoff without penalizing the key.
+The circuit breaker likewise opens only on transport errors and `5xx` except
+`503`; `429`/`402`/`403` responses are neutral and release any half-open probe.
 
 ## MCP behavior
 

@@ -13,7 +13,7 @@ mise run build
   -out observations.jsonl \
   -report report.md \
   -format markdown \
-  -providers tavily,firecrawl,exa,epochal,xai,brave,parallel,perplexity,you \
+  -providers epochal,exa,firecrawl,parallel,tavily,you,arxiv \
   -concurrency 4 \
   -timeout 10s \
   -k 10
@@ -44,14 +44,14 @@ The rendered report is always written to stdout; `-report` additionally writes t
 | `-report` | — | Write the rendered report (JSON or Markdown per `-format`) to a file; stdout still receives the report |
 | `-priority-out` | — | Write the benchmark-ranked single-provider priority order as comma-separated names (usable as `TRELLIS_PROVIDER_PRIORITY`); search/replay only |
 | `-format` | `markdown` | `markdown` or `json` |
-| `-providers` | all configured | Search: comma-separated subset of `tavily,firecrawl,exa,epochal,xai,brave,parallel,perplexity,you`; unknown names error, keyless providers are skipped, and at least one usable provider is required. Extract: optional subset of `native,firecrawl,parallel,you,exa,epochal,tavily,perplexity`; native is always included |
+| `-providers` | all configured | Search: comma-separated subset of the registry search providers (`epochal,exa,firecrawl,parallel,tavily,you,arxiv`); unknown names error, unconfigured providers are skipped (arxiv requires `TRELLIS_ARXIV_ENABLED=true`), and at least one usable provider is required. Extract: optional subset of `firecrawl,parallel,you,exa,epochal,tavily,jina,native`; native is always included last as a keyless fallback |
 | `-concurrency` | `4` | Worker pool size over (case, provider, routed) / (case, extractor) / judge jobs; must be >= 1 |
-| `-timeout` | `10s` | Per-provider call timeout for direct baseline calls; xAI uses at least 25s. The `trellis_routed` aggregator receives the same per-attempt timeout and additionally applies strategy deadlines/hedging and its outer budgets. In extraction mode this is the per-extractor, per-URL timeout |
+| `-timeout` | `10s` | Per-provider call timeout for direct baseline calls. The `trellis_routed` aggregator receives the same per-attempt timeout and additionally applies strategy deadlines and its outer budgets. In extraction mode this is the per-extractor, per-URL timeout |
 | `-stratum` | — | Only evaluate cases in this stratum (trimmed; blank cases group under `default`; error if none match) |
 | `-limit` | `0` | Evaluate at most N cases after filtering (`0` = all) |
 | `-k` | `10` | Results requested per query when a case omits `max_results` (must be >= 1; values above 20 clamp to 20) |
 | `-judge-model` | — | Optional OpenAI-compatible judge model for search observations (empty disables judging) |
-| `-judge-base-url` | env/default | Judge base URL; precedence is flag, `TRELLIS_NEWAPI_BASE_URL`, then `https://ai.porsed.com/v1` |
+| `-judge-base-url` | env/default | Judge base URL; precedence is flag, `TRELLIS_NEWAPI_BASE_URL`, then `https://ai.porsed.com/v1` (judge-only env; the NEWAPI provider was removed) |
 | `-judge-timeout` | `30s` | Per-observation judge HTTP timeout for search/judge calls |
 
 Provider configuration comes from `config.FromEnv` (`TRELLIS_<NAME>_API_KEY(S)`, `_BASE_URL`, `_COST`, `_WEIGHT` is not applied to eval fusion). The harness exits non-zero if none are usable or if case input is invalid. Provider call errors are recorded per observation rather than aborting the run.
@@ -111,7 +111,7 @@ Replay validates duplicate case ids (`LoadCases`), duplicate `(case_id, provider
 
 ## Policies
 
-- **Single-provider baselines** — one policy per non-reserved provider label present in observations, sorted by name. Direct calls request `Sources: ["web"]` and `IncludeAnswer: true`. Baseline and routed policies use separately constructed provider instances (separate key pools/circuit breakers), so one policy's failures/resets cannot affect another's results; baseline instances are shared across cases of the same run.
+- **Single-provider baselines** — one policy per non-reserved provider label present in observations, sorted by name. Direct calls request `Query`, `MaxResults`, and `IncludeAnswer: true` (social/source fields were removed). Baseline and routed policies use separately constructed provider instances (separate key pools/circuit breakers), so one policy's failures/resets cannot affect another's results; baseline instances are shared across cases of the same run.
 - **`trellis_routed`** — `search.NewAggregator` over its own provider instances with caching disabled (`CacheTTL: 0`), no extractor, default fusion weights, configured provider priority, and the configured search providers; each case calls `Search(Request{Query, MaxResults})` (default `include_answer` behavior) and records `Response.Results`/`Answer` under provider label `trellis_routed` with `provider_used` from the response.
 - **`oracle`** — per-case synthetic upper bound: picks the non-error single-provider observation with the highest case quality (ties broken by alphabetically-first provider name). It reports requests = cases, errors = 0, zero latency/cost, regret 0.
 
@@ -128,7 +128,7 @@ quality_score = (0.45*NDCG10 + 0.20*MRR + 0.20*Recall10 + 0.15*AnswerAccuracy)
                 * (1 - ErrorRate)
 ```
 
-Metrics are clamped to 0..1; costs are never used. Ties break by NDCG10, MRR, Recall10, AnswerAccuracy, lower ErrorRate, lower P95 latency, then provider name for determinism. `trellis-eval -priority-out <file>` writes the resulting provider order as a single comma-separated line; set `TRELLIS_PROVIDER_PRIORITY="$(cat <file>)"` when starting Trellis to route strongest-first (auto routing, fallbacks, provider ordering, blend base weights, `max`, `Explain`) while preserving explicit/social/content/verify capability gates. The routed evaluation policy uses the configured provider priority (the benchmark-derived default `epochal,exa,firecrawl,parallel,perplexity,tavily,brave,you,xai` or an env override); re-run the benchmark and regenerate the priority file whenever providers, weights, or routing change.
+Metrics are clamped to 0..1; costs are never used. Ties break by NDCG10, MRR, Recall10, AnswerAccuracy, lower ErrorRate, lower P95 latency, then provider name for determinism. `trellis-eval -priority-out <file>` writes the resulting provider order as a single comma-separated line; set `TRELLIS_PROVIDER_PRIORITY="$(cat <file>)"` when starting Trellis to route strongest-first (auto routing, fallbacks, provider ordering, blend base weights, `max`, `Explain`) while preserving explicit/content/verify capability gates. The routed evaluation policy uses the configured provider priority (the benchmark-derived default `epochal,exa,firecrawl,parallel,tavily,you,arxiv` or an env override); re-run the benchmark and regenerate the priority file whenever providers, weights, or routing change.
 
 Metric denominators are the number of cases evaluated in the slice (all cases for the main report; stratum cases for a stratum table).
 
@@ -152,7 +152,7 @@ Metric denominators are the number of cases evaluated in the slice (all cases fo
 
 ## Optional LLM judge
 
-`-judge-model <model>` enables an optional OpenAI-compatible `/chat/completions` judge during a live search run (default disabled; no live judge calls are made unless the flag is set). The judge base URL resolves from `-judge-base-url`, then `TRELLIS_NEWAPI_BASE_URL`, then `https://ai.porsed.com/v1`. The API key resolves from `TRELLIS_NEWAPI_API_KEY`, then `NEWAPI_API_KEY`; a missing key is an error. Requests use `Authorization: Bearer <key>` against `POST <base-url>/chat/completions` and a `-judge-timeout` (default 30s) per observation.
+`-judge-model <model>` enables an optional OpenAI-compatible `/chat/completions` judge during a live search run (default disabled; no live judge calls are made unless the flag is set). The judge base URL resolves from `-judge-base-url`, then `TRELLIS_NEWAPI_BASE_URL`, then `https://ai.porsed.com/v1`. The API key resolves from `TRELLIS_NEWAPI_API_KEY`, then `NEWAPI_API_KEY`; a missing key is an error. These variables are read directly for the eval judge only; the NEWAPI provider was removed and the variables are not provider configuration. Requests use `Authorization: Bearer <key>` against `POST <base-url>/chat/completions` and a `-judge-timeout` (default 30s) per observation.
 
 Every non-error search observation (single-provider baselines and `trellis_routed`, never provider-error rows or the synthesized oracle) is judged once with a concise rubric prompt containing the case query, `gold_answer`, `gold_urls`, observation `answer`, and top results (titles, URLs, snippets/content, truncated). The system prompt asks for a single JSON object `{"score": <number 0..1>}` scoring relevance and answer quality only; latency and cost are ignored. Response content may be plain or fenced JSON; the numeric `score` is parsed and clamped to 0..1. A failed HTTP/decode/timeout call records `judge_error` on the observation and does not abort the run; failed judge calls are excluded from `JudgeScore`/`JudgeCases`. `-judge-model` is rejected in offline `-observations` replay.
 
@@ -164,7 +164,7 @@ Every non-error search observation (single-provider baselines and `trellis_route
 {"id":"e1","url":"https://go.dev/doc/pgo","stratum":"docs"}
 ```
 
-`id` and `url` are required and ids must be unique; blank lines are ignored; `stratum` is optional and supports the same `-stratum`/`-limit` filters as search cases. Extractors are constructed from `config.FromEnv` keys/base URLs using the provider package constructors: `native` is always included, and configured `firecrawl`, `parallel`, `you`, `exa`, `epochal`, `tavily`, and `perplexity` extractors are added. No search providers or search API keys are required, and `-cases`, `-observations`, `-judge-model`, and `-priority-out` cannot be combined with `-extract-cases`.
+`id` and `url` are required and ids must be unique; blank lines are ignored; `stratum` is optional and supports the same `-stratum`/`-limit` filters as search cases. Extractors are constructed from `config.FromEnv` keys/base URLs using the provider package constructors: configured `firecrawl`, `parallel`, `you`, `exa`, `epochal`, `tavily`, and `jina` extractors are added, with keyless `native` always appended last as a fallback. No search providers or search API keys are required, and `-cases`, `-observations`, `-judge-model`, and `-priority-out` cannot be combined with `-extract-cases`.
 
 Each `(case, extractor)` pair is called independently with `ExtractQuery{URL, MaxChars: 8000, Formats: ["markdown"], OnlyMainContent: true}` under the `-timeout` per-call context (worker pool size `-concurrency`). An extraction succeeds when it returns no error and non-empty trimmed content; `content_runes` records the rune length of returned content and `latency_ms` the wall time. Failures record `error`, typed `error_code` (provider error code such as `not_found`, `rate_limited`, `timeout`, `no_usable_content`, plus `blocked_address`/`domain_not_allowed`/`invalid_url`), optional `http_status`, and `retryable`. `-out` writes these extraction observations as JSONL.
 
