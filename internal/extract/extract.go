@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,13 +51,41 @@ func (e InvalidRequestError) Error() string {
 	return e.Message
 }
 
-// UnknownProviderError reports a provider name that is not configured.
+// UnknownProviderError reports a provider name that is unknown or not
+// configured. When Message is empty, Error distinguishes a known but
+// unconfigured registry provider from an unknown name.
 type UnknownProviderError struct {
-	Name string
+	Name    string
+	Message string
 }
 
 func (e UnknownProviderError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	if provider.Known(e.Name) {
+		return fmt.Sprintf("extract provider %q is not configured", e.Name)
+	}
 	return fmt.Sprintf("unknown extract provider %q", e.Name)
+}
+
+// chainBudget bounds total work for one URL fallback chain. Each provider
+// attempt keeps the configured timeout, but a chain cannot stretch to
+// len(providers) full attempts; at most two full attempt windows are granted.
+func (a *Aggregator) chainBudget() time.Duration {
+	budget := a.timeout + a.retryBudget
+	if budget <= 0 {
+		budget = defaultTimeout
+	}
+	return 2 * budget
+}
+
+// chainContext detaches work from caller cancellation and deadlines so
+// singleflight waiters keep sharing it; each waiter enforces its own context
+// while the shared chain is bounded only by chainBudget.
+func (a *Aggregator) chainContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx := context.WithoutCancel(parent)
+	return context.WithDeadline(ctx, time.Now().Add(a.chainBudget()))
 }
 
 // ExtractOptions tunes a single-URL extraction.
@@ -296,8 +326,18 @@ type Aggregator struct {
 	cacheTTL             time.Duration
 	cache                *cache.Cache[*provider.ExtractResult]
 	group                singleflight.Group
+	inflightMu           sync.Mutex
+	inflight             map[string]*inflightChain
 	defaultMaxTotalChars int
 	health               *health.Tracker
+}
+
+// inflightChain tracks the shared provider chain for one singleflight key so
+// it is canceled only when the last waiter has left.
+type inflightChain struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	refs   int
 }
 
 type extractSettings struct {
@@ -377,11 +417,11 @@ func (a *Aggregator) Extract(ctx context.Context, req Request) (*Response, error
 	if err != nil {
 		return nil, err
 	}
-	selected, names, err := a.selectProviders(req.Provider, req.Providers)
+	settings := resolveSettings(req.MaxChars, req.Formats, req.OnlyMainContent, req.ForceFresh, req.Concise && req.MaxTotalChars <= 0, schema, req.Prompt, req.ExtractionDepth)
+	selected, names, err := a.selectProviders(req.Provider, req.Providers, settings)
 	if err != nil {
 		return nil, err
 	}
-	settings := resolveSettings(req.MaxChars, req.Formats, req.OnlyMainContent, req.ForceFresh, req.Concise && req.MaxTotalChars <= 0, schema, req.Prompt, req.ExtractionDepth)
 
 	type outcome struct {
 		result provider.ExtractResult
@@ -404,8 +444,16 @@ func (a *Aggregator) Extract(ctx context.Context, req Request) (*Response, error
 			}
 		}()
 	}
+	scheduling := true
 	for i := range urls {
-		jobs <- i
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			scheduling = false
+		}
+		if !scheduling {
+			break
+		}
 	}
 	close(jobs)
 	wg.Wait()
@@ -458,7 +506,7 @@ func (a *Aggregator) ExtractOne(ctx context.Context, rawURL string, opts Extract
 		return provider.ExtractResult{}, err
 	}
 	settings := resolveSettings(opts.MaxChars, opts.Formats, opts.OnlyMainContent, opts.ForceFresh, false, schema, opts.Prompt, opts.ExtractionDepth)
-	selected, names, err := a.selectProviders("", opts.Providers)
+	selected, names, err := a.selectProviders("", opts.Providers, settings)
 	if err != nil {
 		return provider.ExtractResult{}, err
 	}
@@ -483,9 +531,6 @@ func validateURLs(raws []string) ([]string, error) {
 	if len(trimmed) == 0 {
 		return nil, &InvalidRequestError{Message: "at least one url is required"}
 	}
-	if len(trimmed) > MaxURLs {
-		return nil, &InvalidRequestError{Message: fmt.Sprintf("too many urls: maximum is %d", MaxURLs)}
-	}
 
 	urls := make([]string, 0, len(trimmed))
 	seen := make(map[string]struct{}, len(trimmed))
@@ -494,11 +539,18 @@ func validateURLs(raws []string) ([]string, error) {
 		if err != nil {
 			return nil, &InvalidRequestError{Message: fmt.Sprintf("invalid url %q: %v", raw, err)}
 		}
-		if _, dup := seen[valid]; dup {
+		key, ok := provider.NormalizeURL(valid)
+		if !ok {
+			key = valid
+		}
+		if _, dup := seen[key]; dup {
 			continue
 		}
-		seen[valid] = struct{}{}
+		seen[key] = struct{}{}
 		urls = append(urls, valid)
+	}
+	if len(urls) > MaxURLs {
+		return nil, &InvalidRequestError{Message: fmt.Sprintf("too many urls: maximum is %d", MaxURLs)}
 	}
 	return urls, nil
 }
@@ -512,7 +564,7 @@ func validateSchema(raw json.RawMessage) (json.RawMessage, error) {
 		return nil, &InvalidRequestError{Message: "schema must be valid JSON"}
 	}
 	var decoded any
-	if err := jsonv2.Unmarshal(trimmed, &decoded); err != nil {
+	if err := jsonv2.Unmarshal(trimmed, &decoded, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)); err != nil {
 		return nil, &InvalidRequestError{Message: "schema must be valid JSON"}
 	}
 	out := make(json.RawMessage, len(raw))
@@ -528,7 +580,7 @@ func validJSONPayload(raw json.RawMessage) bool {
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return false
 	}
-	return json.RawMessage(trimmed).IsValid()
+	return json.Valid(trimmed)
 }
 
 func compactJSONString(raw json.RawMessage) string {
@@ -589,7 +641,8 @@ func resolveSettings(maxChars int, formats []string, onlyMainContent *bool, forc
 	}
 }
 
-// Map discovers URLs for a site across map-capable providers.
+// Map discovers URLs for a site across map-capable providers in registry
+// order, independent of the extract priority chain.
 func (a *Aggregator) Map(ctx context.Context, req MapRequest) (*MapResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -601,7 +654,7 @@ func (a *Aggregator) Map(ctx context.Context, req MapRequest) (*MapResponse, err
 			Message: fmt.Sprintf("invalid url %q: %v", trimmed, err),
 		}
 	}
-	selected, _, err := a.selectMapProviders(req.Provider, req.Providers)
+	selected, _, err := a.selectMapProviders(req.Provider, req.Providers, req)
 	if err != nil {
 		return nil, err
 	}
@@ -618,11 +671,38 @@ func (a *Aggregator) Map(ctx context.Context, req MapRequest) (*MapResponse, err
 		IncludeSubdomains: req.IncludeSubdomains,
 		ForceFresh:        req.ForceFresh,
 	}
+	chainCtx, chainCancel := context.WithTimeout(ctx, a.chainBudget())
+	defer chainCancel()
 	failures := make([]provider.ErrorInfo, 0, len(selected))
 	for _, p := range selected {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if chainCtx.Err() != nil {
+			break
+		}
 		name := p.Name()
-		attemptCtx, cancel := context.WithTimeout(ctx, a.timeout+a.retryBudget)
-		results, err := p.Map(attemptCtx, query)
+		attemptCtx, cancel := context.WithTimeout(chainCtx, a.timeout+a.retryBudget)
+		type mapOutcome struct {
+			results []provider.MapResult
+			err     error
+		}
+		outcomeCh := make(chan mapOutcome, 1)
+		go func() {
+			results, err := p.Map(attemptCtx, prepareMapQuery(name, query))
+			outcomeCh <- mapOutcome{results: results, err: err}
+		}()
+		var (
+			results []provider.MapResult
+			err     error
+		)
+		select {
+		case outcome := <-outcomeCh:
+			results, err = outcome.results, outcome.err
+		case <-ctx.Done():
+			cancel()
+			return nil, ctx.Err()
+		}
 		timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
 		cancel()
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -640,12 +720,25 @@ func (a *Aggregator) Map(ctx context.Context, req MapRequest) (*MapResponse, err
 			failures = append(failures, info)
 			continue
 		}
-		if results == nil {
-			results = []provider.MapResult{}
+		filtered := filterMapResults(valid, results, maxResults, req.IncludeSubdomains)
+		if len(filtered) == 0 {
+			failures = append(failures, provider.ErrorInfo{
+				Provider: name,
+				Code:     provider.ErrorCodeNoContent,
+				Message:  "map returned no usable in-scope URLs",
+				Hint:     "try another map provider/URL or allow subdomains for broader coverage",
+			})
+			continue
 		}
-		return &MapResponse{URL: valid, Provider: name, Results: results}, nil
+		return &MapResponse{URL: valid, Provider: name, Results: filtered}, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
 	}
 	if len(failures) == 0 {
+		if chainErr := chainCtx.Err(); chainErr != nil {
+			return nil, chainErr
+		}
 		return nil, ErrNoProviders
 	}
 	return nil, newMapError(failures)
@@ -668,7 +761,56 @@ func newMapError(attempts []provider.ErrorInfo) error {
 	}
 }
 
-func (a *Aggregator) selectMapProviders(providerName string, filter []string) ([]provider.MapProvider, []string, error) {
+func mapCapsFor(name string) (provider.MapCaps, bool) {
+	info, ok := provider.ProviderInfoByName(name)
+	if !ok {
+		return provider.MapCaps{}, false
+	}
+	return info.MapCaps, true
+}
+
+func prepareMapQuery(name string, query provider.MapQuery) provider.MapQuery {
+	caps, known := mapCapsFor(name)
+	if !known {
+		return query
+	}
+	if query.Query != "" && !caps.Query {
+		query.Query = ""
+	}
+	if query.IncludeSubdomains && !caps.Subdomains {
+		query.IncludeSubdomains = false
+	}
+	if query.ForceFresh && !caps.ForceFresh {
+		query.ForceFresh = false
+	}
+	return query
+}
+
+func missingMapCaps(req MapRequest, caps provider.MapCaps) []string {
+	var missing []string
+	if req.IncludeSubdomains && !caps.Subdomains {
+		missing = append(missing, "include_subdomains")
+	}
+	if req.ForceFresh && !caps.ForceFresh {
+		missing = append(missing, "force_fresh")
+	}
+	return missing
+}
+
+func mapCapabilityHint(missing []string) string {
+	return fmt.Sprintf("configure and use a map provider that supports %s such as \"firecrawl\" (TRELLIS_FIRECRAWL_API_KEY)", strings.Join(missing, "/"))
+}
+
+func mapProviderEligible(name string, req MapRequest) (bool, []string) {
+	caps, known := mapCapsFor(name)
+	if !known {
+		return true, nil
+	}
+	missing := missingMapCaps(req, caps)
+	return len(missing) == 0, missing
+}
+
+func (a *Aggregator) selectMapProviders(providerName string, filter []string, req MapRequest) ([]provider.MapProvider, []string, error) {
 	if len(a.providers) == 0 {
 		return nil, nil, ErrNoProviders
 	}
@@ -676,11 +818,14 @@ func (a *Aggregator) selectMapProviders(providerName string, filter []string) ([
 		key := strings.ToLower(name)
 		p, ok := a.byName[key]
 		if !ok {
-			return nil, nil, &UnknownProviderError{Name: key}
+			return nil, nil, a.providerLookupError(key, "map")
 		}
 		mp, ok := p.(provider.MapProvider)
 		if !ok {
-			return nil, nil, &UnknownProviderError{Name: key}
+			return nil, nil, &UnknownProviderError{Name: key, Message: fmt.Sprintf("provider %q does not support map discovery", key)}
+		}
+		if eligible, missing := mapProviderEligible(mp.Name(), req); !eligible {
+			return nil, nil, &InvalidRequestError{Message: fmt.Sprintf("map provider %q does not support %s; %s", mp.Name(), strings.Join(missing, "/"), mapCapabilityHint(missing))}
 		}
 		return []provider.MapProvider{mp}, []string{mp.Name()}, nil
 	}
@@ -692,44 +837,246 @@ func (a *Aggregator) selectMapProviders(providerName string, filter []string) ([
 		}
 		p, ok := a.byName[key]
 		if !ok {
-			return nil, nil, &UnknownProviderError{Name: key}
+			return nil, nil, a.providerLookupError(key, "map")
 		}
 		if _, ok := p.(provider.MapProvider); !ok {
-			return nil, nil, &UnknownProviderError{Name: key}
+			return nil, nil, &UnknownProviderError{Name: key, Message: fmt.Sprintf("provider %q does not support map discovery", key)}
 		}
 		wanted[key] = struct{}{}
 	}
-	selected := make([]provider.MapProvider, 0, len(a.providers))
-	names := make([]string, 0, len(a.providers))
-	for _, p := range a.providers {
-		mp, ok := p.(provider.MapProvider)
-		if !ok {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(p.Name()))
+	ordered := a.orderedMapProviders()
+	selected := make([]provider.MapProvider, 0, len(ordered))
+	names := make([]string, 0, len(ordered))
+	skippedCaps := make(map[string]struct{})
+	for _, mp := range ordered {
+		key := strings.ToLower(strings.TrimSpace(mp.Name()))
 		if len(wanted) > 0 {
 			if _, ok := wanted[key]; !ok {
 				continue
 			}
 		}
+		if eligible, missing := mapProviderEligible(mp.Name(), req); !eligible {
+			for _, m := range missing {
+				skippedCaps[m] = struct{}{}
+			}
+			continue
+		}
 		selected = append(selected, mp)
 		names = append(names, mp.Name())
 	}
 	if len(selected) == 0 {
+		if len(skippedCaps) > 0 {
+			missing := make([]string, 0, len(skippedCaps))
+			for _, key := range []string{"include_subdomains", "force_fresh"} {
+				if _, ok := skippedCaps[key]; ok {
+					missing = append(missing, key)
+				}
+			}
+			return nil, nil, &InvalidRequestError{Message: fmt.Sprintf("no configured map provider supports %s; %s", strings.Join(missing, "/"), mapCapabilityHint(missing))}
+		}
 		return nil, nil, ErrNoProviders
 	}
 	return selected, names, nil
 }
 
-func (a *Aggregator) selectProviders(providerName string, filter []string) ([]provider.ExtractProvider, []string, error) {
+// orderedMapProviders returns configured map-capable providers with registry
+// map providers first in registry order, followed by custom providers in
+// configured order.
+func (a *Aggregator) orderedMapProviders() []provider.MapProvider {
+	ordered := make([]provider.MapProvider, 0, len(a.providers))
+	seen := make(map[string]struct{}, len(a.providers))
+	add := func(p provider.ExtractProvider) {
+		key := strings.ToLower(strings.TrimSpace(p.Name()))
+		if key == "" {
+			return
+		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		mp, ok := p.(provider.MapProvider)
+		if !ok {
+			return
+		}
+		seen[key] = struct{}{}
+		ordered = append(ordered, mp)
+	}
+	for _, name := range provider.MapProviders() {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if p, ok := a.byName[key]; ok {
+			add(p)
+		}
+	}
+	for _, p := range a.providers {
+		add(p)
+	}
+	return ordered
+}
+
+// filterMapResults normalizes and deduplicates provider-returned URLs and
+// enforces same-host scope, allowing subdomains only when requested.
+func filterMapResults(target string, raw []provider.MapResult, maxResults int, includeSubdomains bool) []provider.MapResult {
+	parsedTarget, err := url.Parse(target)
+	if err != nil {
+		return nil
+	}
+	baseHost := strings.ToLower(parsedTarget.Hostname())
+	if baseHost == "" {
+		return nil
+	}
+	out := make([]provider.MapResult, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		valid, err := provider.ValidateURL(strings.TrimSpace(item.URL))
+		if err != nil {
+			continue
+		}
+		parsed, err := url.Parse(valid)
+		if err != nil {
+			continue
+		}
+		if !mapHostAllowed(baseHost, strings.ToLower(parsed.Hostname()), includeSubdomains) {
+			continue
+		}
+		key, ok := provider.NormalizeURL(valid)
+		if !ok {
+			key = valid
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		item.URL = key
+		out = append(out, item)
+		if maxResults > 0 && len(out) >= maxResults {
+			break
+		}
+	}
+	return out
+}
+
+func mapHostAllowed(baseHost, candidate string, includeSubdomains bool) bool {
+	if baseHost == "" || candidate == "" {
+		return false
+	}
+	base := stripWWWHost(baseHost)
+	cand := stripWWWHost(candidate)
+	if cand == base {
+		return true
+	}
+	return includeSubdomains && strings.HasSuffix(cand, "."+base)
+}
+
+func stripWWWHost(host string) string {
+	if rest, ok := strings.CutPrefix(host, "www."); ok && strings.Contains(rest, ".") {
+		return rest
+	}
+	return host
+}
+
+type capabilityRequirements struct {
+	schema bool
+	prompt bool
+	json   bool
+}
+
+func requirementsFor(settings extractSettings) capabilityRequirements {
+	return capabilityRequirements{
+		schema: len(settings.schema) > 0,
+		prompt: strings.TrimSpace(settings.prompt) != "",
+		json:   hasFormat(settings.formats, "json"),
+	}
+}
+
+func (r capabilityRequirements) missing(caps provider.ExtractCaps) []string {
+	var missing []string
+	if r.schema && !caps.Schema {
+		missing = append(missing, "schema")
+	}
+	if r.prompt && !caps.Prompt {
+		missing = append(missing, "prompt")
+	}
+	if r.json && !caps.HasFormat(provider.FormatJSON) {
+		missing = append(missing, "json")
+	}
+	return missing
+}
+
+func (r capabilityRequirements) requestedMissing() []string {
+	return r.missing(provider.ExtractCaps{})
+}
+
+func capabilityRequirementLabel(missing []string) string {
+	var hasSchema, hasPrompt, hasJSON bool
+	for _, m := range missing {
+		switch m {
+		case "schema":
+			hasSchema = true
+		case "prompt":
+			hasPrompt = true
+		case "json":
+			hasJSON = true
+		}
+	}
+	var parts []string
+	if hasSchema {
+		parts = append(parts, "schema")
+	}
+	if hasPrompt {
+		parts = append(parts, "prompt")
+	}
+	if hasJSON && !hasSchema && !hasPrompt {
+		parts = append(parts, "json format")
+	}
+	if len(parts) == 0 {
+		return "requested capabilities"
+	}
+	return strings.Join(parts, "/")
+}
+
+func capabilityHint(missing []string) string {
+	return fmt.Sprintf("configure and use \"firecrawl\" with TRELLIS_FIRECRAWL_API_KEY for %s extraction", capabilityRequirementLabel(missing))
+}
+
+func providerSupportsRequirements(name string, reqs capabilityRequirements) (bool, []string) {
+	info, ok := provider.ProviderInfoByName(name)
+	if !ok {
+		// Custom providers (for example test doubles) have no registry caps;
+		// leave them eligible rather than guessing their capabilities.
+		return true, nil
+	}
+	missing := reqs.missing(info.ExtractCaps)
+	return len(missing) == 0, missing
+}
+
+func (a *Aggregator) providerLookupError(key, kind string) error {
+	if info, ok := provider.ProviderInfoByName(key); ok {
+		if kind == "map" && !info.Map {
+			return &UnknownProviderError{Name: key, Message: fmt.Sprintf("provider %q does not support map discovery", key)}
+		}
+		if kind != "map" && !info.Extract {
+			return &UnknownProviderError{Name: key, Message: fmt.Sprintf("provider %q does not support extract", key)}
+		}
+		return &UnknownProviderError{Name: key, Message: fmt.Sprintf("%s provider %q is not configured", kind, key)}
+	}
+	if kind == "map" {
+		return &UnknownProviderError{Name: key, Message: fmt.Sprintf("unknown map provider %q", key)}
+	}
+	return &UnknownProviderError{Name: key}
+}
+
+func (a *Aggregator) selectProviders(providerName string, filter []string, settings extractSettings) ([]provider.ExtractProvider, []string, error) {
 	if len(a.providers) == 0 {
 		return nil, nil, ErrNoProviders
 	}
+	reqs := requirementsFor(settings)
 	if name := strings.TrimSpace(providerName); name != "" && !strings.EqualFold(name, "auto") {
 		key := strings.ToLower(name)
 		p, ok := a.byName[key]
 		if !ok {
-			return nil, nil, &UnknownProviderError{Name: key}
+			return nil, nil, a.providerLookupError(key, "extract")
+		}
+		if eligible, missing := providerSupportsRequirements(p.Name(), reqs); !eligible {
+			return nil, nil, &InvalidRequestError{Message: fmt.Sprintf("extract provider %q does not support %s; %s", p.Name(), capabilityRequirementLabel(missing), capabilityHint(missing))}
 		}
 		return []provider.ExtractProvider{p}, []string{p.Name()}, nil
 	}
@@ -741,7 +1088,7 @@ func (a *Aggregator) selectProviders(providerName string, filter []string) ([]pr
 			continue
 		}
 		if _, ok := a.byName[key]; !ok {
-			return nil, nil, &UnknownProviderError{Name: key}
+			return nil, nil, a.providerLookupError(key, "extract")
 		}
 		wanted[key] = struct{}{}
 	}
@@ -749,19 +1096,137 @@ func (a *Aggregator) selectProviders(providerName string, filter []string) ([]pr
 	selected := make([]provider.ExtractProvider, 0, len(a.providers))
 	names := make([]string, 0, len(a.providers))
 	for _, p := range a.providers {
+		key := strings.ToLower(strings.TrimSpace(p.Name()))
 		if len(wanted) > 0 {
-			key := strings.ToLower(strings.TrimSpace(p.Name()))
 			if _, ok := wanted[key]; !ok {
 				continue
 			}
+		}
+		if eligible, _ := providerSupportsRequirements(p.Name(), reqs); !eligible {
+			continue
 		}
 		selected = append(selected, p)
 		names = append(names, p.Name())
 	}
 	if len(selected) == 0 {
+		if missing := reqs.requestedMissing(); len(missing) > 0 {
+			return nil, nil, &InvalidRequestError{Message: fmt.Sprintf("no configured extract provider supports %s; %s", capabilityRequirementLabel(missing), capabilityHint(missing))}
+		}
 		return nil, nil, ErrNoProviders
 	}
 	return selected, names, nil
+}
+
+// prepareExtractQuery translates unsupported soft options best-effort and
+// reports warnings instead of claiming behavior the provider cannot honor.
+func (a *Aggregator) prepareExtractQuery(name, rawURL string, settings extractSettings) (provider.ExtractQuery, []string) {
+	q := provider.ExtractQuery{
+		URL:             rawURL,
+		MaxChars:        settings.maxChars,
+		Formats:         settings.formats,
+		OnlyMainContent: settings.onlyMainContent,
+		ForceFresh:      settings.forceFresh,
+		Depth:           settings.extractionDepth,
+		Schema:          settings.schema,
+		Prompt:          settings.prompt,
+	}
+	info, known := provider.ProviderInfoByName(name)
+	if !known {
+		return q, nil
+	}
+	caps := info.ExtractCaps
+	var warnings []string
+	if len(caps.Formats) > 0 {
+		formats, formatWarnings := translateFormats(name, settings.formats, caps)
+		if len(formats) > 0 {
+			q.Formats = formats
+		}
+		warnings = append(warnings, formatWarnings...)
+	}
+	if !settings.onlyMainContent && !caps.FullPage {
+		q.OnlyMainContent = true
+		warnings = append(warnings, fmt.Sprintf("provider %q does not support full_page; only main content may be returned", name))
+	}
+	if settings.forceFresh && !caps.ForceFresh {
+		q.ForceFresh = false
+		warnings = append(warnings, fmt.Sprintf("provider %q does not support force_fresh; cached upstream content may be returned", name))
+	}
+	if settings.extractionDepth != "" && !caps.Depth {
+		q.Depth = ""
+		warnings = append(warnings, fmt.Sprintf("provider %q does not support extraction_depth; using default depth", name))
+	}
+	return q, warnings
+}
+
+func canonicalExtractFormat(raw string) string {
+	format := strings.ToLower(strings.TrimSpace(raw))
+	if format == "md" {
+		return string(provider.FormatMarkdown)
+	}
+	return format
+}
+
+func fallbackExtractFormat(wanted string, caps provider.ExtractCaps) string {
+	if wanted == "json" {
+		return ""
+	}
+	var preferences []string
+	switch wanted {
+	case "html":
+		preferences = []string{"markdown", "text"}
+	case "text":
+		preferences = []string{"markdown", "html"}
+	case "markdown":
+		preferences = []string{"text", "html"}
+	default:
+		preferences = []string{"markdown", "text", "html"}
+	}
+	for _, pref := range preferences {
+		if caps.HasFormat(provider.ExtractFormat(pref)) {
+			return pref
+		}
+	}
+	for _, existing := range caps.Formats {
+		format := strings.ToLower(string(existing))
+		if format != "" && format != "json" {
+			return format
+		}
+	}
+	return ""
+}
+
+func translateFormats(name string, requested []string, caps provider.ExtractCaps) ([]string, []string) {
+	out := make([]string, 0, len(requested))
+	seen := make(map[string]struct{}, len(requested))
+	add := func(format string) {
+		if format == "" {
+			return
+		}
+		if _, dup := seen[format]; dup {
+			return
+		}
+		seen[format] = struct{}{}
+		out = append(out, format)
+	}
+	var warnings []string
+	for _, raw := range requested {
+		format := canonicalExtractFormat(raw)
+		if format == "" {
+			continue
+		}
+		if caps.HasFormat(provider.ExtractFormat(format)) {
+			add(format)
+			continue
+		}
+		fallback := fallbackExtractFormat(format, caps)
+		if fallback == "" {
+			warnings = append(warnings, fmt.Sprintf("provider %q does not support format %q; format omitted", name, format))
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf("provider %q does not support format %q; using %q instead", name, format, fallback))
+		add(fallback)
+	}
+	return out, warnings
 }
 
 func (a *Aggregator) extractOne(
@@ -771,6 +1236,9 @@ func (a *Aggregator) extractOne(
 	selected []provider.ExtractProvider,
 	names []string,
 ) (provider.ExtractResult, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.ExtractResult{}, err
+	}
 	key := cacheKey(rawURL, settings, names)
 	if !settings.forceFresh {
 		if cached, ok := a.cache.Get(key); ok {
@@ -778,14 +1246,16 @@ func (a *Aggregator) extractOne(
 		}
 	}
 
-	value, err, _ := a.group.Do(key, func() (any, error) {
+	state := a.acquireFlight(key, ctx)
+	defer a.releaseFlight(key, state)
+	resultCh := a.group.DoChan(key, func() (any, error) {
+		defer a.finishFlight(key, state)
 		if !settings.forceFresh {
 			if cached, ok := a.cache.Get(key); ok {
 				return cached, nil
 			}
 		}
-		workCtx := context.WithoutCancel(ctx)
-		result, err := a.runProviders(workCtx, rawURL, settings, selected)
+		result, err := a.runProviders(state.ctx, rawURL, settings, selected)
 		if err != nil {
 			return nil, err
 		}
@@ -794,32 +1264,83 @@ func (a *Aggregator) extractOne(
 		}
 		return result, nil
 	})
-	if err != nil {
-		return provider.ExtractResult{}, err
+	select {
+	case res := <-resultCh:
+		if res.Err != nil {
+			return provider.ExtractResult{}, res.Err
+		}
+		return *res.Val.(*provider.ExtractResult), nil
+	case <-ctx.Done():
+		return provider.ExtractResult{}, ctx.Err()
 	}
-	return *value.(*provider.ExtractResult), nil
+}
+
+func (a *Aggregator) acquireFlight(key string, parent context.Context) *inflightChain {
+	a.inflightMu.Lock()
+	defer a.inflightMu.Unlock()
+	if state := a.inflight[key]; state != nil {
+		state.refs++
+		return state
+	}
+	ctx, cancel := a.chainContext(parent)
+	state := &inflightChain{ctx: ctx, cancel: cancel, refs: 1}
+	if a.inflight == nil {
+		a.inflight = make(map[string]*inflightChain)
+	}
+	a.inflight[key] = state
+	return state
+}
+
+func (a *Aggregator) releaseFlight(key string, state *inflightChain) {
+	a.inflightMu.Lock()
+	state.refs--
+	if state.refs > 0 {
+		a.inflightMu.Unlock()
+		return
+	}
+	forgot := false
+	if a.inflight[key] == state {
+		delete(a.inflight, key)
+		forgot = true
+	}
+	state.cancel()
+	if forgot {
+		// Forget before releasing inflightMu so a fresh caller cannot register a
+		// new flight and rejoin the canceled singleflight call in the window
+		// between deleting the map entry and forgetting the group key.
+		a.group.Forget(key)
+	}
+	a.inflightMu.Unlock()
+}
+
+func (a *Aggregator) finishFlight(key string, state *inflightChain) {
+	a.inflightMu.Lock()
+	if a.inflight[key] == state {
+		delete(a.inflight, key)
+	}
+	a.inflightMu.Unlock()
+	state.cancel()
 }
 
 func (a *Aggregator) runProviders(
-	ctx context.Context,
+	chainCtx context.Context,
 	rawURL string,
 	settings extractSettings,
 	selected []provider.ExtractProvider,
 ) (*provider.ExtractResult, error) {
 	failures := make([]provider.ErrorInfo, 0, len(selected))
+	schemaRequested := len(settings.schema) > 0
 	for _, p := range selected {
+		if err := chainCtx.Err(); err != nil {
+			if len(failures) == 0 {
+				return nil, err
+			}
+			break
+		}
 		name := p.Name()
-		attemptCtx, cancel := context.WithTimeout(ctx, a.timeout+a.retryBudget)
-		res, err := p.Extract(attemptCtx, provider.ExtractQuery{
-			URL:             rawURL,
-			MaxChars:        settings.maxChars,
-			Formats:         settings.formats,
-			OnlyMainContent: settings.onlyMainContent,
-			ForceFresh:      settings.forceFresh,
-			Depth:           settings.extractionDepth,
-			Schema:          settings.schema,
-			Prompt:          settings.prompt,
-		})
+		query, capabilityWarnings := a.prepareExtractQuery(name, rawURL, settings)
+		attemptCtx, cancel := context.WithTimeout(chainCtx, a.timeout+a.retryBudget)
+		res, err := p.Extract(attemptCtx, query)
 		timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
 		cancel()
 
@@ -836,6 +1357,19 @@ func (a *Aggregator) runProviders(
 			continue
 		}
 		hasJSON := validJSONPayload(res.JSON)
+		if len(res.JSON) > 0 && !hasJSON {
+			res.JSON = nil
+			capabilityWarnings = append(capabilityWarnings, "unusable JSON output discarded")
+		}
+		if schemaRequested && !hasJSON {
+			failures = append(failures, provider.ErrorInfo{
+				Provider: name,
+				Code:     provider.ErrorCodeNoContent,
+				Message:  "schema extraction returned no JSON",
+				Hint:     "try another schema-capable provider such as firecrawl or retry with another URL",
+			})
+			continue
+		}
 		if hasJSON && strings.TrimSpace(res.Content) == "" {
 			res.Content = compactJSONString(res.JSON)
 		}
@@ -845,7 +1379,9 @@ func (a *Aggregator) runProviders(
 		}
 		if !hasJSON {
 			quality := AnalyzeQuality(res.Content, targetURL)
-			allowCappedShort := quality.Reason == "content too short" && settings.maxChars > 0 && settings.maxChars < minContentRunes
+			runeLen := utf8.RuneCountInString(strings.TrimSpace(res.Content))
+			allowCappedShort := quality.Reason == "content too short" &&
+				settings.maxChars > 0 && (res.Truncated || runeLen >= settings.maxChars)
 			if quality.IsAntiBot || strings.TrimSpace(res.Content) == "" || (quality.Score < lowQualityCutoff && !allowCappedShort) {
 				failures = append(failures, provider.ErrorInfo{
 					Provider: name,
@@ -859,12 +1395,23 @@ func (a *Aggregator) runProviders(
 
 		res.Provider = name
 		res.URL = targetURL
-		if !res.Truncated {
-			res.Content, res.Truncated = provider.Truncate(res.Content, settings.maxChars)
+		if content, did := provider.Truncate(res.Content, settings.maxChars); did {
+			res.Content = content
+			res.Truncated = true
+		}
+		if strings.TrimSpace(res.Content) == "" {
+			failures = append(failures, provider.ErrorInfo{
+				Provider: name,
+				Code:     provider.ErrorCodeNoContent,
+				Message:  "low quality content rejected: content empty after truncation",
+				Hint:     "try another provider/URL or force_fresh; anti-bot, empty, and too-short pages are rejected",
+			})
+			continue
 		}
 		if res.Title == "" {
 			res.Title = titleFromContent(res.Content)
 		}
+		res.Warnings = mergeWarnings(res.Warnings, capabilityWarnings)
 		res.Warnings = mergeWarnings(res.Warnings, AnalyzeInjection(res.Title+"\n"+res.Content))
 		return &res, nil
 	}
@@ -897,23 +1444,47 @@ func cacheKey(rawURL string, settings extractSettings, names []string) string {
 	return b.String()
 }
 
-// applyTotalCharsLimit caps the combined content runes across results in
-// request order. Results that lose content are marked truncated.
+// applyTotalCharsLimit caps the combined content and JSON runes across results
+// in request order. JSON is never partially truncated: when it does not fit
+// the remaining budget it is dropped with a warning and Truncated marker.
 func applyTotalCharsLimit(results []provider.ExtractResult, maxTotal int) {
 	remaining := maxTotal
 	for i := range results {
+		r := &results[i]
+		hasJSON := validJSONPayload(r.JSON)
+		if len(r.JSON) > 0 && !hasJSON {
+			r.JSON = nil
+			r.Warnings = mergeWarnings(r.Warnings, []string{"unusable JSON output discarded"})
+		}
+		if hasJSON {
+			jsonRunes := utf8.RuneCountInString(string(r.JSON))
+			if jsonRunes > remaining {
+				r.JSON = nil
+				hasJSON = false
+				r.Truncated = true
+				r.Warnings = mergeWarnings(r.Warnings, []string{"dropped JSON output: max_total_chars budget exceeded"})
+			} else {
+				remaining -= jsonRunes
+			}
+		}
 		if remaining <= 0 {
-			results[i].Content = ""
-			results[i].Truncated = true
+			hadContent := strings.TrimSpace(r.Content) != ""
+			r.Content = ""
+			if hadContent {
+				r.Truncated = true
+			}
 			continue
 		}
-		if content, did := provider.Truncate(results[i].Content, remaining); did {
-			results[i].Content = content
-			results[i].Truncated = true
-			remaining = 0
+		if content, did := provider.Truncate(r.Content, remaining); did {
+			r.Content = content
+			r.Truncated = true
+			remaining -= utf8.RuneCountInString(content)
+			if remaining < 0 {
+				remaining = 0
+			}
 			continue
 		}
-		remaining -= utf8.RuneCountInString(results[i].Content)
+		remaining -= utf8.RuneCountInString(r.Content)
 	}
 }
 

@@ -2,6 +2,7 @@ package extract_test
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -87,6 +88,51 @@ func (s *stubMapProvider) Queries() []provider.MapQuery {
 	return append([]provider.MapQuery(nil), s.queries...)
 }
 
+// cancelOnJoinContext reports no error to the first caller, starts cancelling
+// on the second Err call while still returning nil for that call, and reports
+// context.Canceled afterward. It exercises the race where a derived chain
+// context cancels between a caller-context check and the next loop check.
+type cancelOnJoinContext struct {
+	done          chan struct{}
+	propagationOK chan struct{}
+	propagateOnce sync.Once
+	mu            sync.Mutex
+	errCalls      int
+}
+
+func newCancelOnJoinContext() *cancelOnJoinContext {
+	return &cancelOnJoinContext{
+		done:          make(chan struct{}),
+		propagationOK: make(chan struct{}),
+	}
+}
+
+func (c *cancelOnJoinContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *cancelOnJoinContext) Done() <-chan struct{}       { return c.done }
+func (c *cancelOnJoinContext) Value(any) any               { return nil }
+
+func (c *cancelOnJoinContext) Err() error {
+	c.mu.Lock()
+	c.errCalls++
+	call := c.errCalls
+	c.mu.Unlock()
+	switch call {
+	case 1:
+		return nil
+	case 2:
+		close(c.done)
+		select {
+		case <-c.propagationOK:
+		case <-time.After(2 * time.Second):
+		}
+		time.Sleep(10 * time.Millisecond)
+		return nil
+	case 3:
+		c.propagateOnce.Do(func() { close(c.propagationOK) })
+	}
+	return context.Canceled
+}
+
 func waitForExtractSingleflightWaiters(t *testing.T, want int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -95,9 +141,7 @@ func waitForExtractSingleflightWaiters(t *testing.T, want int) {
 		n := runtime.Stack(buf, true)
 		count := 0
 		for _, block := range strings.Split(string(buf[:n]), "\n\n") {
-			if strings.Contains(block, "sync.(*WaitGroup).Wait") &&
-				strings.Contains(block, "singleflight.(*Group).Do") &&
-				strings.Contains(block, "(*Aggregator).extractOne") &&
+			if strings.Contains(block, "(*Aggregator).extractOne") &&
 				!strings.Contains(block, "(*Aggregator).runProviders") {
 				count++
 			}
@@ -204,6 +248,26 @@ func TestExtractValidation(t *testing.T) {
 		}
 		if calls.Load() != 0 {
 			t.Fatalf("provider calls = %d, want 0", calls.Load())
+		}
+	})
+
+	t.Run("duplicates are deduped before max URLs is enforced", func(t *testing.T) {
+		t.Parallel()
+		urls := make([]string, 0, extract.MaxURLs+1)
+		for i := range extract.MaxURLs {
+			urls = append(urls, fmt.Sprintf("https://example.com/%d", i))
+		}
+		urls = append(urls, "https://EXAMPLE.COM/0#duplicate")
+		stub := &stubExtractProvider{name: "stub", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 32)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: urls})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Results) != extract.MaxURLs || len(resp.Errors) != 0 {
+			t.Fatalf("results=%d errors=%d, want %d results after dedupe", len(resp.Results), len(resp.Errors), extract.MaxURLs)
 		}
 	})
 
@@ -652,7 +716,9 @@ func TestExtractCappedShortContentQualityGate(t *testing.T) {
 
 	t.Run("short content rejected when max chars does not explain it", func(t *testing.T) {
 		t.Parallel()
-		stub := shortProvider("short text")
+		stub := &stubExtractProvider{name: "stub", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: "https://example.com/page", Content: "short text"}, nil
+		}}
 		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
 		resp, err := agg.Extract(context.Background(), extract.Request{
 			URLs:     []string{"https://example.com/page"},
@@ -667,6 +733,66 @@ func TestExtractCappedShortContentQualityGate(t *testing.T) {
 		msg := resp.Errors[0].Error
 		if !strings.Contains(msg, "low quality content") || !strings.Contains(msg, "content too short") {
 			t.Fatalf("error = %q, want low quality content too short", msg)
+		}
+	})
+
+	t.Run("short content accepted only when cap explains it", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubExtractProvider{name: "stub", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: "https://example.com/page", Content: "short content longer than ten characters"}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{
+			URLs:     []string{"https://example.com/page"},
+			MaxChars: 10,
+		})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Results) != 1 || len(resp.Errors) != 0 {
+			t.Fatalf("results=%+v errors=%+v, want capped result", resp.Results, resp.Errors)
+		}
+		got := resp.Results[0]
+		if got.Content != "short cont" || !got.Truncated {
+			t.Fatalf("result = %+v, want content capped to ten runes", got)
+		}
+	})
+
+	t.Run("short content shorter than cap and untruncated is rejected", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubExtractProvider{name: "stub", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: "https://example.com/page", Content: "tiny"}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{
+			URLs:     []string{"https://example.com/page"},
+			MaxChars: 10,
+		})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Results) != 0 || len(resp.Errors) != 1 ||
+			!strings.Contains(resp.Errors[0].Error, "content too short") {
+			t.Fatalf("results=%+v errors=%+v, want too-short rejection", resp.Results, resp.Errors)
+		}
+	})
+
+	t.Run("content empty after truncation is rejected", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubExtractProvider{name: "stub", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: "https://example.com/page", Content: "   abc"}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{
+			URLs:     []string{"https://example.com/page"},
+			MaxChars: 3,
+		})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Results) != 0 || len(resp.Errors) != 1 ||
+			!strings.Contains(resp.Errors[0].Error, "empty after truncation") {
+			t.Fatalf("results=%+v errors=%+v, want empty-after-truncation rejection", resp.Results, resp.Errors)
 		}
 	})
 
@@ -1080,7 +1206,7 @@ func TestExtractSingleflightCoalesces(t *testing.T) {
 			followerOut[i] = outcome{resp, err}
 		}(i)
 	}
-	waitForExtractSingleflightWaiters(t, followers)
+	waitForExtractSingleflightWaiters(t, followers+1)
 	releaseFn()
 
 	leader := <-leaderDone
@@ -1104,6 +1230,213 @@ func TestExtractSingleflightCoalesces(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("provider calls = %d, want 1", got)
 	}
+}
+
+func TestExtractSingleflightWaiterLifecycle(t *testing.T) {
+	// Not parallel: stack inspection asserts the coalesced callers are waiting.
+	type outcome struct {
+		res provider.ExtractResult
+		err error
+	}
+
+	t.Run("follower survives short leader deadline", func(t *testing.T) {
+		const pageURL = "https://example.com/page"
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseFn()
+		var calls atomic.Int32
+		agg := extract.NewAggregator([]provider.ExtractProvider{
+			&stubExtractProvider{name: "stub", fn: func(ctx context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+				calls.Add(1)
+				entered <- struct{}{}
+				select {
+				case <-release:
+					return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
+				case <-ctx.Done():
+					return provider.ExtractResult{}, ctx.Err()
+				}
+			}},
+		}, 5*time.Second, 0, 16)
+
+		leaderCtx, cancelLeader := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancelLeader()
+		leaderDone := make(chan outcome, 1)
+		go func() {
+			res, err := agg.ExtractOne(leaderCtx, pageURL, extract.ExtractOptions{})
+			leaderDone <- outcome{res, err}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not enter provider")
+		}
+
+		followerDone := make(chan outcome, 1)
+		go func() {
+			res, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{})
+			followerDone <- outcome{res, err}
+		}()
+		waitForExtractSingleflightWaiters(t, 2)
+
+		select {
+		case leader := <-leaderDone:
+			if !errors.Is(leader.err, context.DeadlineExceeded) {
+				t.Fatalf("leader error = %v, want context.DeadlineExceeded", leader.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not finish at its deadline")
+		}
+		select {
+		case follower := <-followerDone:
+			t.Fatalf("follower returned before provider finished: res=%+v err=%v", follower.res, follower.err)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		releaseFn()
+		select {
+		case follower := <-followerDone:
+			if follower.err != nil || follower.res.Provider != "stub" || follower.res.Content != goodExtractContent {
+				t.Fatalf("follower result = %+v err=%v, want shared success", follower.res, follower.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("follower did not finish after provider completed")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("provider calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("leader cancel after first provider failure still lets follower fallback", func(t *testing.T) {
+		const pageURL = "https://example.com/page"
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseFn()
+		var fallbackCalls atomic.Int32
+		agg := extract.NewAggregator([]provider.ExtractProvider{
+			&stubExtractProvider{name: "first", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+				entered <- struct{}{}
+				<-release
+				return provider.ExtractResult{}, errors.New("first failed")
+			}},
+			&stubExtractProvider{name: "fallback", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+				fallbackCalls.Add(1)
+				return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
+			}},
+		}, 5*time.Second, 0, 16)
+
+		leaderCtx, cancelLeader := context.WithCancel(context.Background())
+		defer cancelLeader()
+		leaderDone := make(chan outcome, 1)
+		go func() {
+			res, err := agg.ExtractOne(leaderCtx, pageURL, extract.ExtractOptions{})
+			leaderDone <- outcome{res, err}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first provider was not called")
+		}
+
+		followerDone := make(chan outcome, 1)
+		go func() {
+			res, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{})
+			followerDone <- outcome{res, err}
+		}()
+		waitForExtractSingleflightWaiters(t, 2)
+
+		cancelLeader()
+		select {
+		case leader := <-leaderDone:
+			if !errors.Is(leader.err, context.Canceled) {
+				t.Fatalf("leader error = %v, want context.Canceled", leader.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not return after cancellation")
+		}
+
+		releaseFn()
+		select {
+		case follower := <-followerDone:
+			if follower.err != nil || follower.res.Provider != "fallback" || follower.res.Content != goodExtractContent {
+				t.Fatalf("follower result = %+v err=%v, want fallback success", follower.res, follower.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("follower did not finish after fallback")
+		}
+		if got := fallbackCalls.Load(); got != 1 {
+			t.Fatalf("fallback calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("canceled leader lets fresh caller run provider again", func(t *testing.T) {
+		const pageURL = "https://example.com/page"
+		var calls atomic.Int32
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		oldProviderDone := make(chan struct{})
+
+		agg := extract.NewAggregator([]provider.ExtractProvider{
+			&stubExtractProvider{name: "stub", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+				if calls.Add(1) == 1 {
+					entered <- struct{}{}
+					<-release
+					close(oldProviderDone)
+				}
+				return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
+			}},
+		}, 5*time.Second, 0, 16)
+
+		defer func() {
+			releaseFn()
+			select {
+			case <-oldProviderDone:
+			case <-time.After(2 * time.Second):
+				t.Error("old provider call did not finish after release")
+			}
+		}()
+
+		leaderCtx, cancelLeader := context.WithCancel(context.Background())
+		defer cancelLeader()
+		leaderDone := make(chan outcome, 1)
+		go func() {
+			res, err := agg.ExtractOne(leaderCtx, pageURL, extract.ExtractOptions{})
+			leaderDone <- outcome{res, err}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not enter provider")
+		}
+
+		cancelLeader()
+		select {
+		case leader := <-leaderDone:
+			if !errors.Is(leader.err, context.Canceled) {
+				t.Fatalf("leader error = %v, want context.Canceled", leader.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not return after cancellation")
+		}
+
+		freshCtx, cancelFresh := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelFresh()
+		fresh, err := agg.ExtractOne(freshCtx, pageURL, extract.ExtractOptions{})
+		if err != nil {
+			t.Fatalf("fresh caller error = %v, want success from a new provider call", err)
+		}
+		if fresh.Provider != "stub" || fresh.Content != goodExtractContent {
+			t.Fatalf("fresh caller result = %+v, want stub provider result", fresh)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("provider calls = %d, want 2 (fresh caller must not join canceled flight)", got)
+		}
+	})
 }
 
 func TestExtractTimeoutAndCancellation(t *testing.T) {
@@ -1257,6 +1590,113 @@ func TestExtractTimeoutAndCancellation(t *testing.T) {
 		}
 		if resp != nil {
 			t.Fatalf("response = %+v, want nil when caller canceled", resp)
+		}
+	})
+
+	t.Run("caller cancellation returns promptly without waiting for provider", func(t *testing.T) {
+		t.Parallel()
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseFn()
+
+		agg := extract.NewAggregator([]provider.ExtractProvider{
+			&stubExtractProvider{name: "stub", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+				entered <- struct{}{}
+				<-release
+				return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
+			}},
+		}, 5*time.Second, 0, 16)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := agg.Extract(ctx, extract.Request{URLs: []string{"https://example.com/page"}})
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("provider was not called")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Extract did not return promptly after cancellation")
+		}
+	})
+
+	t.Run("cancellation does not start fallback providers", func(t *testing.T) {
+		t.Parallel()
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseFn()
+		var fallbackCalls atomic.Int32
+		fallbackCalled := make(chan struct{}, 1)
+
+		agg := extract.NewAggregator([]provider.ExtractProvider{
+			&stubExtractProvider{name: "first", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+				entered <- struct{}{}
+				<-release
+				return provider.ExtractResult{}, errors.New("first failed")
+			}},
+			&stubExtractProvider{name: "second", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+				fallbackCalls.Add(1)
+				fallbackCalled <- struct{}{}
+				return provider.ExtractResult{Content: goodExtractContent}, nil
+			}},
+		}, 5*time.Second, 0, 16)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := agg.Extract(ctx, extract.Request{URLs: []string{"https://example.com/page"}})
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first provider was not called")
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+		releaseFn()
+		select {
+		case <-fallbackCalled:
+			t.Fatalf("fallback provider called %d times after caller cancellation", fallbackCalls.Load())
+		case <-time.After(200 * time.Millisecond):
+		}
+	})
+
+	t.Run("chain timeout bounds total per-URL provider work", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		slow := func(name string) provider.ExtractProvider {
+			return &stubExtractProvider{name: name, fn: func(ctx context.Context, _ provider.ExtractQuery) (provider.ExtractResult, error) {
+				calls.Add(1)
+				<-ctx.Done()
+				return provider.ExtractResult{}, ctx.Err()
+			}}
+		}
+		agg := extract.NewAggregator([]provider.ExtractProvider{
+			slow("first"), slow("second"), slow("third"), slow("fourth"),
+		}, 30*time.Millisecond, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{"https://example.com/page"}})
+		if err != nil {
+			t.Fatalf("Extract() top-level error = %v, want nil with per-URL error", err)
+		}
+		if len(resp.Results) != 0 || len(resp.Errors) != 1 {
+			t.Fatalf("response = %+v, want one per-URL error", resp)
+		}
+		if got := calls.Load(); got < 1 || got > 2 {
+			t.Fatalf("provider calls = %d, want 1-2 bounded by overall chain budget", got)
 		}
 	})
 }
@@ -1550,6 +1990,35 @@ func TestExtractDefaultMaxTotalChars(t *testing.T) {
 		}
 	})
 
+	t.Run("truncation leftover budget is reused after trailing whitespace trim", func(t *testing.T) {
+		t.Parallel()
+		first := strings.Repeat("a", 55) + strings.Repeat(" ", 10) + strings.Repeat("b", 35)
+		second := strings.Repeat("z", 60)
+		stub := &stubExtractProvider{name: "stub", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+			if strings.HasSuffix(q.URL, "/one") {
+				return provider.ExtractResult{Content: first}, nil
+			}
+			return provider.ExtractResult{Content: second}, nil
+		}}
+		agg := extract.NewAggregatorWithDefaults([]provider.ExtractProvider{stub}, time.Second, 0, 16, 0)
+		resp, err := agg.Extract(context.Background(), extract.Request{
+			URLs:          []string{"https://example.com/one", "https://example.com/two"},
+			MaxTotalChars: 60,
+		})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Results) != 2 || len(resp.Errors) != 0 {
+			t.Fatalf("response = %+v", resp)
+		}
+		if got := resp.Results[0]; got.Content != strings.Repeat("a", 55) || !got.Truncated {
+			t.Fatalf("result[0] runes=%d truncated=%v, want 55 a's truncated", utf8.RuneCountInString(got.Content), got.Truncated)
+		}
+		if got := resp.Results[1]; got.Content != strings.Repeat("z", 5) || !got.Truncated {
+			t.Fatalf("result[1] runes=%d truncated=%v, want 5 z's reused leftover budget", utf8.RuneCountInString(got.Content), got.Truncated)
+		}
+	})
+
 	t.Run("truncates multibyte content by runes", func(t *testing.T) {
 		t.Parallel()
 		content := strings.Repeat("é", 60)
@@ -1788,23 +2257,34 @@ func TestExtractSchemaOptionsCacheAndValidation(t *testing.T) {
 	t.Run("prompt alone appends json format and schema accepts valid non-object json", func(t *testing.T) {
 		t.Parallel()
 		stub := &stubExtractProvider{name: "stub", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+			if len(q.Schema) > 0 {
+				return provider.ExtractResult{URL: q.URL, JSON: jsontext.Value(`["title"]`)}, nil
+			}
 			return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
 		}}
 		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
-		if _, err := agg.Extract(context.Background(), extract.Request{
+		promptResp, err := agg.Extract(context.Background(), extract.Request{
 			URLs:            []string{pageURL},
 			Formats:         provider.StringList{"markdown"},
 			Prompt:          "Summarize",
 			ExtractionDepth: " Basic ",
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("Extract(prompt) error = %v", err)
 		}
+		if len(promptResp.Errors) != 0 || len(promptResp.Results) != 1 {
+			t.Fatalf("prompt results=%+v errors=%+v, want success", promptResp.Results, promptResp.Errors)
+		}
 		arraySchema := jsontext.Value(`["title"]`)
-		if _, err := agg.Extract(context.Background(), extract.Request{
+		schemaResp, err := agg.Extract(context.Background(), extract.Request{
 			URLs:   []string{pageURL},
 			Schema: arraySchema,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("Extract(array schema) error = %v", err)
+		}
+		if len(schemaResp.Errors) != 0 || len(schemaResp.Results) != 1 || string(schemaResp.Results[0].JSON) != `["title"]` {
+			t.Fatalf("array schema results=%+v errors=%+v, want JSON result", schemaResp.Results, schemaResp.Errors)
 		}
 		queries := stub.Queries()
 		if len(queries) != 2 {
@@ -1842,7 +2322,7 @@ func TestExtractSchemaOptionsCacheAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("schema without json still rejects low quality content", func(t *testing.T) {
+	t.Run("schema without JSON is rejected as no usable content", func(t *testing.T) {
 		t.Parallel()
 		stub := &stubExtractProvider{name: "stub", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
 			return provider.ExtractResult{Content: antiBotExtractContent}, nil
@@ -1853,8 +2333,41 @@ func TestExtractSchemaOptionsCacheAndValidation(t *testing.T) {
 			t.Fatalf("Extract() error = %v", err)
 		}
 		if len(resp.Results) != 0 || len(resp.Errors) != 1 ||
-			!strings.Contains(resp.Errors[0].Error, "low quality content rejected") {
-			t.Fatalf("results=%+v errors=%+v, want low quality rejection", resp.Results, resp.Errors)
+			!strings.Contains(resp.Errors[0].Error, "schema extraction returned no JSON") ||
+			resp.Errors[0].Code != provider.ErrorCodeNoContent {
+			t.Fatalf("results=%+v errors=%+v, want schema JSON failure", resp.Results, resp.Errors)
+		}
+	})
+
+	t.Run("duplicate keys accepted in schema and payload JSON", func(t *testing.T) {
+		t.Parallel()
+		dupSchema := json.RawMessage(`{"type":"object","type":"object","properties":{"title":{"type":"string","type":"string"}}}`)
+		dupJSON := json.RawMessage(`{"title":"Hello","title":"World"}`)
+		stub := &stubExtractProvider{name: "stub", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: q.URL, JSON: dupJSON}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{
+			URLs:          []string{pageURL},
+			Schema:        dupSchema,
+			MaxTotalChars: 100,
+		})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 {
+			t.Fatalf("results=%+v errors=%+v, want duplicate-key JSON accepted", resp.Results, resp.Errors)
+		}
+		got := resp.Results[0]
+		if string(got.JSON) != string(dupJSON) || got.Content != `{"title":"Hello","title":"World"}` {
+			t.Fatalf("result = %+v, want duplicate-key JSON preserved and compacted", got)
+		}
+		queries := stub.Queries()
+		if len(queries) != 1 || string(queries[0].Schema) != string(dupSchema) {
+			t.Fatalf("queries = %+v, want duplicate-key schema forwarded", queries)
+		}
+		if _, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{Schema: dupSchema}); err != nil {
+			t.Fatalf("ExtractOne duplicate schema error = %v", err)
 		}
 	})
 
@@ -1899,7 +2412,7 @@ func TestExtractSchemaOptionsCacheAndValidation(t *testing.T) {
 	t.Run("cache key separates schema prompt and normalized depth", func(t *testing.T) {
 		t.Parallel()
 		stub := &stubExtractProvider{name: "stub", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
-			return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
+			return provider.ExtractResult{URL: q.URL, Content: goodExtractContent, JSON: jsontext.Value(`{"ok":true}`)}, nil
 		}}
 		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, time.Minute, 64)
 		schemaA := jsontext.Value(`{"type":"object","properties":{"a":{"type":"string"}}}`)
@@ -1946,6 +2459,376 @@ func TestExtractSchemaOptionsCacheAndValidation(t *testing.T) {
 	})
 }
 
+func TestExtractCapabilityNegotiation(t *testing.T) {
+	t.Parallel()
+	const pageURL = "https://example.com/page"
+	schema := jsontext.Value(`{"type":"object","properties":{"title":{"type":"string"}}}`)
+
+	t.Run("hard requirements filter the provider chain for schema prompt and json", func(t *testing.T) {
+		t.Parallel()
+		run := func(t *testing.T, req extract.Request) (int, int, provider.ExtractQuery, *extract.Response) {
+			t.Helper()
+			var nativeCalls, firecrawlCalls atomic.Int32
+			nativeStub := &stubExtractProvider{name: "native", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+				nativeCalls.Add(1)
+				return provider.ExtractResult{Content: goodExtractContent}, nil
+			}}
+			fireStub := &stubExtractProvider{name: "firecrawl", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+				firecrawlCalls.Add(1)
+				return provider.ExtractResult{URL: q.URL, JSON: jsontext.Value(`{"title":"Hello","ok":true}`)}, nil
+			}}
+			agg := extract.NewAggregator([]provider.ExtractProvider{nativeStub, fireStub}, time.Second, 0, 16)
+			resp, err := agg.Extract(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Extract() error = %v", err)
+			}
+			fireQueries := fireStub.Queries()
+			if len(fireQueries) != 1 {
+				t.Fatalf("firecrawl queries = %d, want 1", len(fireQueries))
+			}
+			return int(nativeCalls.Load()), int(firecrawlCalls.Load()), fireQueries[0], resp
+		}
+
+		t.Run("schema selects only schema-capable provider", func(t *testing.T) {
+			t.Parallel()
+			nativeCalls, fireCalls, q, resp := run(t, extract.Request{URLs: []string{pageURL}, Schema: schema})
+			if nativeCalls != 0 || fireCalls != 1 {
+				t.Fatalf("calls native=%d firecrawl=%d, want 0/1", nativeCalls, fireCalls)
+			}
+			if string(q.Schema) != string(schema) || len(q.Formats) != 1 || q.Formats[0] != "json" {
+				t.Fatalf("query = %+v, want schema and json format", q)
+			}
+			if len(resp.Errors) != 0 || len(resp.Results) != 1 || resp.Results[0].Provider != "firecrawl" {
+				t.Fatalf("response = %+v", resp)
+			}
+		})
+
+		t.Run("prompt selects only prompt-capable provider", func(t *testing.T) {
+			t.Parallel()
+			nativeCalls, fireCalls, q, resp := run(t, extract.Request{URLs: []string{pageURL}, Prompt: "Extract title"})
+			if nativeCalls != 0 || fireCalls != 1 {
+				t.Fatalf("calls native=%d firecrawl=%d, want 0/1", nativeCalls, fireCalls)
+			}
+			if q.Prompt != "Extract title" || len(q.Formats) != 1 || q.Formats[0] != "json" {
+				t.Fatalf("query = %+v, want prompt and json format", q)
+			}
+			if len(resp.Errors) != 0 || len(resp.Results) != 1 {
+				t.Fatalf("response = %+v", resp)
+			}
+		})
+
+		t.Run("json format selects only json-capable provider", func(t *testing.T) {
+			t.Parallel()
+			nativeCalls, fireCalls, q, resp := run(t, extract.Request{URLs: []string{pageURL}, Formats: provider.StringList{"json"}})
+			if nativeCalls != 0 || fireCalls != 1 {
+				t.Fatalf("calls native=%d firecrawl=%d, want 0/1", nativeCalls, fireCalls)
+			}
+			if len(q.Formats) != 1 || q.Formats[0] != "json" {
+				t.Fatalf("query formats = %v, want [json]", q.Formats)
+			}
+			if len(resp.Errors) != 0 || len(resp.Results) != 1 {
+				t.Fatalf("response = %+v", resp)
+			}
+		})
+	})
+
+	t.Run("no eligible configured provider returns actionable client error", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		nativeStub := &stubExtractProvider{name: "native", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			calls.Add(1)
+			return provider.ExtractResult{Content: goodExtractContent}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{nativeStub}, time.Second, 0, 16)
+		for _, tc := range []struct {
+			name string
+			req  extract.Request
+			want string
+		}{
+			{name: "schema unavailable", req: extract.Request{URLs: []string{pageURL}, Schema: schema}, want: "schema"},
+			{name: "prompt unavailable", req: extract.Request{URLs: []string{pageURL}, Prompt: "Summarize"}, want: "prompt"},
+			{name: "json format unavailable", req: extract.Request{URLs: []string{pageURL}, Formats: provider.StringList{"json"}}, want: "json format"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				resp, err := agg.Extract(context.Background(), tc.req)
+				if resp != nil {
+					t.Fatalf("response = %+v, want nil", resp)
+				}
+				var inv *extract.InvalidRequestError
+				if !errors.As(err, &inv) {
+					t.Fatalf("error = %v, want *InvalidRequestError", err)
+				}
+				if !strings.Contains(inv.Message, "firecrawl") || !strings.Contains(inv.Message, tc.want) {
+					t.Fatalf("error = %q, want capability %q and actionable firecrawl hint", inv.Message, tc.want)
+				}
+			})
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("native calls = %d, want 0", calls.Load())
+		}
+
+		explicit := extract.Request{URLs: []string{pageURL}, Provider: "native", Schema: schema}
+		_, err := agg.Extract(context.Background(), explicit)
+		var inv *extract.InvalidRequestError
+		if !errors.As(err, &inv) || !strings.Contains(inv.Message, `provider "native"`) ||
+			!strings.Contains(inv.Message, "schema") || !strings.Contains(inv.Message, "firecrawl") {
+			t.Fatalf("explicit error = %v, want actionable capability error", err)
+		}
+		if _, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{Schema: schema}); !errors.As(err, &inv) {
+			t.Fatalf("ExtractOne error = %v, want *InvalidRequestError", err)
+		}
+	})
+
+	t.Run("known unconfigured provider is distinguished from unknown", func(t *testing.T) {
+		t.Parallel()
+		agg := extract.NewAggregator([]provider.ExtractProvider{&stubExtractProvider{name: "native"}}, time.Second, 0, 16)
+		_, err := agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Provider: "firecrawl"})
+		var unknown *extract.UnknownProviderError
+		if !errors.As(err, &unknown) || unknown.Name != "firecrawl" ||
+			!strings.Contains(err.Error(), "not configured") || strings.Contains(err.Error(), "unknown") {
+			t.Fatalf("unconfigured error = %v", err)
+		}
+		_, err = agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Providers: []string{"firecrawl"}})
+		if !errors.As(err, &unknown) || !strings.Contains(err.Error(), "not configured") {
+			t.Fatalf("unconfigured filter error = %v", err)
+		}
+		_, err = agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Provider: "nope"})
+		if !errors.As(err, &unknown) || unknown.Name != "nope" ||
+			!strings.Contains(err.Error(), `unknown extract provider "nope"`) {
+			t.Fatalf("unknown error = %v", err)
+		}
+
+		_, err = agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Provider: "arxiv"})
+		if !errors.As(err, &unknown) || unknown.Name != "arxiv" ||
+			!strings.Contains(err.Error(), "does not support extract") || strings.Contains(err.Error(), "not configured") {
+			t.Fatalf("incompatible extract provider error = %v", err)
+		}
+		_, err = agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Providers: []string{"arxiv"}})
+		if !errors.As(err, &unknown) || !strings.Contains(err.Error(), "does not support extract") {
+			t.Fatalf("incompatible extract filter error = %v", err)
+		}
+		_, err = agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{Providers: []string{"arxiv"}})
+		if !errors.As(err, &unknown) || !strings.Contains(err.Error(), "does not support extract") {
+			t.Fatalf("incompatible ExtractOne filter error = %v", err)
+		}
+	})
+
+	t.Run("soft capability mismatches translate and warn", func(t *testing.T) {
+		t.Parallel()
+		epochal := &stubExtractProvider{name: "epochal", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{epochal}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{
+			URLs:            []string{pageURL},
+			Formats:         provider.StringList{"html"},
+			OnlyMainContent: new(false),
+			ForceFresh:      true,
+			ExtractionDepth: "advanced",
+		})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 {
+			t.Fatalf("results=%+v errors=%+v", resp.Results, resp.Errors)
+		}
+		q := epochal.Queries()[0]
+		if len(q.Formats) != 1 || q.Formats[0] != "markdown" || q.Depth != "" || !q.ForceFresh || !q.OnlyMainContent {
+			t.Fatalf("query = %+v, want translated formats, cleared depth, supported force_fresh, forced main-only", q)
+		}
+		warnings := strings.Join(resp.Results[0].Warnings, " | ")
+		for _, want := range []string{`format "html"`, `using "markdown"`, "full_page", "extraction_depth"} {
+			if !strings.Contains(warnings, want) {
+				t.Fatalf("warnings = %q, want %q", warnings, want)
+			}
+		}
+		if strings.Contains(warnings, "force_fresh") {
+			t.Fatalf("warnings = %q, force_fresh is supported by epochal", warnings)
+		}
+
+		nativeStub := &stubExtractProvider{name: "native", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
+		}}
+		nativeAgg := extract.NewAggregator([]provider.ExtractProvider{nativeStub}, time.Second, 0, 16)
+		nativeResp, err := nativeAgg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, ForceFresh: true})
+		if err != nil {
+			t.Fatalf("native Extract() error = %v", err)
+		}
+		if len(nativeResp.Results) != 1 {
+			t.Fatalf("native response = %+v", nativeResp)
+		}
+		if q := nativeStub.Queries()[0]; q.ForceFresh {
+			t.Fatalf("native query ForceFresh = true, want cleared unsupported flag")
+		}
+		if joined := strings.Join(nativeResp.Results[0].Warnings, " | "); !strings.Contains(joined, "force_fresh") {
+			t.Fatalf("native warnings = %q, want force_fresh warning", joined)
+		}
+
+		you := &stubExtractProvider{name: "you", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
+		}}
+		youAgg := extract.NewAggregator([]provider.ExtractProvider{you}, time.Second, 0, 16)
+		youResp, err := youAgg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Formats: provider.StringList{"text"}})
+		if err != nil {
+			t.Fatalf("you Extract() error = %v", err)
+		}
+		if q := you.Queries()[0]; len(q.Formats) != 1 || q.Formats[0] != "markdown" {
+			t.Fatalf("you query formats = %v, want translated markdown", q.Formats)
+		}
+		if len(youResp.Results) != 1 || !strings.Contains(strings.Join(youResp.Results[0].Warnings, " "), `format "text"`) {
+			t.Fatalf("you response = %+v, want text format warning", youResp)
+		}
+	})
+
+	t.Run("schema provider missing JSON fails and continues to next provider", func(t *testing.T) {
+		t.Parallel()
+		var firstCalls, secondCalls atomic.Int32
+		first := &stubExtractProvider{name: "firecrawl", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			firstCalls.Add(1)
+			return provider.ExtractResult{URL: pageURL, Content: goodExtractContent}, nil
+		}}
+		second := &stubExtractProvider{name: "firecrawl", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			secondCalls.Add(1)
+			return provider.ExtractResult{URL: pageURL, JSON: jsontext.Value(`{"title":"fallback"}`)}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{first, second}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Schema: schema})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 || string(resp.Results[0].JSON) != `{"title":"fallback"}` {
+			t.Fatalf("response = %+v, want second provider JSON result", resp)
+		}
+		if firstCalls.Load() != 1 || secondCalls.Load() != 1 {
+			t.Fatalf("calls first=%d second=%d, want both once", firstCalls.Load(), secondCalls.Load())
+		}
+
+		onlyMissing := &stubExtractProvider{name: "firecrawl", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: pageURL, Content: goodExtractContent}, nil
+		}}
+		missingAgg := extract.NewAggregator([]provider.ExtractProvider{onlyMissing}, time.Second, 0, 16)
+		missingResp, err := missingAgg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Schema: schema})
+		if err != nil {
+			t.Fatalf("missing Extract() error = %v", err)
+		}
+		if len(missingResp.Results) != 0 || len(missingResp.Errors) != 1 ||
+			!strings.Contains(missingResp.Errors[0].Error, "schema extraction returned no JSON") {
+			t.Fatalf("response = %+v, want schema JSON failure error", missingResp)
+		}
+	})
+
+	t.Run("invalid JSON output is discarded", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubExtractProvider{name: "stub", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: pageURL, Content: goodExtractContent, JSON: jsontext.Value(`{"broken"`)}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 {
+			t.Fatalf("response = %+v", resp)
+		}
+		got := resp.Results[0]
+		if len(got.JSON) != 0 || got.Content != goodExtractContent ||
+			!strings.Contains(strings.Join(got.Warnings, " "), "unusable JSON output discarded") {
+			t.Fatalf("result = %+v, want invalid JSON dropped with warning", got)
+		}
+	})
+}
+
+func TestExtractJSONBudgetAndReClamp(t *testing.T) {
+	t.Parallel()
+
+	t.Run("re-clamps provider content even when provider marks truncated", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubExtractProvider{name: "stub", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{Content: strings.Repeat("x", 100), Truncated: true}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{"https://example.com/page"}, MaxChars: 20})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Results) != 1 || resp.Results[0].Content != strings.Repeat("x", 20) || !resp.Results[0].Truncated {
+			t.Fatalf("result = %+v, want content re-clamped to 20 runes", resp.Results)
+		}
+	})
+
+	t.Run("max_total_chars drops JSON that does not fit with warning", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubExtractProvider{name: "stub", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{JSON: jsontext.Value(`{"title":"hello world"}`)}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{
+			URLs:          []string{"https://example.com/page"},
+			MaxTotalChars: 10,
+		})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Results) != 1 || len(resp.Errors) != 0 {
+			t.Fatalf("response = %+v", resp)
+		}
+		got := resp.Results[0]
+		if len(got.JSON) != 0 || !got.Truncated || utf8.RuneCountInString(got.Content) != 10 ||
+			!strings.Contains(strings.Join(got.Warnings, " "), "dropped JSON output") {
+			t.Fatalf("result = %+v, want JSON dropped truncated content warning", got)
+		}
+	})
+
+	t.Run("fits JSON before truncating content and preserves valid JSON", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubExtractProvider{name: "stub", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{Content: strings.Repeat("x", 20), JSON: jsontext.Value(`{"a":1}`)}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{
+			URLs:          []string{"https://example.com/page"},
+			MaxTotalChars: 10,
+		})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Results) != 1 {
+			t.Fatalf("response = %+v", resp)
+		}
+		got := resp.Results[0]
+		if string(got.JSON) != `{"a":1}` || !json.Valid(got.JSON) || got.Content != "xxx" || !got.Truncated {
+			t.Fatalf("result = %+v, want valid JSON kept and content truncated to remaining budget", got)
+		}
+	})
+
+	t.Run("aggregate budget tracks JSON across results", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubExtractProvider{name: "stub", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{JSON: jsontext.Value(`{"a":1}`)}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{
+			URLs:          []string{"https://example.com/one", "https://example.com/two"},
+			MaxTotalChars: 14,
+		})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Results) != 2 {
+			t.Fatalf("response = %+v", resp)
+		}
+		if string(resp.Results[0].JSON) != `{"a":1}` || resp.Results[0].Truncated {
+			t.Fatalf("result[0] = %+v, want intact JSON within budget", resp.Results[0])
+		}
+		second := resp.Results[1]
+		if len(second.JSON) != 0 || !second.Truncated ||
+			!strings.Contains(strings.Join(second.Warnings, " "), "dropped JSON output") {
+			t.Fatalf("result[1] = %+v, want JSON dropped after budget exhausted", second)
+		}
+	})
+}
+
 func TestMapSelectionFilterFailoverAndErrors(t *testing.T) {
 	t.Parallel()
 	const targetURL = "https://example.com/site"
@@ -1987,18 +2870,253 @@ func TestMapSelectionFilterFailoverAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("zero results is success with non-nil slice", func(t *testing.T) {
+	t.Run("empty results are a soft failure that tries the next map provider", func(t *testing.T) {
+		t.Parallel()
+		first := &stubMapProvider{name: "first", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return nil, nil
+		}}
+		second := &stubMapProvider{name: "second", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return []provider.MapResult{{URL: "https://example.com/page"}}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{first, second}, time.Second, 0, 16)
+		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL})
+		if err != nil {
+			t.Fatalf("Map() error = %v", err)
+		}
+		if resp == nil || resp.Provider != "second" || len(resp.Results) != 1 || resp.Results[0].URL != "https://example.com/page" {
+			t.Fatalf("response = %+v, want second provider result", resp)
+		}
+		if len(first.Queries()) != 1 || len(second.Queries()) != 1 {
+			t.Fatalf("calls first=%d second=%d, want both once", len(first.Queries()), len(second.Queries()))
+		}
+	})
+
+	t.Run("all empty results return typed MapError attempts", func(t *testing.T) {
 		t.Parallel()
 		stub := &stubMapProvider{name: "alpha", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
 			return nil, nil
 		}}
 		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
 		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL})
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		var mapErr *extract.MapError
+		if !errors.As(err, &mapErr) {
+			t.Fatalf("error = %v, want *MapError", err)
+		}
+		if len(mapErr.Attempts) != 1 || mapErr.Attempts[0].Provider != "alpha" ||
+			mapErr.Attempts[0].Code != provider.ErrorCodeNoContent ||
+			!strings.Contains(err.Error(), "no usable in-scope URLs") {
+			t.Fatalf("error = %v attempts=%+v", err, mapErr.Attempts)
+		}
+	})
+
+	t.Run("map providers follow registry order independent of configured extract order", func(t *testing.T) {
+		t.Parallel()
+		firecrawlStub := &stubMapProvider{name: "firecrawl", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return []provider.MapResult{{URL: "https://example.com/from-firecrawl"}}, nil
+		}}
+		tavilyStub := &stubMapProvider{name: "tavily", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return []provider.MapResult{{URL: "https://example.com/from-tavily"}}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{tavilyStub, firecrawlStub}, time.Second, 0, 16)
+		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL})
 		if err != nil {
 			t.Fatalf("Map() error = %v", err)
 		}
-		if resp == nil || resp.Provider != "alpha" || resp.Results == nil || len(resp.Results) != 0 {
-			t.Fatalf("response = %+v, want empty non-nil results", resp)
+		if resp == nil || resp.Provider != "firecrawl" || len(resp.Results) != 1 || resp.Results[0].URL != "https://example.com/from-firecrawl" {
+			t.Fatalf("response = %+v, want firecrawl first by registry order", resp)
+		}
+		if len(firecrawlStub.Queries()) != 1 || len(tavilyStub.Queries()) != 0 {
+			t.Fatalf("calls firecrawl=%d tavily=%d, want firecrawl only", len(firecrawlStub.Queries()), len(tavilyStub.Queries()))
+		}
+
+		agg2 := extract.NewAggregator([]provider.ExtractProvider{tavilyStub, firecrawlStub}, time.Second, 0, 16)
+		resp, err = agg2.Map(context.Background(), extract.MapRequest{
+			URL:       targetURL,
+			Providers: []string{"tavily", "firecrawl"},
+		})
+		if err != nil {
+			t.Fatalf("Map(filtered) error = %v", err)
+		}
+		if resp == nil || resp.Provider != "firecrawl" {
+			t.Fatalf("filtered response = %+v, want firecrawl first by registry order", resp)
+		}
+	})
+
+	t.Run("map caps skip unsupported force_fresh providers", func(t *testing.T) {
+		t.Parallel()
+		tavilyStub := &stubMapProvider{name: "tavily"}
+		agg := extract.NewAggregator([]provider.ExtractProvider{tavilyStub}, time.Second, 0, 16)
+		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL, ForceFresh: true})
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		var inv *extract.InvalidRequestError
+		if !errors.As(err, &inv) || !strings.Contains(inv.Message, "force_fresh") || !strings.Contains(inv.Message, "firecrawl") {
+			t.Fatalf("error = %v, want actionable capability error", err)
+		}
+		if len(tavilyStub.Queries()) != 0 {
+			t.Fatalf("tavily calls = %d, want 0", len(tavilyStub.Queries()))
+		}
+
+		firecrawlStub := &stubMapProvider{name: "firecrawl"}
+		agg2 := extract.NewAggregator([]provider.ExtractProvider{tavilyStub, firecrawlStub}, time.Second, 0, 16)
+		resp, err = agg2.Map(context.Background(), extract.MapRequest{URL: targetURL, ForceFresh: true})
+		if err != nil {
+			t.Fatalf("Map(force fresh) error = %v", err)
+		}
+		if resp == nil || resp.Provider != "firecrawl" {
+			t.Fatalf("response = %+v, want firecrawl", resp)
+		}
+		if len(tavilyStub.Queries()) != 0 || len(firecrawlStub.Queries()) != 1 || !firecrawlStub.Queries()[0].ForceFresh {
+			t.Fatalf("queries tavily=%d firecrawl=%+v, want firecrawl force fresh only", len(tavilyStub.Queries()), firecrawlStub.Queries())
+		}
+	})
+
+	t.Run("map caps reject include_subdomains on tavily and use firecrawl", func(t *testing.T) {
+		t.Parallel()
+		tavilyStub := &stubMapProvider{name: "tavily"}
+		agg := extract.NewAggregator([]provider.ExtractProvider{tavilyStub}, time.Second, 0, 16)
+		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL, IncludeSubdomains: true})
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		var inv *extract.InvalidRequestError
+		if !errors.As(err, &inv) || !strings.Contains(inv.Message, "include_subdomains") || !strings.Contains(inv.Message, "firecrawl") {
+			t.Fatalf("error = %v, want actionable include_subdomains capability error", err)
+		}
+		if len(tavilyStub.Queries()) != 0 {
+			t.Fatalf("tavily calls = %d, want 0", len(tavilyStub.Queries()))
+		}
+
+		firecrawlStub := &stubMapProvider{name: "firecrawl"}
+		agg2 := extract.NewAggregator([]provider.ExtractProvider{tavilyStub, firecrawlStub}, time.Second, 0, 16)
+		resp, err = agg2.Map(context.Background(), extract.MapRequest{URL: targetURL, IncludeSubdomains: true})
+		if err != nil {
+			t.Fatalf("Map(include subdomains) error = %v", err)
+		}
+		if resp == nil || resp.Provider != "firecrawl" {
+			t.Fatalf("response = %+v, want firecrawl", resp)
+		}
+		if len(tavilyStub.Queries()) != 0 || len(firecrawlStub.Queries()) != 1 || !firecrawlStub.Queries()[0].IncludeSubdomains {
+			t.Fatalf("queries tavily=%d firecrawl=%+v, want firecrawl include_subdomains only", len(tavilyStub.Queries()), firecrawlStub.Queries())
+		}
+	})
+
+	t.Run("map results are deduped and filtered to requested host scope", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubMapProvider{name: "alpha", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return []provider.MapResult{
+				{URL: "https://example.com/a#frag"},
+				{URL: "https://example.com/a/"},
+				{URL: "https://www.example.com/b", Title: "B"},
+				{URL: "https://blog.example.com/c"},
+				{URL: "https://external.test/d"},
+				{URL: "not-a-url"},
+			}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL})
+		if err != nil {
+			t.Fatalf("Map() error = %v", err)
+		}
+		want := []string{"https://example.com/a", "https://www.example.com/b"}
+		if resp == nil || len(resp.Results) != len(want) {
+			t.Fatalf("response = %+v, want %v", resp, want)
+		}
+		for i, url := range want {
+			if resp.Results[i].URL != url {
+				t.Fatalf("results[%d] = %+v, want %q", i, resp.Results[i], url)
+			}
+		}
+
+		subResp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL, IncludeSubdomains: true})
+		if err != nil {
+			t.Fatalf("Map(include subdomains) error = %v", err)
+		}
+		wantSub := []string{"https://example.com/a", "https://www.example.com/b", "https://blog.example.com/c"}
+		if subResp == nil || len(subResp.Results) != len(wantSub) {
+			t.Fatalf("subdomain response = %+v, want %v", subResp, wantSub)
+		}
+		for i, url := range wantSub {
+			if subResp.Results[i].URL != url {
+				t.Fatalf("subdomain results[%d] = %+v, want %q", i, subResp.Results[i], url)
+			}
+		}
+	})
+
+	t.Run("deduped map results return normalized URLs", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubMapProvider{name: "alpha", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return []provider.MapResult{
+				{URL: "https://EXAMPLE.com/a/?utm_source=news#frag", Title: "A"},
+				{URL: "https://example.com/a/", Title: "duplicate"},
+				{URL: "https://example.com/b/?b=2&a=1#top", Title: "B"},
+			}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL})
+		if err != nil {
+			t.Fatalf("Map() error = %v", err)
+		}
+		want := []provider.MapResult{
+			{URL: "https://example.com/a", Title: "A"},
+			{URL: "https://example.com/b?a=1&b=2", Title: "B"},
+		}
+		if resp == nil || !slices.Equal(resp.Results, want) {
+			t.Fatalf("response = %+v, want normalized deduped results %+v", resp, want)
+		}
+	})
+
+	t.Run("www prefix is not stripped from dotless hosts", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubMapProvider{name: "alpha", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return []provider.MapResult{
+				{URL: "https://www.com/page"},
+				{URL: "https://com/other"},
+				{URL: "https://sub.www.com/deep"},
+			}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: "https://www.com/site"})
+		if err != nil {
+			t.Fatalf("Map() error = %v", err)
+		}
+		if resp == nil || len(resp.Results) != 1 || resp.Results[0].URL != "https://www.com/page" {
+			t.Fatalf("response = %+v, want only www.com result", resp)
+		}
+		subResp, err := agg.Map(context.Background(), extract.MapRequest{URL: "https://www.com/site", IncludeSubdomains: true})
+		if err != nil {
+			t.Fatalf("Map(include subdomains) error = %v", err)
+		}
+		wantSub := []string{"https://www.com/page", "https://sub.www.com/deep"}
+		if subResp == nil || len(subResp.Results) != len(wantSub) {
+			t.Fatalf("subdomain response = %+v, want %v", subResp, wantSub)
+		}
+		for i, want := range wantSub {
+			if subResp.Results[i].URL != want {
+				t.Fatalf("subdomain results[%d] = %+v, want %q", i, subResp.Results[i], want)
+			}
+		}
+	})
+
+	t.Run("out-of-scope results are a soft failure that falls through", func(t *testing.T) {
+		t.Parallel()
+		externalOnly := &stubMapProvider{name: "first", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return []provider.MapResult{{URL: "https://external.test/page"}}, nil
+		}}
+		fallback := &stubMapProvider{name: "second", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return []provider.MapResult{{URL: "https://example.com/ok"}}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{externalOnly, fallback}, time.Second, 0, 16)
+		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL})
+		if err != nil {
+			t.Fatalf("Map() error = %v", err)
+		}
+		if resp == nil || resp.Provider != "second" || len(resp.Results) != 1 || resp.Results[0].URL != "https://example.com/ok" {
+			t.Fatalf("response = %+v, want fallback provider result", resp)
 		}
 	})
 
@@ -2097,6 +3215,71 @@ func TestMapSelectionFilterFailoverAndErrors(t *testing.T) {
 				t.Fatalf("providers=%d error = %v, want ErrNoProviders", len(provs), err)
 			}
 		}
+
+		agg := extract.NewAggregator([]provider.ExtractProvider{&stubExtractProvider{name: "native"}}, time.Second, 0, 16)
+		for _, req := range []extract.MapRequest{
+			{URL: targetURL, Provider: "exa"},
+			{URL: targetURL, Providers: []string{"exa"}},
+		} {
+			_, err := agg.Map(context.Background(), req)
+			var unknown *extract.UnknownProviderError
+			if !errors.As(err, &unknown) || !strings.Contains(err.Error(), "does not support map") ||
+				strings.Contains(err.Error(), "not configured") {
+				t.Fatalf("incompatible map provider error = %v", err)
+			}
+		}
+	})
+
+	t.Run("canceled chain returns context error instead of ErrNoProviders", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubMapProvider{name: "alpha"}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		ctx := newCancelOnJoinContext()
+		resp, err := agg.Map(ctx, extract.MapRequest{URL: targetURL})
+		if resp != nil {
+			t.Fatalf("Map() response = %+v, want nil", resp)
+		}
+		if !errors.Is(err, context.Canceled) || errors.Is(err, extract.ErrNoProviders) {
+			t.Fatalf("Map() error = %v, want context.Canceled", err)
+		}
+		if len(stub.Queries()) != 0 {
+			t.Fatalf("map provider calls = %d, want 0", len(stub.Queries()))
+		}
+	})
+
+	t.Run("caller cancellation returns promptly during map", func(t *testing.T) {
+		t.Parallel()
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseFn()
+		stub := &stubMapProvider{name: "alpha", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			entered <- struct{}{}
+			<-release
+			return nil, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := agg.Map(ctx, extract.MapRequest{URL: targetURL})
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("map provider was not called")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Map() error = %v, want context.Canceled", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("Map did not return promptly after cancellation")
+		}
 	})
 
 	t.Run("invalid URL rejected before provider calls", func(t *testing.T) {
@@ -2122,14 +3305,14 @@ func TestMapSelectionFilterFailoverAndErrors(t *testing.T) {
 			return nil, &provider.HTTPError{Provider: "first", Status: http.StatusServiceUnavailable, Body: "down", Retryable: true}
 		}}
 		second := &stubMapProvider{name: "second", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
-			return []provider.MapResult{{URL: "https://ok.test/page"}}, nil
+			return []provider.MapResult{{URL: "https://example.com/page"}}, nil
 		}}
 		agg := extract.NewAggregator([]provider.ExtractProvider{first, second}, time.Second, 0, 16)
 		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL})
 		if err != nil {
 			t.Fatalf("Map() error = %v", err)
 		}
-		if resp == nil || resp.Provider != "second" || len(resp.Results) != 1 || resp.Results[0].URL != "https://ok.test/page" {
+		if resp == nil || resp.Provider != "second" || len(resp.Results) != 1 || resp.Results[0].URL != "https://example.com/page" {
 			t.Fatalf("response = %+v, want second provider result", resp)
 		}
 		if len(first.Queries()) != 1 || len(second.Queries()) != 1 {
@@ -2216,7 +3399,7 @@ func TestExtractTypedProviderErrors(t *testing.T) {
 				RetryAfter: 30 * time.Second,
 			}
 		}}
-		agg := extract.NewAggregator([]provider.ExtractProvider{slow, limited}, 25*time.Millisecond, 0, 16)
+		agg := extract.NewAggregator([]provider.ExtractProvider{slow, limited}, 200*time.Millisecond, 0, 16)
 		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}})
 		if err != nil {
 			t.Fatalf("Extract() top-level error = %v, want nil with per-URL error", err)

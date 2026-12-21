@@ -8,9 +8,11 @@ import (
 )
 
 const (
-	previewRunes     = 1200
-	minContentRunes  = 50
-	lowQualityCutoff = 0.3
+	previewRunes            = 1200
+	minContentRunes         = 50
+	lowQualityCutoff        = 0.3
+	substantiveContentRunes = 300
+	markerNearStartRunes    = 200
 )
 
 // Quality describes how usable extracted page content is.
@@ -69,8 +71,19 @@ var antiBotPrefixes = [...]qualityMarker{
 	{"please verify", "verification challenge"},
 }
 
+// weakMarkers are common phrases that also appear in ordinary documentation.
+// For substantive content they only trigger rejection together with other
+// anti-bot evidence.
+var weakMarkers = map[string]struct{}{
+	"oops! that page doesn't exist or is private": {},
+	"please enable cookies":                       {},
+	"javascript is required":                      {},
+}
+
 // AnalyzeQuality classifies extracted content and reports anti-bot pages,
-// empty bodies, placeholder shells, and too-short content.
+// empty bodies, placeholder shells, and too-short content. Short pages are
+// checked aggressively; long substantive content requires stronger evidence
+// such as multiple markers or a strong challenge marker near the start.
 func AnalyzeQuality(content, rawURL string) Quality {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
@@ -78,17 +91,44 @@ func AnalyzeQuality(content, rawURL string) Quality {
 	}
 
 	preview := normalizedPreview(content, previewRunes)
-	if q, ok := checkSuspiciousMarkers(preview); ok {
-		return q
+	runeLen := utf8.RuneCountInString(trimmed)
+	markerMatches := findSuspiciousMarkers(preview)
+	prefixMatches := findAntiBotPrefixes(preview)
+
+	if runeLen <= substantiveContentRunes {
+		if len(markerMatches) > 0 {
+			return qualityForMarker(markerMatches[0].marker)
+		}
+		if len(prefixMatches) > 0 {
+			return qualityForPrefix(prefixMatches[0])
+		}
+		if q, ok := checkGitHubBlobShell(rawURL, preview); ok {
+			return q
+		}
+		if runeLen < minContentRunes {
+			return Quality{Score: 0.2, Reason: "content too short", IsEmpty: true}
+		}
+		return Quality{Score: 1, Reason: "", IsAntiBot: false, IsEmpty: false}
 	}
-	if q, ok := checkAntiBotPrefixes(preview); ok {
-		return q
+
+	if len(markerMatches) >= 2 {
+		return qualityForMarker(markerMatches[0].marker)
+	}
+	if len(markerMatches) >= 1 && len(prefixMatches) >= 1 {
+		return qualityForMarker(markerMatches[0].marker)
+	}
+	for _, prefix := range prefixMatches {
+		if prefix.text == "hcaptcha hcaptcha " {
+			return qualityForPrefix(prefix)
+		}
+	}
+	for _, match := range markerMatches {
+		if match.runePos < markerNearStartRunes && !isWeakMarker(match.marker) {
+			return qualityForMarker(match.marker)
+		}
 	}
 	if q, ok := checkGitHubBlobShell(rawURL, preview); ok {
 		return q
-	}
-	if utf8.RuneCountInString(trimmed) < minContentRunes {
-		return Quality{Score: 0.2, Reason: "content too short", IsEmpty: true}
 	}
 	return Quality{Score: 1, Reason: "", IsAntiBot: false, IsEmpty: false}
 }
@@ -101,32 +141,55 @@ func isAntiBotIssue(issue string) bool {
 		strings.Contains(issue, "block")
 }
 
-func checkSuspiciousMarkers(preview string) (Quality, bool) {
-	for _, marker := range suspiciousMarkers {
-		if strings.Contains(preview, marker.text) {
-			return Quality{
-				Score:     0.05,
-				Reason:    marker.issue,
-				IsAntiBot: isAntiBotIssue(marker.issue),
-				IsEmpty:   false,
-			}, true
-		}
-	}
-	return Quality{}, false
+func isWeakMarker(marker qualityMarker) bool {
+	_, weak := weakMarkers[marker.text]
+	return weak
 }
 
-func checkAntiBotPrefixes(preview string) (Quality, bool) {
-	for _, prefix := range antiBotPrefixes {
-		if strings.HasPrefix(preview, prefix.text) {
-			return Quality{
-				Score:     0.05,
-				Reason:    prefix.issue,
-				IsAntiBot: true,
-				IsEmpty:   false,
-			}, true
+type markerMatch struct {
+	marker  qualityMarker
+	runePos int
+}
+
+func findSuspiciousMarkers(preview string) []markerMatch {
+	var matches []markerMatch
+	for _, marker := range suspiciousMarkers {
+		if idx := strings.Index(preview, marker.text); idx >= 0 {
+			matches = append(matches, markerMatch{
+				marker:  marker,
+				runePos: utf8.RuneCountInString(preview[:idx]),
+			})
 		}
 	}
-	return Quality{}, false
+	return matches
+}
+
+func findAntiBotPrefixes(preview string) []qualityMarker {
+	var matches []qualityMarker
+	for _, prefix := range antiBotPrefixes {
+		if strings.HasPrefix(preview, prefix.text) {
+			matches = append(matches, prefix)
+		}
+	}
+	return matches
+}
+
+func qualityForMarker(marker qualityMarker) Quality {
+	return Quality{
+		Score:     0.05,
+		Reason:    marker.issue,
+		IsAntiBot: isAntiBotIssue(marker.issue),
+		IsEmpty:   false,
+	}
+}
+
+func qualityForPrefix(prefix qualityMarker) Quality {
+	return Quality{
+		Score:     0.05,
+		Reason:    prefix.issue,
+		IsAntiBot: true,
+		IsEmpty:   false,
+	}
 }
 
 func checkGitHubBlobShell(rawURL, preview string) (Quality, bool) {

@@ -23,6 +23,7 @@ func TestAnalyzeQuality(t *testing.T) {
 		url     string
 		want    extract.Quality
 	}
+	substantive := strings.Repeat("This is a substantive article paragraph with neutral technical content. ", 12)
 	normal := extract.Quality{Score: 1, Reason: "", IsAntiBot: false, IsEmpty: false}
 
 	rows := []row{
@@ -90,6 +91,16 @@ func TestAnalyzeQuality(t *testing.T) {
 		{name: "github non-blob path is normal", content: pad(blobShellText), url: "https://github.com/org/repo/issues/1", want: normal},
 		{name: "github blob shell needs github host", content: pad(blobShellText), url: "https://gitlab.com/org/repo/blob/main/file.go", want: normal},
 		{name: "github blob shell needs url", content: pad(blobShellText), url: "", want: normal},
+
+		// Long substantive content requires stronger anti-bot evidence.
+		{name: "long article mentioning javascript is required", content: substantive + " Note that javascript is required for the live chart, but the full text is below.", want: normal},
+		{name: "long article mentioning cookies", content: substantive + " We use basic analytics; please enable cookies only if you want saved preferences.", want: normal},
+		{name: "long article mentioning captcha research", content: "captcha " + substantive + " This paper studies captcha usability and accessibility.", want: normal},
+		{name: "long article starting with weak marker", content: "javascript is required " + substantive, want: normal},
+		{name: "long article with strong marker mid page", content: substantive + " cloudflare ray id is discussed in the incident report.", want: normal},
+		{name: "long article with strong marker near start", content: "checking your browser before accessing " + substantive, want: extract.Quality{Score: 0.05, Reason: "cloudflare challenge", IsAntiBot: true}},
+		{name: "long article with multiple markers", content: substantive + " please enable cookies javascript is required", want: extract.Quality{Score: 0.05, Reason: "cookie wall", IsAntiBot: false}},
+		{name: "long article with marker and verification prefix", content: "please verify this handbook page " + substantive + " cloudflare ray id", want: extract.Quality{Score: 0.05, Reason: "cloudflare challenge", IsAntiBot: true}},
 	}
 
 	for _, tc := range rows {
