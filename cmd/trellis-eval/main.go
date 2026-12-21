@@ -19,32 +19,21 @@ import (
 	"github.com/jveko/trellis/internal/eval"
 	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/provider/arxiv"
-	"github.com/jveko/trellis/internal/provider/brave"
 	"github.com/jveko/trellis/internal/provider/epochal"
 	"github.com/jveko/trellis/internal/provider/exa"
 	"github.com/jveko/trellis/internal/provider/firecrawl"
-	"github.com/jveko/trellis/internal/provider/kagi"
-	"github.com/jveko/trellis/internal/provider/linkup"
 	"github.com/jveko/trellis/internal/provider/parallel"
-	"github.com/jveko/trellis/internal/provider/perplexity"
-	"github.com/jveko/trellis/internal/provider/pubmed"
-	"github.com/jveko/trellis/internal/provider/searxng"
-	"github.com/jveko/trellis/internal/provider/semanticscholar"
-	"github.com/jveko/trellis/internal/provider/serpapi"
-	"github.com/jveko/trellis/internal/provider/serper"
 	"github.com/jveko/trellis/internal/provider/tavily"
-	"github.com/jveko/trellis/internal/provider/xai"
 	"github.com/jveko/trellis/internal/provider/you"
 	"github.com/jveko/trellis/internal/search"
 )
 
 const (
-	xaiTimeoutFloor = 25 * time.Second
-	minMaxResults   = 1
-	maxMaxResults   = 20
+	minMaxResults = 1
+	maxMaxResults = 20
 )
 
-var knownProviders = []string{"tavily", "firecrawl", "exa", "epochal", "xai", "brave", "parallel", "perplexity", "you", "linkup", "kagi", "serper", "serpapi", "searxng", "arxiv", "semantic_scholar", "pubmed"}
+var knownProviders = provider.SearchPriority()
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -83,7 +72,7 @@ func run(args []string) error {
 	fs.StringVar(&format, "format", "markdown", "report format: json|markdown")
 	fs.StringVar(&providersCSV, "providers", "", "comma-separated provider/extractor names (default: all configured)")
 	fs.IntVar(&concurrency, "concurrency", 4, "maximum concurrent provider/extractor/judge jobs")
-	fs.DurationVar(&timeout, "timeout", 10*time.Second, "per-provider timeout (xai floor 25s)")
+	fs.DurationVar(&timeout, "timeout", 10*time.Second, "per-provider timeout")
 	fs.StringVar(&stratum, "stratum", "", "only run cases in this stratum")
 	fs.IntVar(&limit, "limit", 0, "maximum cases to run (0 = all)")
 	fs.IntVar(&k, "k", 10, "results requested per query when a case omits max_results")
@@ -406,41 +395,12 @@ func providerKeys(cfg config.Config, name string) []string {
 		return cfg.Exa.APIKeys
 	case "epochal":
 		return cfg.Epochal.APIKeys
-	case "xai":
-		return cfg.Xai.APIKeys
-	case "brave":
-		return cfg.Brave.APIKeys
 	case "parallel":
 		return cfg.Parallel.APIKeys
-	case "perplexity":
-		return cfg.Perplexity.APIKeys
 	case "you":
 		return cfg.You.APIKeys
-	case "linkup":
-		return cfg.Linkup.APIKeys
-	case "kagi":
-		return cfg.Kagi.APIKeys
-	case "serper":
-		return cfg.Serper.APIKeys
-	case "serpapi":
-		return cfg.SerpAPI.APIKeys
-	case "searxng":
-		if strings.TrimSpace(cfg.Searxng.BaseURL) != "" {
-			return []string{"keyless"}
-		}
-		return nil
 	case "arxiv":
 		if cfg.ArxivEnabled {
-			return []string{"keyless"}
-		}
-		return nil
-	case "semantic_scholar":
-		return cfg.SemanticScholar.APIKeys
-	case "pubmed":
-		if cfg.PubmedEnabled {
-			if len(cfg.Pubmed.APIKeys) > 0 {
-				return cfg.Pubmed.APIKeys
-			}
 			return []string{"keyless"}
 		}
 		return nil
@@ -503,27 +463,6 @@ func buildProviders(cfg config.Config, names []string) ([]provider.SearchProvide
 				Client:        client,
 				ReenableAfter: cfg.KeyReenableAfter,
 			}))
-		case "xai":
-			if len(cfg.Xai.APIKeys) == 0 {
-				continue
-			}
-			out = append(out, xai.New(xai.Config{
-				APIKeys:       cfg.Xai.APIKeys,
-				BaseURL:       cfg.Xai.BaseURL,
-				Client:        client,
-				Model:         cfg.XaiModel,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}))
-		case "brave":
-			if len(cfg.Brave.APIKeys) == 0 {
-				continue
-			}
-			out = append(out, brave.New(brave.Config{
-				APIKeys:       cfg.Brave.APIKeys,
-				BaseURL:       cfg.Brave.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}))
 		case "parallel":
 			if len(cfg.Parallel.APIKeys) == 0 {
 				continue
@@ -531,16 +470,6 @@ func buildProviders(cfg config.Config, names []string) ([]provider.SearchProvide
 			out = append(out, parallel.New(parallel.Config{
 				APIKeys:       cfg.Parallel.APIKeys,
 				BaseURL:       cfg.Parallel.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}))
-		case "perplexity":
-			if len(cfg.Perplexity.APIKeys) == 0 {
-				continue
-			}
-			out = append(out, perplexity.New(perplexity.Config{
-				APIKeys:       cfg.Perplexity.APIKeys,
-				BaseURL:       cfg.Perplexity.BaseURL,
 				Client:        client,
 				ReenableAfter: cfg.KeyReenableAfter,
 			}))
@@ -554,91 +483,15 @@ func buildProviders(cfg config.Config, names []string) ([]provider.SearchProvide
 				Client:        client,
 				ReenableAfter: cfg.KeyReenableAfter,
 			}))
-		case "linkup":
-			if len(cfg.Linkup.APIKeys) == 0 {
-				continue
-			}
-			out = append(out, linkup.New(linkup.Config{
-				APIKeys:       cfg.Linkup.APIKeys,
-				BaseURL:       cfg.Linkup.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}))
-		case "kagi":
-			if len(cfg.Kagi.APIKeys) == 0 {
-				continue
-			}
-			out = append(out, kagi.New(kagi.Config{
-				APIKeys:       cfg.Kagi.APIKeys,
-				BaseURL:       cfg.Kagi.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}))
-		case "serper":
-			if len(cfg.Serper.APIKeys) == 0 {
-				continue
-			}
-			out = append(out, serper.New(serper.Config{
-				APIKeys:       cfg.Serper.APIKeys,
-				BaseURL:       cfg.Serper.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}))
-		case "serpapi":
-			if len(cfg.SerpAPI.APIKeys) == 0 {
-				continue
-			}
-			out = append(out, serpapi.New(serpapi.Config{
-				APIKeys:       cfg.SerpAPI.APIKeys,
-				BaseURL:       cfg.SerpAPI.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}))
-		case "searxng":
-			if strings.TrimSpace(cfg.Searxng.BaseURL) == "" {
-				continue
-			}
-			out = append(out, searxng.New(searxng.Config{
-				BaseURL:    cfg.Searxng.BaseURL,
-				Username:   cfg.SearxngUsername,
-				Password:   cfg.SearxngPassword,
-				Categories: cfg.SearxngCategories,
-				Language:   cfg.SearxngLanguage,
-				SafeSearch: cfg.SearxngSafeSearch,
-				MaxPages:   cfg.SearxngMaxPages,
-				Client:     client,
-			}))
 		case "arxiv":
 			if !cfg.ArxivEnabled {
 				continue
 			}
 			out = append(out, arxiv.New(arxiv.Config{BaseURL: cfg.Arxiv.BaseURL, Client: client}))
-		case "semantic_scholar":
-			if len(cfg.SemanticScholar.APIKeys) == 0 {
-				continue
-			}
-			out = append(out, semanticscholar.New(semanticscholar.Config{
-				APIKeys:       cfg.SemanticScholar.APIKeys,
-				BaseURL:       cfg.SemanticScholar.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}))
-		case "pubmed":
-			if !cfg.PubmedEnabled {
-				continue
-			}
-			out = append(out, pubmed.New(pubmed.Config{
-				APIKeys:       cfg.Pubmed.APIKeys,
-				BaseURL:       cfg.Pubmed.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-				Tool:          cfg.PubmedTool,
-				Email:         cfg.PubmedEmail,
-			}))
 		}
 	}
 	if len(out) == 0 {
-		return nil, errors.New("no providers with API keys configured (set TRELLIS_<NAME>_API_KEY or enable TRELLIS_ARXIV_ENABLED, TRELLIS_PUBMED_ENABLED, TRELLIS_SEARXNG_BASE_URL)")
+		return nil, errors.New("no providers with API keys configured (set TRELLIS_<NAME>_API_KEY or enable TRELLIS_ARXIV_ENABLED)")
 	}
 	return out, nil
 }
@@ -711,18 +564,13 @@ func executeJob(job bakeOffJob, c eval.Case, maxResults int, aggregator *search.
 		return obs
 	}
 
-	attemptTimeout := timeout
-	if strings.EqualFold(job.policy, "xai") && attemptTimeout < xaiTimeoutFloor {
-		attemptTimeout = xaiTimeoutFloor
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	start := time.Now()
 	out, err := job.provider.Search(ctx, provider.SearchQuery{
 		Query:         c.Query,
 		MaxResults:    maxResults,
 		IncludeAnswer: true,
-		Sources:       provider.StringList{"web"},
 	})
 	latency := elapsedMS(start)
 	obs := eval.Observation{

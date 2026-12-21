@@ -13,18 +13,12 @@ import (
 	"github.com/jveko/trellis/internal/config"
 	"github.com/jveko/trellis/internal/eval"
 	"github.com/jveko/trellis/internal/provider"
-	"github.com/jveko/trellis/internal/provider/apify"
-	"github.com/jveko/trellis/internal/provider/brightdata"
 	"github.com/jveko/trellis/internal/provider/epochal"
 	"github.com/jveko/trellis/internal/provider/exa"
 	"github.com/jveko/trellis/internal/provider/firecrawl"
 	"github.com/jveko/trellis/internal/provider/jina"
-	"github.com/jveko/trellis/internal/provider/kagi"
-	"github.com/jveko/trellis/internal/provider/linkup"
 	"github.com/jveko/trellis/internal/provider/native"
-	"github.com/jveko/trellis/internal/provider/nimble"
 	"github.com/jveko/trellis/internal/provider/parallel"
-	"github.com/jveko/trellis/internal/provider/perplexity"
 	"github.com/jveko/trellis/internal/provider/tavily"
 	"github.com/jveko/trellis/internal/provider/you"
 )
@@ -36,7 +30,7 @@ const (
 
 // knownExtractors lists extractor names in construction/display order. Native
 // is always included; API extractors are added when configured.
-var knownExtractors = []string{"native", "firecrawl", "parallel", "you", "nimble", "brightdata", "jina", "exa", "epochal", "tavily", "apify", "linkup", "kagi", "perplexity"}
+var knownExtractors = append(provider.ExtractPriority(), nativeExtractorName)
 
 type namedExtractor struct {
 	name      string
@@ -127,10 +121,10 @@ func loadExtractCasesFile(path string) ([]eval.ExtractCase, error) {
 	return cases, nil
 }
 
-// buildExtractors constructs native plus every configured API extractor that
-// supports extraction, using the same provider config and constructors as the
-// server. When providersCSV is non-empty it filters API extractors by name;
-// native is always included.
+// buildExtractors constructs every configured API extractor that supports
+// extraction using the same provider config and constructors as the server,
+// then appends keyless native as a last-resort extractor. When providersCSV is
+// non-empty it filters API extractors by name; native is always included.
 func buildExtractors(cfg config.Config, providersCSV string) ([]namedExtractor, error) {
 	wanted, err := selectExtractorNames(providersCSV)
 	if err != nil {
@@ -149,15 +143,6 @@ func buildExtractors(cfg config.Config, providersCSV string) ([]namedExtractor, 
 
 	client := provider.NewHTTPClient()
 	out := make([]namedExtractor, 0, len(knownExtractors))
-	if include(nativeExtractorName) {
-		out = append(out, namedExtractor{
-			name: nativeExtractorName,
-			extractor: native.New(native.Config{
-				AllowPrivateIPs: cfg.AllowPrivateIPs,
-				AllowedDomains:  cfg.NativeAllowedDomains,
-			}),
-		})
-	}
 	if include("firecrawl") && len(cfg.Firecrawl.APIKeys) > 0 {
 		out = append(out, namedExtractor{
 			name: "firecrawl",
@@ -224,40 +209,6 @@ func buildExtractors(cfg config.Config, providersCSV string) ([]namedExtractor, 
 			}),
 		})
 	}
-	if include("perplexity") && len(cfg.Perplexity.APIKeys) > 0 {
-		out = append(out, namedExtractor{
-			name: "perplexity",
-			extractor: perplexity.New(perplexity.Config{
-				APIKeys:       cfg.Perplexity.APIKeys,
-				BaseURL:       cfg.Perplexity.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}),
-		})
-	}
-	if include("nimble") && len(cfg.Nimble.APIKeys) > 0 {
-		out = append(out, namedExtractor{
-			name: "nimble",
-			extractor: nimble.New(nimble.Config{
-				APIKeys:       cfg.Nimble.APIKeys,
-				BaseURL:       cfg.Nimble.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}),
-		})
-	}
-	if include("brightdata") && len(cfg.BrightData.APIKeys) > 0 && strings.TrimSpace(cfg.BrightDataZone) != "" {
-		out = append(out, namedExtractor{
-			name: "brightdata",
-			extractor: brightdata.New(brightdata.Config{
-				APIKeys:       cfg.BrightData.APIKeys,
-				BaseURL:       cfg.BrightData.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-				Zone:          cfg.BrightDataZone,
-			}),
-		})
-	}
 	if include("jina") && (len(cfg.Jina.APIKeys) > 0 || cfg.JinaKeyless) {
 		out = append(out, namedExtractor{
 			name: "jina",
@@ -270,36 +221,12 @@ func buildExtractors(cfg config.Config, providersCSV string) ([]namedExtractor, 
 			}),
 		})
 	}
-	if include("apify") && len(cfg.Apify.APIKeys) > 0 {
+	if include(nativeExtractorName) {
 		out = append(out, namedExtractor{
-			name: "apify",
-			extractor: apify.New(apify.Config{
-				APIKeys:       cfg.Apify.APIKeys,
-				BaseURL:       cfg.Apify.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}),
-		})
-	}
-	if include("linkup") && len(cfg.Linkup.APIKeys) > 0 {
-		out = append(out, namedExtractor{
-			name: "linkup",
-			extractor: linkup.New(linkup.Config{
-				APIKeys:       cfg.Linkup.APIKeys,
-				BaseURL:       cfg.Linkup.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
-			}),
-		})
-	}
-	if include("kagi") && len(cfg.Kagi.APIKeys) > 0 {
-		out = append(out, namedExtractor{
-			name: "kagi",
-			extractor: kagi.New(kagi.Config{
-				APIKeys:       cfg.Kagi.APIKeys,
-				BaseURL:       cfg.Kagi.BaseURL,
-				Client:        client,
-				ReenableAfter: cfg.KeyReenableAfter,
+			name: nativeExtractorName,
+			extractor: native.New(native.Config{
+				AllowPrivateIPs: cfg.AllowPrivateIPs,
+				AllowedDomains:  cfg.NativeAllowedDomains,
 			}),
 		})
 	}

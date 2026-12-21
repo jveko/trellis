@@ -197,6 +197,11 @@ func TestRunExtractModeValidation(t *testing.T) {
 			wantPart: `unknown extractor "bogus"`,
 		},
 		{
+			name:     "removed extractor rejected",
+			args:     []string{"-extract-cases", extractPath, "-providers", "perplexity"},
+			wantPart: `unknown extractor "perplexity"`,
+		},
+		{
 			name:     "no matching stratum",
 			args:     []string{"-extract-cases", extractPath, "-stratum", "research"},
 			wantPart: `no extract cases match stratum "research"`,

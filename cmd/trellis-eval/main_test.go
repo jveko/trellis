@@ -116,10 +116,12 @@ func TestRunStratumFilter(t *testing.T) {
 
 func clearProviderEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"TAVILY", "FIRECRAWL", "EXA", "EPOCHAL", "XAI", "BRAVE", "PARALLEL", "PERPLEXITY", "YOU"} {
+	for _, name := range []string{"TAVILY", "FIRECRAWL", "EXA", "EPOCHAL", "PARALLEL", "YOU", "ARXIV", "JINA"} {
 		t.Setenv("TRELLIS_"+name+"_API_KEY", "")
 		t.Setenv("TRELLIS_"+name+"_API_KEYS", "")
 	}
+	t.Setenv("TRELLIS_ARXIV_ENABLED", "")
+	t.Setenv("TRELLIS_JINA_KEYLESS", "")
 }
 
 type captureSearchProvider struct {
@@ -161,9 +163,6 @@ func TestExecuteJobBaselineQuery(t *testing.T) {
 	if !stub.query.IncludeAnswer {
 		t.Fatal("SearchQuery.IncludeAnswer = false, want true")
 	}
-	if !reflect.DeepEqual(stub.query.Sources, []string{"web"}) {
-		t.Fatalf("SearchQuery.Sources = %v, want [web]", stub.query.Sources)
-	}
 	if obs.CaseID != "case-1" || obs.Provider != "tavily" || obs.Error != "" {
 		t.Fatalf("observation identity = %+v, want case-1/tavily/no error", obs)
 	}
@@ -178,26 +177,14 @@ func TestExecuteJobBaselineQuery(t *testing.T) {
 func TestBuildProvidersIsolatesInstances(t *testing.T) {
 	t.Parallel()
 	cfg := config.Config{
-		KeyReenableAfter:  time.Hour,
-		XaiModel:          "grok-test",
-		Tavily:            config.ProviderConfig{APIKeys: []string{"tavily-key"}},
-		Firecrawl:         config.ProviderConfig{APIKeys: []string{"firecrawl-key"}},
-		Exa:               config.ProviderConfig{APIKeys: []string{"exa-key"}},
-		Epochal:           config.ProviderConfig{APIKeys: []string{"epochal-key"}},
-		Xai:               config.ProviderConfig{APIKeys: []string{"xai-key"}},
-		Brave:             config.ProviderConfig{APIKeys: []string{"brave-key"}},
-		Parallel:          config.ProviderConfig{APIKeys: []string{"parallel-key"}},
-		Perplexity:        config.ProviderConfig{APIKeys: []string{"perplexity-key"}},
-		You:               config.ProviderConfig{APIKeys: []string{"you-key"}},
-		Linkup:            config.ProviderConfig{APIKeys: []string{"linkup-key"}},
-		Kagi:              config.ProviderConfig{APIKeys: []string{"kagi-key"}},
-		Serper:            config.ProviderConfig{APIKeys: []string{"serper-key"}},
-		SerpAPI:           config.ProviderConfig{APIKeys: []string{"serpapi-key"}},
-		Searxng:           config.ProviderConfig{BaseURL: "https://searx.test"},
-		ArxivEnabled:      true,
-		SemanticScholar:   config.ProviderConfig{APIKeys: []string{"s2-key"}},
-		PubmedEnabled:     true,
-		SearxngCategories: []string{"general"},
+		KeyReenableAfter: time.Hour,
+		Tavily:           config.ProviderConfig{APIKeys: []string{"tavily-key"}},
+		Firecrawl:        config.ProviderConfig{APIKeys: []string{"firecrawl-key"}},
+		Exa:              config.ProviderConfig{APIKeys: []string{"exa-key"}},
+		Epochal:          config.ProviderConfig{APIKeys: []string{"epochal-key"}},
+		Parallel:         config.ProviderConfig{APIKeys: []string{"parallel-key"}},
+		You:              config.ProviderConfig{APIKeys: []string{"you-key"}},
+		ArxivEnabled:     true,
 	}
 	baseline, err := buildProviders(cfg, knownProviders)
 	if err != nil {
