@@ -1,11 +1,14 @@
 # Trellis architecture
 
-Trellis is one Go binary that owns a single search/extract/research engine and exposes it to two surfaces: a JSON HTTP API and an MCP server. The engine is a Go port of the portable behavior of the sibling TypeScript service `mysearch` (Cloudflare Workers), keeping Trellis's single-process, zero-session design, and extends it with quality-first routing (`max` strategy + `Explain`), token auth/quotas, SQLite telemetry, prompt-injection defenses, paginated research, persisted state snapshots, and an offline evaluation harness.
+Trellis is one Go binary that owns a single search/extract/research engine and exposes it through a JSON HTTP API, an MCP server, and an embedded browser console. The engine is a Go port of the portable behavior of the sibling TypeScript service `mysearch` (Cloudflare Workers), keeping Trellis's single-process, zero-session design, and extends it with quality-first routing (`max` strategy + `Explain`), token auth/quotas, SQLite telemetry, prompt-injection defenses, paginated research, persisted state snapshots, an offline evaluation harness, and a Vite+ / TanStack console (`web/` embedded via `internal/webui`).
 
 ```mermaid
 flowchart LR
   Agent[Agent / HTTP client] -->|"/v1/search, /v1/extract, /v1/research, /v1/route, /v1/health"| API[httpapi.Server]
   Agent -->|"POST /mcp or stdio"| MCP[mcp.Server]
+  Browser[Browser console at /] -->|"GET /, /assets/* (public shell)"| UI[webui embedded dist]
+  Browser -->|"/v1/* with optional Bearer token"| AUTH
+  API -->|"UI paths only, before auth"| UI
   API --> AUTH[tokenauth.Guard]
   API --> S[search.Aggregator]
   API --> E[extract.Aggregator]
@@ -35,6 +38,10 @@ flowchart LR
 ```
 
 ## Request flows
+
+### Web console (`internal/webui` + `web/`)
+
+`httpapi.Server.ServeHTTP` routes UI paths (`/`, `/assets/*`, `/favicon.svg`, `/site.webmanifest`, `/robots.txt`) to `webui.Handler` before `tokenauth.Guard` and telemetry, so the static shell and hashed assets are public and uncounted while every API and MCP request keeps normal auth. `internal/webui` embeds the committed Vite+ build (`dist/`) via `go:embed`, serves content types explicitly, marks `/assets/*` immutable for one year, and sends a self-only CSP (`default-src 'self'`; inline styles allowed for dynamic widths; `data:` fonts permitted). The SPA uses TanStack Router with hash history, TanStack Query for health/mutations, and TanStack Form for validated inputs. When `TRELLIS_REQUIRE_AUTH=true`, the first 401 renders the token gate; the token is validated with `GET /v1/health`, stored in `localStorage`, and sent as `Authorization: Bearer`. The Connect dialog documents MCP HTTP/stdio and REST usage.
 
 ### Search (`internal/search`)
 

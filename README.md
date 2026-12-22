@@ -26,10 +26,12 @@ Pinned to **Go 1.27.5** with [mise](https://mise.jdx.dev/) (verified against go.
 ## Quick start
 
 ```bash
-mise install            # Go 1.27.5 and golangci-lint 2.16.0
+mise install            # Go 1.27.5, golangci-lint 2.16.0, and Node 24
 cp .env.example .env    # optional: add provider keys
 mise run dev            # race-enabled local server on :8080
 ```
+
+Open `http://localhost:8080` for the embedded web console: search, extract, research, site mapping, route explanation, and provider health in one browser UI. The console is served by the same single binary; no Node runtime is needed in production.
 
 Production binary:
 
@@ -59,6 +61,26 @@ TRELLIS_REQUIRE_AUTH=true TRELLIS_DB_PATH=trellis.db ./bin/trellis serve
 curl -H 'Authorization: Bearer tok-...' http://localhost:8080/v1/health
 ./bin/trellis stats -since 24h
 ```
+
+## Web console
+
+The browser console at `/` is a Vite+ (VoidZero) and React + TypeScript app in `web/`, built with TanStack Router, TanStack Query, and TanStack Form. Its production bundle is embedded into the Go binary from `internal/webui/dist` and served without a separate web server.
+
+- **Views:** Search (strategy, mode, provider, filters, answer, citations, corroboration, provider coverage, cURL export, route handoff), Extract (multi-URL, fallback chain, reader/raw/JSON views, warnings, per-URL attempts), Research (cited brief, scraped pages, signed-cursor pagination, evidence), Map (URL inventory with client filter and Extract handoff), Route (eligibility, health, circuit, weight, cost, and Search handoff), Providers (health summary, key availability, circuit state, requests, errors).
+- **Auth:** `/`, `/assets/*`, `/favicon.svg`, `/site.webmanifest`, and `/robots.txt` are public so the console shell can load. When `TRELLIS_REQUIRE_AUTH=true`, the console prompts for an API token, verifies it against `GET /v1/health`, and keeps it in browser `localStorage`; every `/v1/*` and `/mcp` request remains behind `tokenauth.Guard`.
+- **Connect panel:** the sidebar Connect dialog shows the current base URL, MCP Streamable HTTP + stdio client config, REST cURL examples, and token controls.
+- **Security:** embedded assets are served with a self-only Content-Security-Policy, immutable cache headers for hashed assets, `nosniff`, `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY`. Remote images inside extracted markdown are not rendered; markdown is sanitized and rendered without raw HTML.
+
+Frontend development (Vite+ CLI `vp`, with `/v1` and `/mcp` proxied to `:8080`):
+
+```bash
+mise run ui:install     # npm ci in web/
+mise run ui:dev         # Vite+ dev server on :5173
+mise run ui:check       # Oxfmt + Oxlint + type-aware checks
+mise run ui:build       # typecheck + production bundle into internal/webui/dist
+```
+
+`mise run build` and `mise run build:release` rebuild the console before the Go binaries. `internal/webui/dist` is committed so plain `go build`, Docker, and GoReleaser jobs keep producing a single binary without a Node toolchain.
 
 ## Single-container Docker deployment
 
@@ -408,7 +430,7 @@ See [docs/evaluation.md](docs/evaluation.md) for the case/observation/extract sc
 
 ```
 .
-├── .mise.toml              # Go 1.27.5, golangci-lint 2.16.0, tasks
+├── .mise.toml              # Go 1.27.5, golangci-lint 2.16.0, Node 24, tasks
 ├── .env.example            # configuration reference
 ├── .golangci.yml
 ├── Dockerfile              # multi-stage distroless single-container image
@@ -443,7 +465,9 @@ See [docs/evaluation.md](docs/evaluation.md) for the case/observation/extract sc
 │   ├── search/             # routing, strategies (incl. max), Explain, RRF/fuzzy, cache
 │   ├── store/              # SQLite v3: api_keys, api_tokens, provider_state, request_log
 │   ├── telemetry/          # async request log + informational cost estimation
-│   └── tokenauth/          # token auth + RPM/daily quota guard
+│   ├── tokenauth/          # token auth + RPM/daily quota guard
+│   └── webui/              # embedded console handler + built dist (go:embed)
+├── web/                    # Vite+ / React / TypeScript console source (TanStack Router, Query, Form)
 ├── scripts/
 │   ├── docker-smoke.sh     # hardened single-container image smoke test
 │   └── pgo-collect.sh      # benchmark → merged PGO profile
@@ -455,7 +479,7 @@ See [docs/evaluation.md](docs/evaluation.md) for the case/observation/extract sc
     └── performance.md
 ```
 
-Dependency direction: `cmd` → `app` → (`httpapi`, `mcp`, `search`, `extract`, `research`, providers); `httpapi` → `tokenauth` + `telemetry` + `search` + `reqid`; `mcp` → `telemetry` + `tokenauth` + `reqid`; `research` → `search` + `extract` + `cursor`; `search` → `extract` + `health`; `extract` → `provider` + `cache`; providers → `provider` + `keypool` + `health`. Only `app` imports `httpapi` and `mcp`; no package imports `cmd`.
+Dependency direction: `cmd` → `app` → (`httpapi`, `mcp`, `search`, `extract`, `research`, providers); `httpapi` → `tokenauth` + `telemetry` + `search` + `reqid` + `webui`; `webui` → stdlib embedded assets only; `mcp` → `telemetry` + `tokenauth` + `reqid`; `research` → `search` + `extract` + `cursor`; `search` → `extract` + `health`; `extract` → `provider` + `cache`; providers → `provider` + `keypool` + `health`. Only `app` imports `httpapi` and `mcp`; no package imports `cmd`.
 
 ## Parity with mysearch
 

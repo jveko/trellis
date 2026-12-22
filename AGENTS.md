@@ -6,6 +6,7 @@ Trellis is a single static Go binary (`github.com/jveko/trellis`) that exposes m
 
 Primary surfaces:
 - HTTP API: `/v1/search`, `/v1/extract`, `/v1/map`, `/v1/research`, `/v1/route`, `/v1/health`, `/v1/providers`, `/mcp`, `/healthz`, `/live`.
+- Browser console at `/` (public shell + hashed `/assets/*`, `favicon.svg`, `site.webmanifest`, `robots.txt`; embedded from Vite+ build in `internal/webui/dist`, source in `web/`; API routes stay behind auth).
 - CLI: `bin/trellis` (`serve`, `mcp-stdio`, `providers`, `keys`, `tokens`, `stats`, `healthcheck`, `version`) and `bin/trellis-eval` (offline provider/extraction bake-off and replay).
 - Five MCP tools: `search`, `extract_url`, `trellis_map`, `research`, `trellis_health`.
 
@@ -28,6 +29,7 @@ MCP (stdio/HTTP)  → mcp.Server (go-sdk) ────────────�
                          telemetry.Logger (async batches)
 ```
 
+- **Web console:** `httpapi.Server.ServeHTTP` routes `webui.IsUIPath` (`/`, `/assets/*`, `/favicon.svg`, `/site.webmanifest`, `/robots.txt`) to `internal/webui` before auth and telemetry; all API/MCP routes keep normal auth. `web/` is Vite+ 1.11.1 (VoidZero, `vp` CLI) + React 19 + TypeScript with TanStack Router (hash history), TanStack Query, and TanStack Form; Tailwind is not used. `internal/webui/dist` is committed so plain Go builds embed the console; `mise run ui:build` / `mise run build` regenerate it.
 - **Composition root:** `internal/app.New(cfg, version, logger)` in `internal/app/app.go` is the only place providers, key pools, breakers, aggregators, HTTP/MCP servers, store, and telemetry are wired. Dependencies are explicit structs/interfaces — no DI framework or package globals.
 - **Contracts:** `internal/provider/types.go` defines `SearchProvider`, `ExtractProvider`, `MapProvider`, `StatusProvider`, query/result models, and `StringList` (string-or-array JSON). No provider package imports `search`/`extract`; `health` avoids importing `provider`.
 - **Search:** `internal/search` owns the single priority planner over the provider registry, intent/strategy resolution, `fast`/`balanced`/`verify`/`deep`/`max` execution, weighted RRF + MinHash dedupe + truncation, cancellation-aware cache/singleflight, and `Explain`. arXiv is excluded from automatic fallback/blends/max unless explicit or sole; answers only come from answer-capable providers; zero-result provider calls count as `no_results` failures.
@@ -44,8 +46,10 @@ MCP (stdio/HTTP)  → mcp.Server (go-sdk) ────────────�
 | `cmd/trellis-eval/` | Offline eval CLI: search bake-off, extraction eval, replay (`-observations`), optional LLM judge. |
 | `internal/app/` | Composition root and integration wiring. |
 | `internal/config/` | Env-only config loader (`TRELLIS_*`) with typed validation and provider env loop. |
-| `internal/httpapi/` | HTTP router, GET/POST parsers, auth/telemetry capture, error envelopes, hand-written JSON encoders. |
-| `internal/mcp/` | MCP tool definitions, JSON-schema enums, Markdown formatting, typed tool errors, progress/telemetry middleware. |
+|`internal/httpapi/`|HTTP router, GET/POST parsers, auth/telemetry capture, error envelopes, hand-written JSON encoders.|
+|`internal/webui/`|Embedded console handler (`go:embed all:dist`, CSP, cache headers, explicit content types) and committed build output.|
+|`web/`|Vite+ / React / TypeScript console source: views in `src/views/`, shared UI in `src/components/`, tokens/styles in `src/styles/`, TanStack Router/Query/Form wiring. `web/go.mod` keeps root Go package patterns (`./...`) out of `node_modules`.|
+|`internal/mcp/`|MCP tool definitions, JSON-schema enums, Markdown formatting, typed tool errors, progress/telemetry middleware.|
 | `internal/search/` | Routing, strategy execution, fusion/dedupe, cache/Explain. |
 | `internal/extract/` | Extraction/map aggregators, quality gate, prompt-injection scanner. |
 | `internal/research/` | Research orchestration, citations/evidence, cursor pagination. |
@@ -59,8 +63,11 @@ MCP (stdio/HTTP)  → mcp.Server (go-sdk) ────────────�
 Prerequisite: `.mise.toml` loads `.env` via `[env] _.file = ".env"`, so create one before running mise tasks: `cp .env.example .env` or `touch .env`.
 
 ```bash
-mise install                 # Go 1.27.5 + golangci-lint 2.16.0
-mise run dev                 # race-enabled server on :8080
+mise install                 # Go 1.27.5 + golangci-lint 2.16.0 + Node 24
+mise run dev                 # race-enabled server on :8080 (console at /)
+mise run ui:dev              # Vite+ dev server on :5173, proxies /v1 and /mcp to :8080
+mise run ui:check            # Vite+ Oxfmt + Oxlint + type-aware checks
+mise run ui:build            # typecheck + bundle into internal/webui/dist (committed)
 mise run fmt                 # go fmt ./...
 mise run fmt:check           # fail if any file is unformatted
 mise run vet                 # go vet ./...
@@ -77,7 +84,7 @@ mise run docker:build        # local single-container image trellis:local
 mise run docker:smoke        # hardened container smoke test
 ```
 
-Run targeted checks while iterating: `go test -race ./internal/app -run TestAppSearch`, `go test -race ./internal/provider/...`, `go test -run='^$' -bench=BenchmarkFuse -benchmem ./internal/search`. CI (`scripts/ci.sh`) is the authoritative gate and runs `gofmt -l .`, `go vet ./...`, `golangci-lint`, then `go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...`.
+Run targeted checks while iterating: `go test -race ./internal/app -run TestAppSearch`, `go test -race ./internal/provider/...`, `go test -run='^$' -bench=BenchmarkFuse -benchmem ./internal/search`. CI (`scripts/ci.sh`) is the authoritative gate and runs `npm ci`, `vp check`, and `npm run build` in `web/`, then `gofmt -l .`, `go vet ./...`, `golangci-lint`, and `go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...`. `mise run build` and `mise run build:release` depend on `ui:build`; plain `go build` works because `internal/webui/dist` is committed.
 
 ## Code Conventions & Common Patterns
 
@@ -111,7 +118,7 @@ Run targeted checks while iterating: `go test -race ./internal/app -run TestAppS
 
 ## Runtime/Tooling Preferences
 
-- **Go 1.27.5** is pinned in `go.mod`, `.mise.toml`, and `Dockerfile` (`golang:1.27.5-bookworm`); keep all three in sync. Toolchain manager is **mise**; linter is **golangci-lint 2.16.0**. No Makefile; use mise tasks.
+- **Go 1.27.5** is pinned in `go.mod`, `.mise.toml`, and `Dockerfile` (`golang:1.27.5-bookworm`); keep all three in sync. Toolchain manager is **mise**; linter is **golangci-lint 2.16.0**; console toolchain is **Node 24** + **Vite+ 1.11.1** (`vite-plus`, CLI `vp`) + TypeScript + React 19 + TanStack Router/Query/Form. `web/package-lock.json` is committed; `web/node_modules/` is ignored; `internal/webui/dist/` is committed. No Makefile; use mise tasks.
 - **Static builds:** `CGO_ENABLED=0` (pure-Go SQLite, no CGO), `-trimpath -buildvcs=false`, stripped `-s -w`; PGO auto-applies `cmd/trellis/default.pgo`.
 - **Runtime defaults:** `TRELLIS_ADDR=:8080`, `TRELLIS_DB_PATH=trellis.db` (image `/data/trellis.db`), log to stderr (`TRELLIS_LOG_FORMAT=text|json`), graceful shutdown `5s`. HTTP server intentionally has no `WriteTimeout` for long agent calls.
 - **Deployment is single-container only:** one `trellis` container with embedded SQLite and `/data` volume; distroless non-root (`65532`), read-only rootfs + `/tmp` tmpfs, built-in healthcheck (`trellis healthcheck`; override URL with `TRELLIS_HEALTHCHECK_URL` if port changes), no Compose/Kubernetes/systemd/sidecars. Do not add these.
@@ -123,6 +130,6 @@ Run targeted checks while iterating: `go test -race ./internal/app -run TestAppS
 - **Test package style:** external `package foo_test` by default; in-package tests only for unexported seams (`app`, `httpapi`, `health`, `cache`, `cursor`, `keypool`, `mcp`, `tokenauth`, CLI, eval). Use existing helpers (`newTestApp`, `newMockUpstream`, `loadTestConfig`, `stubProvider`, `stubExtractor`, `serve`, `connectInMemory`, `openMemory`).
 - **Parallelism hazards:** `t.Setenv` + `t.Parallel` is illegal; env tests are serial. Global provider pacing/team-cooldown hooks (`SetProviderPacingForTest`/`ResetProviderPacingForTest`/`ResetTeamCooldown`) are serial and isolated per key pool — use unique names and defer resets. Singleflight and concurrency tests deliberately avoid `t.Parallel`. Prefer injected clock seams over sleeps; keep timing tolerances generous.
 - **Native/SSRF tests:** loopback extraction requires `TRELLIS_ALLOW_PRIVATE_IPS=true` or `AllowedDomains` including `127.0.0.1`; redirects must allowlist each host.
-- **Pinned invariants:** MCP tool count (5) and enum lists; `cmd/trellis` version globals; encoder parity; committed `benchmarks/cases.jsonl` invariants; SQLite migration tests; error envelope fields.
+- **Pinned invariants:** MCP tool count (5) and enum lists; `cmd/trellis` version globals; encoder parity; committed `benchmarks/cases.jsonl` invariants; SQLite migration tests; error envelope fields; public console shell (`/`, `/assets/*`) bypasses auth while `/v1/*` and `/mcp` stay protected (`internal/webui` tests + `internal/app` auth test); `internal/webui/webui_test.go` expects `dist/index.html` to reference existing built assets.
 - **Coverage/race:** race is mandatory (`mise run test`/`ci`); coverage is informational (no threshold, no codecov). CI writes/ignores `coverage.out`; `cover:html` creates `coverage.html` (not currently gitignored).
 - **Eval:** `-observations` replay must stay offline (no keys/network); judge tests use `httptest` and record `judge_error` without aborting; benchmark case edits must preserve `TestCommittedBenchmarkCases`.
