@@ -1005,6 +1005,33 @@
   gap: 16px;
 }
 
+.modal__form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.modal__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 14px 22px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.confirm-dialog__body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
 .modal__section {
   display: flex;
   flex-direction: column;
@@ -1309,6 +1336,13 @@
     border-left: none;
     border-right: none;
     border-bottom: none;
+  }
+  .modal__actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+  .modal__actions .btn {
+    width: 100%;
   }
 }
 
