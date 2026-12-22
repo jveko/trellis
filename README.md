@@ -80,7 +80,7 @@ mise run ui:check       # Oxfmt + Oxlint + type-aware checks
 mise run ui:build       # typecheck + production bundle into internal/webui/dist
 ```
 
-`mise run build` and `mise run build:release` rebuild the console before the Go binaries. `internal/webui/dist` is committed so plain `go build`, Docker, and GoReleaser jobs keep producing a single binary without a Node toolchain.
+`mise run build` and `mise run build:release` rebuild the console before the Go binaries. `internal/webui/dist` is committed so plain `go build` and GoReleaser jobs keep producing a single binary without a Node toolchain. The Docker build ignores that committed bundle and rebuilds the console from `web/` in a Node 24 stage before compiling the Go binary.
 
 ## Single-container Docker deployment
 
@@ -109,7 +109,7 @@ curl -fsS http://localhost:8080/healthz
 docker inspect --format '{{.State.Health.Status}}' trellis
 ```
 
-The image is based on `gcr.io/distroless/static-debian12:nonroot` (uid/gid `65532`, CA certificates, no shell), includes a built-in `HEALTHCHECK` that runs `trellis healthcheck`, and supports a read-only root filesystem with a writable `/data` volume. `bash scripts/docker-smoke.sh trellis:local` runs a hardened smoke test. See [docs/deployment.md](docs/deployment.md) for multi-arch builds, GHCR tags and digest pinning, configuration/secrets, backup/restore, upgrades, and troubleshooting.
+The image is based on `gcr.io/distroless/static-debian12:nonroot` (uid/gid `65532`, CA certificates, no shell), includes a built-in `HEALTHCHECK` that runs `trellis healthcheck`, and supports a read-only root filesystem with a writable `/data` volume. The multi-stage Docker build compiles the console in Node 24, embeds the fresh bundle in the Go binary, then discards the build stages, so the final image stays distroless and Node-free. `bash scripts/docker-smoke.sh trellis:local` runs a hardened smoke test covering the console shell and API. See [docs/deployment.md](docs/deployment.md) for multi-arch builds, GHCR tags and digest pinning, configuration/secrets, backup/restore, upgrades, and troubleshooting.
 
 ## Configuration
 

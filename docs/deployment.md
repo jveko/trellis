@@ -15,11 +15,12 @@ Trellis deploys as a **single self-contained container**. This guide covers the 
 
 The repository `Dockerfile` is a multi-stage BuildKit build:
 
-- Builder: `golang:1.27.5-bookworm` on `$BUILDPLATFORM`, with BuildKit cache mounts for `/go/pkg/mod` and the Go build cache.
-- `go mod download` runs in its own layer before source is copied, so dependency layers stay cached.
-- Only `./cmd/trellis` is built (server binary). `cmd/trellis/default.pgo` is copied into the build context and applied automatically by Go (`-pgo=default.pgo`).
+- **Web builder:** `node:24.22.2-bookworm-slim` on `$BUILDPLATFORM`, with a BuildKit npm cache mount. It installs `web/` dependencies from `web/package-lock.json`, then runs `npm run build`. The committed `internal/webui/dist` is excluded from the Docker build context, so every image embeds console assets built from the checked-out source.
+- **Go builder:** `golang:1.27.5-bookworm` on `$BUILDPLATFORM`, with BuildKit cache mounts for `/go/pkg/mod` and the Go build cache.
+- `go mod download` runs in its own layer before source is copied. Only `cmd` and `internal` are copied into the Go stage, so frontend-only edits reuse the Go source layer.
+- The freshly built `internal/webui/dist` is copied from the web stage before `go build`, feeding `//go:embed all:dist`. Only `./cmd/trellis` is built (server binary). `cmd/trellis/default.pgo` is applied automatically by Go (`-pgo=default.pgo`).
 - Linker metadata is injected from `VERSION`, `COMMIT`, and `BUILD_DATE`; `trellis version` prints them.
-- Final stage: distroless static nonroot, pinned by tag and digest in the `Dockerfile`. Update the digest deliberately after reviewing base-image changes.
+- **Final stage:** distroless static nonroot, pinned by tag and digest in the `Dockerfile`. Update the digest deliberately after reviewing base-image changes. No Node runtime or build toolchain ships in the final image.
 
 ### Local build
 
@@ -31,7 +32,7 @@ docker build \
   -t trellis:local .
 ```
 
-The current build is roughly 17–18 MB uncompressed (measured locally: 16.7 MB / 16.0 MiB on `linux/arm64` and 17.8 MB / 17.0 MiB on `linux/amd64`); the exact size varies by architecture and toolchain. Check it with:
+The current build, including the embedded console, is roughly 18 MB uncompressed (measured locally: 17.6 MB / 16.8 MiB on `linux/arm64` and 18.6 MB / 17.8 MiB on `linux/amd64`); the exact size varies by architecture and toolchain. Check it with:
 
 ```bash
 docker image inspect --format '{{.Size}} bytes' trellis:local
