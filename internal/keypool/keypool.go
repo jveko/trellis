@@ -180,6 +180,26 @@ func (p *Pool) Sync(keys []Key) {
 	}
 }
 
+// ResetState clears the failure count and cooldown of the active slot whose
+// record ID matches id, keeping its handle, membership, and key unchanged. It
+// never invokes OnChange. Zero, unknown, and removed IDs are no-ops.
+func (p *Pool) ResetState(id int64) {
+	if id == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, handle := range p.active {
+		s := p.slots[handle]
+		if s.id != id {
+			continue
+		}
+		s.failures.Store(0)
+		s.cooldownUntil.Store(0)
+		return
+	}
+}
+
 // IsActiveHandle reports whether handle currently refers to an active key.
 func (p *Pool) IsActiveHandle(handle int) bool {
 	p.mu.RLock()

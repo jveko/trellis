@@ -719,6 +719,85 @@ func TestPersistKeyStateAndStaleHandle(t *testing.T) {
 	mgr.PersistKeyState("unknown", 0, 1, 1, future)
 }
 
+func TestReenablingActiveKeyResetsPoolState(t *testing.T) {
+	mgr, st, _, pools := setupManager(t, nil)
+	ctx := context.Background()
+	const key = "tvly-active-reset-1234"
+
+	added, err := mgr.AddKey(ctx, 1, "tavily", key, "primary")
+	if err != nil {
+		t.Fatalf("AddKey() error = %v", err)
+	}
+	pool := pools["tavily"]
+	handle, value, ok := pool.Acquire()
+	if !ok || value != key {
+		t.Fatalf("Acquire() = (%d, %q, %v), want key %q", handle, value, ok, key)
+	}
+
+	// Drive the live key into failure/cooldown state through the pool callback.
+	pool.Fail(handle)
+	if got := pool.Failures(handle); got != 1 {
+		t.Fatalf("pool.Failures(handle) = %d after Fail, want 1", got)
+	}
+	if got := pool.Available(); got != 0 {
+		t.Fatalf("pool.Available() = %d after Fail, want 0", got)
+	}
+	rec, err := st.KeyByID(added.ID)
+	if err != nil {
+		t.Fatalf("KeyByID() error = %v", err)
+	}
+	if rec.FailureCount != 1 || rec.CooldownUntil.IsZero() {
+		t.Fatalf("store state after Fail = failures %d cooldown %v, want 1 and non-zero", rec.FailureCount, rec.CooldownUntil)
+	}
+	list, err := mgr.ListKeys()
+	if err != nil {
+		t.Fatalf("ListKeys() error = %v", err)
+	}
+	if got := findKeyView(t, list, added.ID); got.Available || got.FailureCount != 1 || got.CooldownUntil == nil {
+		t.Fatalf("cooling view = %+v, want unavailable, 1 failure, non-nil cooldown", got)
+	}
+
+	// Enabling an already-active key resets both the stored record and the
+	// retained live pool slot.
+	view, err := mgr.SetKeyActive(ctx, 1, added.ID, true)
+	if err != nil {
+		t.Fatalf("SetKeyActive(already active, true) error = %v", err)
+	}
+	if !view.Active || !view.Available || view.FailureCount != 0 || view.CooldownUntil != nil {
+		t.Fatalf("SetKeyActive(already active, true) view = %+v, want active, available, failures 0, nil cooldown", view)
+	}
+	if got := pool.Available(); got != 1 {
+		t.Fatalf("pool.Available() = %d after re-enable, want 1", got)
+	}
+	if got := pool.Failures(handle); got != 0 {
+		t.Fatalf("pool.Failures(handle) = %d after re-enable, want 0", got)
+	}
+	if !pool.IsActiveHandle(handle) || pool.Len() != 1 {
+		t.Fatalf("pool membership after re-enable: active=%v len=%d, want handle %d active and len 1", pool.IsActiveHandle(handle), pool.Len(), handle)
+	}
+	rec, err = st.KeyByID(added.ID)
+	if err != nil || rec.FailureCount != 0 || !rec.CooldownUntil.IsZero() {
+		t.Fatalf("store state after re-enable = (%+v, %v), want failures 0 and zero cooldown", rec, err)
+	}
+	list, err = mgr.ListKeys()
+	if err != nil {
+		t.Fatalf("ListKeys() error = %v", err)
+	}
+	if got := findKeyView(t, list, added.ID); !got.Available || got.FailureCount != 0 || got.CooldownUntil != nil {
+		t.Fatalf("view after re-enable = %+v, want available, 0 failures, nil cooldown", got)
+	}
+
+	// A later callback starts from zero rather than resurrecting old strikes.
+	pool.Fail(handle)
+	if got := pool.Failures(handle); got != 1 {
+		t.Fatalf("pool.Failures(handle) after re-enable + Fail = %d, want 1", got)
+	}
+	rec, err = st.KeyByID(added.ID)
+	if err != nil || rec.FailureCount != 1 {
+		t.Fatalf("store state after re-enable + Fail = (%+v, %v), want failure_count 1", rec, err)
+	}
+}
+
 func TestNewValidationAndSeeding(t *testing.T) {
 	if _, err := admin.New(admin.Options{}); err == nil {
 		t.Fatalf("New(nil store) error = nil, want error")

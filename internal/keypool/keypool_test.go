@@ -988,3 +988,93 @@ func TestPoolConcurrentSyncAndAcquire(t *testing.T) {
 		t.Fatalf("Len() after final Sync = %d, want 1", got)
 	}
 }
+
+func TestResetStateClearsActiveSlotWithoutMembershipChange(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	var callbacks int
+	p := NewWithOptions([]Key{
+		{ID: 10, Value: "a"},
+		{ID: 0, Value: "b"},
+		{ID: 20, Value: "c"},
+	}, Options{
+		OnChange: func(int, int64, string, uint32, time.Time) {
+			callbacks++
+		},
+	})
+	p.now = func() time.Time { return base }
+
+	p.Fail(0)
+	if got := p.Failures(0); got != 1 {
+		t.Fatalf("Failures(0) = %d, want 1", got)
+	}
+	if got := p.Available(); got != 2 {
+		t.Fatalf("Available() = %d, want 2 while one key cools", got)
+	}
+	if got := callbacks; got != 1 {
+		t.Fatalf("callbacks = %d after Fail, want 1", got)
+	}
+
+	p.ResetState(10)
+	if got := p.Failures(0); got != 0 {
+		t.Fatalf("Failures(0) after ResetState = %d, want 0", got)
+	}
+	if got := p.Available(); got != 3 {
+		t.Fatalf("Available() after ResetState = %d, want 3", got)
+	}
+	if got := p.Len(); got != 3 {
+		t.Fatalf("Len() after ResetState = %d, want 3", got)
+	}
+	if !p.IsActiveHandle(0) {
+		t.Fatalf("IsActiveHandle(0) = false after ResetState")
+	}
+	if got := callbacks; got != 1 {
+		t.Fatalf("callbacks = %d after ResetState, want 1 (no notification)", got)
+	}
+	handle, key, ok := p.Acquire()
+	if !ok || handle != 0 || key != "a" {
+		t.Fatalf("Acquire() after ResetState = (%d, %q, %v), want (0, \"a\", true)", handle, key, ok)
+	}
+
+	// Cooldown without failures (Cool) is cleared as well.
+	p.Cool(0, time.Minute)
+	if got := p.Available(); got != 2 {
+		t.Fatalf("Available() while a cooling = %d, want 2", got)
+	}
+	p.ResetState(10)
+	if got := p.Available(); got != 3 {
+		t.Fatalf("Available() after ResetState(Cool) = %d, want 3", got)
+	}
+	if got := callbacks; got != 2 {
+		t.Fatalf("callbacks = %d after Cool, want 2", got)
+	}
+
+	// Zero and unknown IDs are no-ops; in particular ID 0 must not match a
+	// zero-ID key.
+	p.Fail(1)
+	if got := p.Failures(1); got != 1 {
+		t.Fatalf("Failures(1) = %d, want 1", got)
+	}
+	before := callbacks
+	p.ResetState(0)
+	p.ResetState(999)
+	if got := p.Failures(1); got != 1 {
+		t.Fatalf("Failures(1) after ResetState(0) = %d, want 1 (zero ID is a no-op)", got)
+	}
+	if got := callbacks; got != before {
+		t.Fatalf("callbacks = %d after no-op resets, want %d", got, before)
+	}
+
+	// Removed slots are not reset or resurrected by their old record ID.
+	p.Sync([]Key{{ID: 0, Value: "b"}, {ID: 20, Value: "c"}})
+	if got := p.Len(); got != 2 {
+		t.Fatalf("Len() after Sync = %d, want 2", got)
+	}
+	p.ResetState(10)
+	if got := p.Len(); got != 2 {
+		t.Fatalf("Len() after ResetState(removed ID) = %d, want 2", got)
+	}
+	if p.IsActiveHandle(0) {
+		t.Fatalf("IsActiveHandle(0) = true after Sync removed ID 10 and ResetState")
+	}
+}

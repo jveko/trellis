@@ -393,6 +393,13 @@ func (m *Manager) SetKeyActive(ctx context.Context, actor, id int64, active bool
 	if err := m.refreshPoolLocked(rec.Provider); err != nil {
 		return KeyView{}, err
 	}
+	if active {
+		// Sync retains rotation state for an already-active slot, while the
+		// store reset it; mirror the reset into the live pool.
+		if pool := m.pools[rec.Provider]; pool != nil {
+			pool.ResetState(rec.ID)
+		}
+	}
 	view := m.keyView(rec)
 	action := "key.disable"
 	if active {
