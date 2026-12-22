@@ -11,6 +11,7 @@ import {
   Plug,
   Route as RouteIcon,
   Search,
+  ShieldCheck,
   Sun,
   Waypoints,
   X,
@@ -30,7 +31,14 @@ import { AuthGate } from "./AuthGate";
 import { BrandLockup } from "./Brand";
 import { ConnectDialog } from "./ConnectDialog";
 
-type NavPath = "/search" | "/extract" | "/research" | "/map" | "/route" | "/providers";
+type NavPath =
+  | "/search"
+  | "/extract"
+  | "/research"
+  | "/map"
+  | "/route"
+  | "/providers"
+  | "/tokens";
 
 type NavItem = {
   to: NavPath;
@@ -46,6 +54,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/map", label: "Map", icon: Waypoints, section: "workspace" },
   { to: "/route", label: "Route", icon: RouteIcon, section: "workspace" },
   { to: "/providers", label: "Providers", icon: Activity, section: "system" },
+  { to: "/tokens", label: "API tokens", icon: ShieldCheck, section: "system" },
 ];
 
 const TITLES: Record<string, string> = {
@@ -55,6 +64,7 @@ const TITLES: Record<string, string> = {
   "/map": "Map",
   "/route": "Route",
   "/providers": "Providers",
+  "/tokens": "API tokens",
 };
 
 const AUTH_FLAG_KEY = "trellis.auth-required";
