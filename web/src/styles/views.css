@@ -2231,6 +2231,13 @@ a.doc-card__url:hover {
   border-radius: 8px;
 }
 
+.connect-access-role {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
 .modal__help {
   font-size: 12.5px;
   line-height: 1.55;

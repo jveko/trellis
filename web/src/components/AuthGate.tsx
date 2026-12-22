@@ -148,7 +148,8 @@ export function AuthGate({ onUnlock, theme, onToggleTheme }: AuthGateProps) {
 
           <div className="auth-hint">
             <p>
-              Create or manage tokens from the CLI: <code>trellis tokens add console</code>
+              Create or manage tokens from the CLI: <code>trellis tokens add console</code> (use{" "}
+              <code>--admin</code> for key and token management).
             </p>
           </div>
 

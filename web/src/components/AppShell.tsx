@@ -265,6 +265,10 @@ export function AppShell() {
         : authRequired
           ? "Token needed"
           : "Open access";
+  const tokenTitle =
+    meQuery.data?.role === "admin"
+      ? "Token and connection settings · admin"
+      : "Token and connection settings";
 
   const authValue = {
     token,
@@ -312,7 +316,8 @@ export function AppShell() {
               type="button"
               className="sidebar-utils__token"
               onClick={() => setConnectOpen(true)}
-              title="Token and connection settings"
+              title={tokenTitle}
+              aria-label={tokenTitle}
             >
               <KeyRound aria-hidden="true" />
               <span>{tokenLabel}</span>
@@ -400,6 +405,8 @@ export function AppShell() {
                   setMobileNavOpen(false);
                   setConnectOpen(true);
                 }}
+                title={tokenTitle}
+                aria-label={tokenTitle}
               >
                 <KeyRound aria-hidden="true" />
                 <span>{tokenLabel}</span>
@@ -437,6 +444,7 @@ export function AppShell() {
         onClose={() => setConnectOpen(false)}
         authRequired={authRequired}
         hasToken={Boolean(token)}
+        role={meQuery.data?.role ?? ""}
         onForgetToken={handleForgetToken}
       />
     </AuthProvider>
@@ -550,7 +558,7 @@ function statusCopy(
   if (summary.readyCount === 0) {
     return {
       title: "No providers ready",
-      meta: "Add a provider key to run live requests",
+      meta: "Add a provider key in Providers",
       tone: "warn",
     };
   }

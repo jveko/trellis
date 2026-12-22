@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { X } from "lucide-react";
+import type { UserRole } from "../types";
 import { buildCurl } from "../utils";
 import { CopyButton } from "./CopyButton";
 
@@ -10,6 +11,7 @@ type ConnectDialogProps = {
   onClose: () => void;
   authRequired: boolean;
   hasToken: boolean;
+  role: UserRole;
   onForgetToken: () => void;
 };
 
@@ -24,6 +26,7 @@ export function ConnectDialog({
   onClose,
   authRequired,
   hasToken,
+  role,
   onForgetToken,
 }: ConnectDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -248,12 +251,23 @@ export function ConnectDialog({
                         ? "This browser holds an API token and sends it with every console request."
                         : "No token is stored in this browser."}
                     </span>
+                    {hasToken && role ? (
+                      <div className="connect-access-role">
+                        {role === "admin" ? (
+                          <span className="chip chip--accent">Admin token</span>
+                        ) : (
+                          <span className="chip">Standard token</span>
+                        )}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
                 <p className="modal__help">
                   The console stores the token in localStorage under <code>trellis.token</code>.
                   Create or revoke tokens with <code>trellis tokens list</code> and{" "}
-                  <code>trellis tokens add</code>.
+                  <code>trellis tokens add</code> (use{" "}
+                  <code>trellis tokens add --admin &lt;name&gt;</code> for an admin token, or manage
+                  them in the console under API tokens).
                 </p>
                 {hasToken ? (
                   <div>
@@ -279,8 +293,9 @@ export function ConnectDialog({
                   </div>
                 </div>
                 <p className="modal__help">
-                  If you later enable auth, reload this page and enter a token created with{" "}
-                  <code>trellis tokens add console</code>.
+                  Key and token management still needs an admin token: create one with{" "}
+                  <code>trellis tokens add --admin console</code>, then unlock it on the Providers
+                  or API tokens page.
                 </p>
               </>
             )}
