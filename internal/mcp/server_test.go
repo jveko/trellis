@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -3421,4 +3422,555 @@ func TestMCPTelemetryRateLimitedWithoutRetryAfter(t *testing.T) {
 	if rateLimited != 1 || retryAfter != 0 {
 		t.Errorf("MCP rate-limited row = rate_limited:%d retry_after:%d, want 1 and 0", rateLimited, retryAfter)
 	}
+}
+
+type mcpLogCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *mcpLogCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *mcpLogCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func newMCPLogCapture() (*slog.Logger, *mcpLogCapture) {
+	capture := &mcpLogCapture{}
+	return slog.New(slog.NewJSONHandler(capture, &slog.HandlerOptions{Level: slog.LevelDebug})), capture
+}
+
+func mcpLogRecords(t *testing.T, capture *mcpLogCapture) []map[string]any {
+	t.Helper()
+	raw := capture.String()
+	records := make([]map[string]any, 0)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		records = append(records, rec)
+	}
+	return records
+}
+
+func requireMCPLogRecord(t *testing.T, records []map[string]any, msg string) map[string]any {
+	t.Helper()
+	for _, rec := range records {
+		if rec["msg"] == msg {
+			return rec
+		}
+	}
+	t.Fatalf("log record %q not found in %v", msg, records)
+	return nil
+}
+
+func mcpLogString(t *testing.T, rec map[string]any, key string) string {
+	t.Helper()
+	value, ok := rec[key]
+	if !ok {
+		t.Fatalf("log field %q missing from %v", key, rec)
+	}
+	text, ok := value.(string)
+	if !ok {
+		t.Fatalf("log field %q = %#v, want string", key, value)
+	}
+	return text
+}
+
+func mcpLogNumber(t *testing.T, rec map[string]any, key string) float64 {
+	t.Helper()
+	value, ok := rec[key]
+	if !ok {
+		t.Fatalf("log field %q missing from %v", key, rec)
+	}
+	number, ok := value.(float64)
+	if !ok {
+		t.Fatalf("log field %q = %#v, want number", key, value)
+	}
+	return number
+}
+
+func requireMCPLogFieldAbsent(t *testing.T, rec map[string]any, key string) {
+	t.Helper()
+	if value, ok := rec[key]; ok {
+		t.Errorf("log field %q = %#v, want absent", key, value)
+	}
+}
+
+type mcpLoggedRow struct {
+	RequestID            string
+	TokenID              int64
+	Tool                 string
+	Status               int
+	Error                string
+	ErrorCode            string
+	ProviderUsed         string
+	ProviderErrors       int
+	ProviderErrorDetails string
+	RateLimited          bool
+	RetryAfterSeconds    int
+}
+
+func readMCPLoggedRows(t *testing.T, path string) []mcpLoggedRow {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open(%q): %v", path, err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := db.Query(`SELECT request_id, token_id, tool, status, error, error_code, provider_used,
+		provider_errors, provider_error_details, rate_limited, retry_after_seconds
+		FROM request_log ORDER BY id`)
+	if err != nil {
+		t.Fatalf("query request_log: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []mcpLoggedRow
+	for rows.Next() {
+		var (
+			row         mcpLoggedRow
+			rateLimited int
+		)
+		if err := rows.Scan(&row.RequestID, &row.TokenID, &row.Tool, &row.Status, &row.Error, &row.ErrorCode,
+			&row.ProviderUsed, &row.ProviderErrors, &row.ProviderErrorDetails, &rateLimited,
+			&row.RetryAfterSeconds); err != nil {
+			t.Fatalf("scan request_log row: %v", err)
+		}
+		row.RateLimited = rateLimited != 0
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate request_log rows: %v", err)
+	}
+	return out
+}
+
+func connectLoggedMCP(t *testing.T, opts Options, requestID string) (*sdk.ClientSession, *mcpLogCapture, *telemetry.Logger, string) {
+	t.Helper()
+	_, path, tel := openMCPTelemetryEnv(t)
+	logger, logs := newMCPLogCapture()
+	if opts.Version == "" {
+		opts.Version = "mcp-log-test"
+	}
+	opts.Logger = logger
+	opts.Telemetry = tel
+	server := NewServer(opts)
+	server.AddReceivingMiddleware(func(next sdk.MethodHandler) sdk.MethodHandler {
+		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
+			ctx = reqid.With(ctx, requestID)
+			ctx = tokenauth.WithTokenID(ctx, 55)
+			return next(ctx, method, req)
+		}
+	})
+	return connectServer(t, server, nil), logs, tel, path
+}
+
+func TestMCPToolLogging(t *testing.T) {
+	t.Parallel()
+
+	t.Run("structured_4xx_warns", func(t *testing.T) {
+		t.Parallel()
+		session, logs, tel, path := connectLoggedMCP(t, Options{
+			Searcher:  &stubSearcher{err: &search.UnknownProviderError{Name: "bogus"}},
+			Extractor: &stubExtractor{},
+		}, "mcp-log-4xx")
+		res, err := session.CallTool(testContext(t), &sdk.CallToolParams{
+			Name:      "search",
+			Arguments: map[string]any{"query": "q"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool: %v", err)
+		}
+		if !res.IsError {
+			t.Fatal("IsError = false, want tool error")
+		}
+		payload := decodeStructured[toolErrorPayload](t, res)
+		if payload.Error.Code != "invalid_request" {
+			t.Fatalf("tool error code = %q, want invalid_request", payload.Error.Code)
+		}
+		if err := tel.Close(); err != nil {
+			t.Fatalf("telemetry.Close: %v", err)
+		}
+		rec := requireMCPLogRecord(t, mcpLogRecords(t, logs), "MCP tool failed")
+		if level := mcpLogString(t, rec, "level"); level != "WARN" {
+			t.Errorf("level = %q, want WARN", level)
+		}
+		if got := mcpLogString(t, rec, "tool"); got != "search" {
+			t.Errorf("tool = %q, want search", got)
+		}
+		if got := mcpLogString(t, rec, "request_id"); got != "mcp-log-4xx" {
+			t.Errorf("request_id = %q, want mcp-log-4xx", got)
+		}
+		if got := mcpLogString(t, rec, "error_code"); got != "invalid_request" {
+			t.Errorf("error_code = %q, want invalid_request", got)
+		}
+		if got := mcpLogNumber(t, rec, "status"); got != 400 {
+			t.Errorf("status = %v, want 400", got)
+		}
+		if got := mcpLogNumber(t, rec, "latency_ms"); got < 0 {
+			t.Errorf("latency_ms = %v, want >= 0", got)
+		}
+		errText := mcpLogString(t, rec, "error")
+		if !strings.HasPrefix(errText, `Error [invalid_request]: unknown search provider "bogus"`) {
+			t.Errorf("error = %q, want typed invalid_request message", errText)
+		}
+		requireMCPLogFieldAbsent(t, rec, "provider_errors")
+		requireMCPLogFieldAbsent(t, rec, "provider_error_details")
+
+		rows := readMCPLoggedRows(t, path)
+		if len(rows) != 1 {
+			t.Fatalf("request_log rows = %d, want 1: %+v", len(rows), rows)
+		}
+		row := rows[0]
+		if row.RequestID != "mcp-log-4xx" || row.TokenID != 55 || row.Tool != "search" || row.Status != 400 {
+			t.Errorf("row = %+v, want request_id/token/tool/status mcp-log-4xx/55/search/400", row)
+		}
+		if row.ErrorCode != "invalid_request" || row.Error != errText {
+			t.Errorf("row error_code=%q error=%q, want invalid_request and %q", row.ErrorCode, row.Error, errText)
+		}
+		if row.ProviderErrors != 0 || row.ProviderErrorDetails != "" {
+			t.Errorf("row provider_errors=%d details=%q, want 0/empty", row.ProviderErrors, row.ProviderErrorDetails)
+		}
+	})
+
+	t.Run("provider_error_logs_error_level", func(t *testing.T) {
+		t.Parallel()
+		session, logs, tel, path := connectLoggedMCP(t, Options{
+			Searcher: &stubSearcher{err: &search.AllFailedError{Errors: []search.ProviderError{{
+				Provider:          "tavily",
+				Message:           "HTTP 429 rate limit exceeded",
+				Error:             "HTTP 429",
+				Code:              provider.ErrorCodeRateLimited,
+				Retryable:         true,
+				RetryAfterSeconds: 12,
+				StatusCode:        429,
+			}}}},
+			Extractor: &stubExtractor{},
+		}, "mcp-log-provider-error")
+		res, err := session.CallTool(testContext(t), &sdk.CallToolParams{
+			Name:      "search",
+			Arguments: map[string]any{"query": "rate limited"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool: %v", err)
+		}
+		if !res.IsError {
+			t.Fatal("IsError = false, want tool error")
+		}
+		if err := tel.Close(); err != nil {
+			t.Fatalf("telemetry.Close: %v", err)
+		}
+		rec := requireMCPLogRecord(t, mcpLogRecords(t, logs), "MCP tool failed")
+		if level := mcpLogString(t, rec, "level"); level != "ERROR" {
+			t.Errorf("level = %q, want ERROR", level)
+		}
+		if got := mcpLogNumber(t, rec, "status"); got != 502 {
+			t.Errorf("status = %v, want 502", got)
+		}
+		if got := mcpLogString(t, rec, "error_code"); got != "provider_error" {
+			t.Errorf("error_code = %q, want provider_error", got)
+		}
+		if got := mcpLogNumber(t, rec, "provider_errors"); got != 1 {
+			t.Errorf("provider_errors = %v, want 1", got)
+		}
+		wantDetails := "tavily=rate_limited(status=429,retry_after=12s)"
+		if got := mcpLogString(t, rec, "provider_error_details"); got != wantDetails {
+			t.Errorf("provider_error_details = %q, want %q", got, wantDetails)
+		}
+		if got := mcpLogString(t, rec, "error"); !strings.HasPrefix(got, "Error [provider_error]: all search providers failed") {
+			t.Errorf("error = %q, want typed provider_error message", got)
+		}
+		rows := readMCPLoggedRows(t, path)
+		if len(rows) != 1 {
+			t.Fatalf("request_log rows = %d, want 1: %+v", len(rows), rows)
+		}
+		row := rows[0]
+		if row.ErrorCode != "provider_error" || row.ProviderErrors != 1 || row.ProviderErrorDetails != wantDetails {
+			t.Errorf("row = %+v, want provider_error/1/%q", row, wantDetails)
+		}
+		if !strings.HasPrefix(row.Error, "Error [provider_error]:") {
+			t.Errorf("row.Error = %q, want readable tool error message", row.Error)
+		}
+	})
+
+	t.Run("transport_error_logs_error_and_truncates", func(t *testing.T) {
+		t.Parallel()
+		logger, logs := newMCPLogCapture()
+		longErr := errors.New(strings.Repeat("交易失败", 300))
+		middleware := telemetryMiddleware(nil, logger, nil)
+		handler := middleware(func(context.Context, string, sdk.Request) (sdk.Result, error) {
+			return nil, longErr
+		})
+		req := &sdk.ServerRequest[*sdk.CallToolParams]{Params: &sdk.CallToolParams{Name: "search"}}
+		res, err := handler(reqid.With(context.Background(), "transport-req-1"), telemetryMethodToolsCall, req)
+		if err == nil || err.Error() != longErr.Error() {
+			t.Fatalf("transport error = %v, want original error", err)
+		}
+		if res != nil {
+			t.Fatalf("result = %#v, want nil", res)
+		}
+		rec := requireMCPLogRecord(t, mcpLogRecords(t, logs), "MCP tool failed")
+		if level := mcpLogString(t, rec, "level"); level != "ERROR" {
+			t.Errorf("level = %q, want ERROR", level)
+		}
+		if got := mcpLogString(t, rec, "tool"); got != "search" {
+			t.Errorf("tool = %q, want search", got)
+		}
+		if got := mcpLogString(t, rec, "request_id"); got != "transport-req-1" {
+			t.Errorf("request_id = %q, want transport-req-1", got)
+		}
+		if got := mcpLogNumber(t, rec, "status"); got != 500 {
+			t.Errorf("status = %v, want 500", got)
+		}
+		errText := mcpLogString(t, rec, "error")
+		if got, want := len([]rune(errText)), telemetry.MaxErrorMessageRunes; got > want || !strings.HasSuffix(errText, "...") {
+			t.Errorf("error runes=%d suffix=%q, want truncated to <= %d with ellipsis", got, errText[len(errText)-3:], want)
+		}
+		mcpLogNumber(t, rec, "latency_ms")
+	})
+
+	t.Run("partial_search_warns", func(t *testing.T) {
+		t.Parallel()
+		session, logs, tel, path := connectLoggedMCP(t, Options{
+			Searcher:  &stubSearcher{response: sampleSearchResponse()},
+			Extractor: &stubExtractor{},
+		}, "mcp-log-search-partial")
+		res, err := session.CallTool(testContext(t), &sdk.CallToolParams{
+			Name:      "search",
+			Arguments: map[string]any{"query": "partial search"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("IsError = true: %s", resultContentText(t, res))
+		}
+		if err := tel.Close(); err != nil {
+			t.Fatalf("telemetry.Close: %v", err)
+		}
+		rec := requireMCPLogRecord(t, mcpLogRecords(t, logs), "MCP tool completed with provider errors")
+		if level := mcpLogString(t, rec, "level"); level != "WARN" {
+			t.Errorf("level = %q, want WARN", level)
+		}
+		if got := mcpLogString(t, rec, "tool"); got != "search" {
+			t.Errorf("tool = %q, want search", got)
+		}
+		if got := mcpLogNumber(t, rec, "status"); got != 200 {
+			t.Errorf("status = %v, want 200", got)
+		}
+		if got := mcpLogString(t, rec, "provider_used"); got != "blended(tavily+firecrawl)" {
+			t.Errorf("provider_used = %q, want blended(tavily+firecrawl)", got)
+		}
+		if got := mcpLogNumber(t, rec, "provider_errors"); got != 1 {
+			t.Errorf("provider_errors = %v, want 1", got)
+		}
+		if got := mcpLogString(t, rec, "provider_error_details"); got != "firecrawl=rate_limited" {
+			t.Errorf("provider_error_details = %q, want firecrawl=rate_limited", got)
+		}
+		requireMCPLogFieldAbsent(t, rec, "error")
+		requireMCPLogFieldAbsent(t, rec, "error_code")
+		rows := readMCPLoggedRows(t, path)
+		if len(rows) != 1 {
+			t.Fatalf("request_log rows = %d, want 1: %+v", len(rows), rows)
+		}
+		row := rows[0]
+		if row.Status != 200 || row.Error != "" || row.ErrorCode != "" || row.ProviderErrors != 1 ||
+			row.ProviderErrorDetails != "firecrawl=rate_limited" ||
+			row.ProviderUsed != "blended(tavily+firecrawl)" {
+			t.Errorf("partial search row = %+v", row)
+		}
+	})
+
+	t.Run("partial_extract_warns", func(t *testing.T) {
+		t.Parallel()
+		extractor := &stubExtractor{response: &extract.Response{
+			Results: []provider.ExtractResult{{URL: "https://a.example/", Content: "body", Provider: "firecrawl"}},
+			Errors: []extract.URLError{{
+				URL:      "https://third.example/",
+				Provider: "native",
+				Message:  "HTTP 404 not found",
+				Error:    "native: HTTP 404",
+				Code:     provider.ErrorCodeNotFound,
+			}},
+		}}
+		session, logs, tel, path := connectLoggedMCP(t, Options{
+			Searcher:  &stubSearcher{},
+			Extractor: extractor,
+		}, "mcp-log-extract-partial")
+		res, err := session.CallTool(testContext(t), &sdk.CallToolParams{
+			Name:      "extract_url",
+			Arguments: map[string]any{"url": "https://a.example/"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("IsError = true: %s", resultContentText(t, res))
+		}
+		if err := tel.Close(); err != nil {
+			t.Fatalf("telemetry.Close: %v", err)
+		}
+		rec := requireMCPLogRecord(t, mcpLogRecords(t, logs), "MCP tool completed with provider errors")
+		if level := mcpLogString(t, rec, "level"); level != "WARN" {
+			t.Errorf("level = %q, want WARN", level)
+		}
+		if got := mcpLogString(t, rec, "tool"); got != "extract_url" {
+			t.Errorf("tool = %q, want extract_url", got)
+		}
+		if got := mcpLogString(t, rec, "provider_used"); got != "firecrawl" {
+			t.Errorf("provider_used = %q, want firecrawl", got)
+		}
+		if got := mcpLogNumber(t, rec, "provider_errors"); got != 1 {
+			t.Errorf("provider_errors = %v, want 1", got)
+		}
+		if got := mcpLogString(t, rec, "provider_error_details"); got != "native=not_found" {
+			t.Errorf("provider_error_details = %q, want native=not_found", got)
+		}
+		requireMCPLogFieldAbsent(t, rec, "error_code")
+		rows := readMCPLoggedRows(t, path)
+		if len(rows) != 1 {
+			t.Fatalf("request_log rows = %d, want 1: %+v", len(rows), rows)
+		}
+		row := rows[0]
+		if row.Status != 200 || row.ErrorCode != "" || row.ProviderErrors != 1 ||
+			row.ProviderErrorDetails != "native=not_found" || row.ProviderUsed != "firecrawl" {
+			t.Errorf("partial extract row = %+v", row)
+		}
+	})
+
+	t.Run("partial_research_warns", func(t *testing.T) {
+		t.Parallel()
+		session, logs, tel, path := connectLoggedMCP(t, Options{
+			Searcher:   &stubSearcher{},
+			Extractor:  &stubExtractor{},
+			Researcher: &stubResearcher{response: sampleResearchResponse()},
+		}, "mcp-log-research-partial")
+		res, err := session.CallTool(testContext(t), &sdk.CallToolParams{
+			Name:      "research",
+			Arguments: map[string]any{"query": "partial research"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("IsError = true: %s", resultContentText(t, res))
+		}
+		if err := tel.Close(); err != nil {
+			t.Fatalf("telemetry.Close: %v", err)
+		}
+		rec := requireMCPLogRecord(t, mcpLogRecords(t, logs), "MCP tool completed with provider errors")
+		if level := mcpLogString(t, rec, "level"); level != "WARN" {
+			t.Errorf("level = %q, want WARN", level)
+		}
+		if got := mcpLogString(t, rec, "tool"); got != "research" {
+			t.Errorf("tool = %q, want research", got)
+		}
+		if got := mcpLogString(t, rec, "provider_used"); got != "tavily+firecrawl" {
+			t.Errorf("provider_used = %q, want tavily+firecrawl", got)
+		}
+		if got := mcpLogNumber(t, rec, "provider_errors"); got != 2 {
+			t.Errorf("provider_errors = %v, want 2", got)
+		}
+		if got := mcpLogString(t, rec, "provider_error_details"); got != "you=rate_limited; native=timeout" {
+			t.Errorf("provider_error_details = %q, want you=rate_limited; native=timeout", got)
+		}
+		requireMCPLogFieldAbsent(t, rec, "error_code")
+		rows := readMCPLoggedRows(t, path)
+		if len(rows) != 1 {
+			t.Fatalf("request_log rows = %d, want 1: %+v", len(rows), rows)
+		}
+		row := rows[0]
+		if row.Status != 200 || row.ErrorCode != "" || row.ProviderErrors != 2 ||
+			row.ProviderErrorDetails != "you=rate_limited; native=timeout" ||
+			row.ProviderUsed != "tavily+firecrawl" {
+			t.Errorf("partial research row = %+v", row)
+		}
+	})
+}
+
+func TestMCPPanicLogging(t *testing.T) {
+	t.Parallel()
+
+	t.Run("tools_call_panic_returns_internal_error", func(t *testing.T) {
+		t.Parallel()
+		session, logs, _, _ := connectLoggedMCP(t, Options{
+			Searcher: panicSearcher{value: "search kaboom"},
+		}, "panic-req-1")
+		res, err := session.CallTool(testContext(t), &sdk.CallToolParams{
+			Name:      "search",
+			Arguments: map[string]any{"query": "panic"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("IsError = false, want internal_error tool result; content: %s", resultContentText(t, res))
+		}
+		payload := decodeStructured[toolErrorPayload](t, res)
+		if payload.Error.Code != "internal_error" {
+			t.Errorf("error code = %q, want internal_error", payload.Error.Code)
+		}
+		rec := requireMCPLogRecord(t, mcpLogRecords(t, logs), "panic in MCP handler")
+		if level := mcpLogString(t, rec, "level"); level != "ERROR" {
+			t.Errorf("level = %q, want ERROR", level)
+		}
+		if got := mcpLogString(t, rec, "method"); got != "tools/call" {
+			t.Errorf("method = %q, want tools/call", got)
+		}
+		if got := mcpLogString(t, rec, "panic"); got != "search kaboom" {
+			t.Errorf("panic = %q, want search kaboom", got)
+		}
+		if got := mcpLogString(t, rec, "request_id"); got != "panic-req-1" {
+			t.Errorf("request_id = %q, want panic-req-1", got)
+		}
+		stack := mcpLogString(t, rec, "stack")
+		if !strings.Contains(stack, "goroutine") || !strings.Contains(stack, "panic") {
+			t.Errorf("stack = %q, want goroutine stack trace", stack)
+		}
+	})
+
+	t.Run("non_tool_panic_returns_error", func(t *testing.T) {
+		t.Parallel()
+		logger, logs := newMCPLogCapture()
+		handler := panicRecoveryMiddleware(logger)(func(context.Context, string, sdk.Request) (sdk.Result, error) {
+			panic("ping kaboom")
+		})
+		res, err := handler(reqid.With(context.Background(), "panic-ping-1"), "ping", nil)
+		if err == nil {
+			t.Fatal("error = nil, want panic error")
+		}
+		if res != nil {
+			t.Fatalf("result = %#v, want nil", res)
+		}
+		if !strings.Contains(err.Error(), "ping kaboom") || !strings.Contains(err.Error(), "panic in MCP ping handler") {
+			t.Errorf("error = %q, want ping panic context", err)
+		}
+		rec := requireMCPLogRecord(t, mcpLogRecords(t, logs), "panic in MCP handler")
+		if level := mcpLogString(t, rec, "level"); level != "ERROR" {
+			t.Errorf("level = %q, want ERROR", level)
+		}
+		if got := mcpLogString(t, rec, "method"); got != "ping" {
+			t.Errorf("method = %q, want ping", got)
+		}
+		if got := mcpLogString(t, rec, "panic"); got != "ping kaboom" {
+			t.Errorf("panic = %q, want ping kaboom", got)
+		}
+		if got := mcpLogString(t, rec, "request_id"); got != "panic-ping-1" {
+			t.Errorf("request_id = %q, want panic-ping-1", got)
+		}
+		if got := mcpLogString(t, rec, "stack"); !strings.Contains(got, "goroutine") {
+			t.Errorf("stack = %q, want goroutine stack trace", got)
+		}
+	})
 }

@@ -65,6 +65,47 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+func captureLogs() (*slog.Logger, *bytes.Buffer) {
+	var buf bytes.Buffer
+	return slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})), &buf
+}
+
+type capturedLogRecord struct {
+	Level                string  `json:"level"`
+	Msg                  string  `json:"msg"`
+	RequestID            string  `json:"request_id"`
+	Method               string  `json:"method"`
+	Path                 string  `json:"path"`
+	Status               int     `json:"status"`
+	LatencyMS            float64 `json:"latency_ms"`
+	TokenID              int64   `json:"token_id"`
+	ErrorCode            string  `json:"error_code"`
+	Error                string  `json:"error"`
+	ProviderUsed         string  `json:"provider_used"`
+	ProviderErrors       int     `json:"provider_errors"`
+	ProviderErrorDetails string  `json:"provider_error_details"`
+	Panic                string  `json:"panic"`
+	Stack                string  `json:"stack"`
+}
+
+func readLogRecords(t *testing.T, buf *bytes.Buffer) []capturedLogRecord {
+	t.Helper()
+	raw := strings.TrimSpace(buf.String())
+	if raw == "" {
+		return nil
+	}
+	lines := strings.Split(raw, "\n")
+	out := make([]capturedLogRecord, 0, len(lines))
+	for _, line := range lines {
+		var rec capturedLogRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode log record %q: %v", line, err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
 type errorBody struct {
 	Error             string                 `json:"error"`
 	Code              string                 `json:"code"`
@@ -2753,16 +2794,32 @@ func TestTelemetryRateLimitedIndependentOfRetryAfter(t *testing.T) {
 	t.Parallel()
 	ev := &telemetry.Event{}
 	ctx := withTelemetryEvent(context.Background(), ev)
-	recordTelemetryAPIError(ctx, "rate_limited", http.StatusBadRequest, 0, 0, false)
+	recordTelemetryAPIError(ctx, "rate_limited", "rate limited", "tavily=rate_limited(status=429,retry_after=10s)",
+		http.StatusBadRequest, 10, 1, false)
 	if !ev.RateLimited {
 		t.Error("rate_limited code without retry_after must set RateLimited")
+	}
+	if ev.Error != "rate limited" || ev.ErrorCode != "rate_limited" ||
+		ev.ProviderErrorDetails != "tavily=rate_limited(status=429,retry_after=10s)" ||
+		ev.ProviderErrors != 1 || ev.RetryAfterSeconds != 10 {
+		t.Errorf("recorded event = %+v, want message/code/details/provider errors/retry after", ev)
 	}
 
 	ev = &telemetry.Event{}
 	ctx = withTelemetryEvent(context.Background(), ev)
-	recordTelemetryAPIError(ctx, "other", http.StatusTooManyRequests, 0, 0, false)
+	recordTelemetryAPIError(ctx, "other", "other failure", "", http.StatusTooManyRequests, 0, 0, false)
 	if !ev.RateLimited {
 		t.Error("429 status without retry_after must set RateLimited")
+	}
+	if ev.Error != "other failure" || ev.ErrorCode != "other" || ev.ProviderErrorDetails != "" {
+		t.Errorf("recorded event = %+v, want Error=message and ErrorCode=code", ev)
+	}
+
+	ev = &telemetry.Event{}
+	ctx = withTelemetryEvent(context.Background(), ev)
+	recordTelemetryAPIError(ctx, "fallback_code", "", "", http.StatusBadRequest, 0, 0, false)
+	if ev.Error != "fallback_code" || ev.ErrorCode != "fallback_code" {
+		t.Errorf("empty message event = %+v, want Error fallback to code", ev)
 	}
 }
 
@@ -3995,17 +4052,22 @@ func spinFor(d time.Duration) {
 }
 
 type requestLogRow struct {
-	RequestID    string
-	TokenID      int64
-	Method       string
-	Path         string
-	Tool         string
-	ProviderUsed string
-	Status       int
-	LatencyMS    float64
-	BytesOut     int
-	CostUSD      float64
-	Error        string
+	RequestID            string
+	TokenID              int64
+	Method               string
+	Path                 string
+	Tool                 string
+	ProviderUsed         string
+	Status               int
+	LatencyMS            float64
+	BytesOut             int
+	CostUSD              float64
+	Error                string
+	ErrorCode            string
+	RateLimited          bool
+	RetryAfterSeconds    int
+	ProviderErrors       int
+	ProviderErrorDetails string
 }
 
 func openTelemetryEnv(t *testing.T) (*store.Store, string, *telemetry.Logger) {
@@ -4038,7 +4100,8 @@ func readRequestLogRows(t *testing.T, path string) []requestLogRow {
 			t.Errorf("sql.DB.Close: %v", err)
 		}
 	}()
-	rows, err := db.Query(`SELECT request_id, token_id, method, path, tool, provider_used, status, latency_ms, bytes_out, cost_usd, error
+	rows, err := db.Query(`SELECT request_id, token_id, method, path, tool, provider_used, status, latency_ms,
+		bytes_out, cost_usd, error, error_code, rate_limited, retry_after_seconds, provider_errors, provider_error_details
 		FROM request_log ORDER BY id`)
 	if err != nil {
 		t.Fatalf("query request_log: %v", err)
@@ -4051,10 +4114,14 @@ func readRequestLogRows(t *testing.T, path string) []requestLogRow {
 	var out []requestLogRow
 	for rows.Next() {
 		var row requestLogRow
+		var rateLimited int
 		if err := rows.Scan(&row.RequestID, &row.TokenID, &row.Method, &row.Path, &row.Tool,
-			&row.ProviderUsed, &row.Status, &row.LatencyMS, &row.BytesOut, &row.CostUSD, &row.Error); err != nil {
+			&row.ProviderUsed, &row.Status, &row.LatencyMS, &row.BytesOut, &row.CostUSD, &row.Error,
+			&row.ErrorCode, &rateLimited, &row.RetryAfterSeconds, &row.ProviderErrors,
+			&row.ProviderErrorDetails); err != nil {
 			t.Fatalf("scan request_log row: %v", err)
 		}
+		row.RateLimited = rateLimited != 0
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
@@ -4206,7 +4273,9 @@ func TestTelemetryEvents(t *testing.T) {
 
 	t.Run("mcp_2xx_suppressed", func(t *testing.T) {
 		_, path, logger := openTelemetryEnv(t)
+		logLogger, logBuf := captureLogs()
 		srv := New(Options{
+			Logger:    logLogger,
 			Telemetry: logger,
 			MCPHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusOK)
@@ -4223,6 +4292,9 @@ func TestTelemetryEvents(t *testing.T) {
 		if rows := readRequestLogRows(t, path); len(rows) != 0 {
 			t.Fatalf("request_log rows = %d, want 0 for successful /mcp: %+v", len(rows), rows)
 		}
+		if records := readLogRecords(t, logBuf); len(records) != 0 {
+			t.Fatalf("log records = %+v, want none for successful /mcp", records)
+		}
 	})
 
 	t.Run("mcp_401_and_500_logged", func(t *testing.T) {
@@ -4232,8 +4304,10 @@ func TestTelemetryEvents(t *testing.T) {
 			t.Fatalf("CreateToken: %v", err)
 		}
 		guard := tokenauth.NewGuard(st, true, 0, 0)
+		logLogger, logBuf := captureLogs()
 		srv := New(Options{
 			Auth:      guard,
+			Logger:    logLogger,
 			Telemetry: logger,
 			MCPHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				spinFor(time.Millisecond)
@@ -4273,7 +4347,8 @@ func TestTelemetryEvents(t *testing.T) {
 			t.Fatalf("missing row for mcp-401: %+v", rows)
 		}
 		if row401.Path != "/mcp" || row401.Method != http.MethodPost || row401.Status != http.StatusUnauthorized ||
-			row401.Error != "unauthorized" || row401.TokenID != 0 {
+			row401.Error != "missing API token" || row401.ErrorCode != "unauthorized" ||
+			row401.TokenID != 0 || row401.ProviderErrors != 0 || row401.ProviderErrorDetails != "" {
 			t.Errorf("401 row = %+v", row401)
 		}
 		if row401.BytesOut != rec401.Body.Len() || row401.LatencyMS <= 0 {
@@ -4284,19 +4359,48 @@ func TestTelemetryEvents(t *testing.T) {
 			t.Fatalf("missing row for mcp-500: %+v", rows)
 		}
 		if row500.Path != "/mcp" || row500.Method != http.MethodPost || row500.Status != http.StatusInternalServerError ||
-			row500.TokenID != token.ID || row500.Error != "" {
+			row500.TokenID != token.ID || row500.Error != "" || row500.ErrorCode != "" {
 			t.Errorf("500 row = %+v", row500)
 		}
 		if row500.BytesOut != rec500.Body.Len() || row500.LatencyMS <= 0 {
 			t.Errorf("500 row bytes=%d latency=%v, want %d and > 0", row500.BytesOut, row500.LatencyMS, rec500.Body.Len())
 		}
+
+		records := readLogRecords(t, logBuf)
+		if len(records) != 2 {
+			t.Fatalf("log records = %+v, want 2 failed /mcp records", records)
+		}
+		logByRequest := make(map[string]capturedLogRecord, len(records))
+		for _, rec := range records {
+			logByRequest[rec.RequestID] = rec
+		}
+		log401, ok := logByRequest["mcp-401"]
+		if !ok {
+			t.Fatalf("missing log record for mcp-401: %+v", records)
+		}
+		if log401.Level != "WARN" || log401.Msg != "request failed" || log401.Method != http.MethodPost ||
+			log401.Path != "/mcp" || log401.Status != http.StatusUnauthorized ||
+			log401.ErrorCode != "unauthorized" || log401.Error != "missing API token" ||
+			log401.ProviderErrors != 0 || log401.ProviderErrorDetails != "" || log401.LatencyMS <= 0 {
+			t.Errorf("401 log record = %+v", log401)
+		}
+		log500, ok := logByRequest["mcp-500"]
+		if !ok {
+			t.Fatalf("missing log record for mcp-500: %+v", records)
+		}
+		if log500.Level != "ERROR" || log500.Msg != "request failed" || log500.Method != http.MethodPost ||
+			log500.Path != "/mcp" || log500.Status != http.StatusInternalServerError ||
+			log500.ErrorCode != "" || log500.Error != "" || log500.LatencyMS <= 0 {
+			t.Errorf("500 log record = %+v", log500)
+		}
 	})
 
 	t.Run("panic_recovery_500_logged", func(t *testing.T) {
 		_, path, logger := openTelemetryEnv(t)
+		logLogger, logBuf := captureLogs()
 		srv := New(Options{
 			Telemetry: logger,
-			Logger:    discardLogger(),
+			Logger:    logLogger,
 			Searcher: searchFunc(func(context.Context, search.Request) (*search.Response, error) {
 				spinFor(time.Millisecond)
 				panic("telemetry panic")
@@ -4319,12 +4423,325 @@ func TestTelemetryEvents(t *testing.T) {
 		}
 		row := rows[0]
 		if row.RequestID != "panic-req" || row.Path != "/v1/search" || row.Method != http.MethodPost ||
-			row.Status != http.StatusInternalServerError || row.Error != "internal_error" ||
-			row.ProviderUsed != "" || row.TokenID != 0 {
+			row.Status != http.StatusInternalServerError || row.Error != "internal server error" ||
+			row.ErrorCode != "internal_error" || row.ProviderUsed != "" || row.TokenID != 0 {
 			t.Errorf("panic row = %+v", row)
 		}
 		if row.BytesOut != rec.Body.Len() || row.LatencyMS <= 0 {
 			t.Errorf("panic row bytes=%d latency=%v, want %d and > 0", row.BytesOut, row.LatencyMS, rec.Body.Len())
+		}
+
+		records := readLogRecords(t, logBuf)
+		if len(records) != 1 {
+			t.Fatalf("log records = %+v, want 1 panic record", records)
+		}
+		logRec := records[0]
+		if logRec.Level != "ERROR" || logRec.Msg != "panic serving request" ||
+			logRec.RequestID != "panic-req" || logRec.Method != http.MethodPost || logRec.Path != "/v1/search" ||
+			logRec.Status != http.StatusInternalServerError || logRec.ErrorCode != "internal_error" ||
+			logRec.Error != "internal server error" || logRec.Panic != "telemetry panic" ||
+			logRec.LatencyMS <= 0 {
+			t.Errorf("panic log record = %+v", logRec)
+		}
+		if !strings.Contains(logRec.Stack, "goroutine") || !strings.Contains(logRec.Stack, "panic") {
+			t.Errorf("panic stack = %q, want goroutine and panic frames", logRec.Stack)
+		}
+	})
+}
+
+func TestHTTPRequestLogging(t *testing.T) {
+	t.Parallel()
+
+	t.Run("validation_error_warns_with_message_and_code", func(t *testing.T) {
+		_, path, telLogger := openTelemetryEnv(t)
+		logLogger, logBuf := captureLogs()
+		srv := New(Options{
+			Logger:    logLogger,
+			Telemetry: telLogger,
+			Searcher: searchFunc(func(context.Context, search.Request) (*search.Response, error) {
+				return nil, search.ErrEmptyQuery
+			}),
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/search", strings.NewReader(`{"query":""}`))
+		req.Header.Set("X-Request-ID", "log-validation")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		eb := assertErrorResponse(t, rec, http.StatusBadRequest, "invalid_request")
+		if eb.Message != "query must not be empty" {
+			t.Fatalf("response message = %q, want query must not be empty", eb.Message)
+		}
+		if err := telLogger.Close(); err != nil {
+			t.Fatalf("telemetry.Close: %v", err)
+		}
+
+		records := readLogRecords(t, logBuf)
+		if len(records) != 1 {
+			t.Fatalf("log records = %+v, want 1 validation record", records)
+		}
+		logRec := records[0]
+		if logRec.Level != "WARN" || logRec.Msg != "request failed" ||
+			logRec.RequestID != "log-validation" || logRec.Method != http.MethodPost ||
+			logRec.Path != "/v1/search" || logRec.Status != http.StatusBadRequest ||
+			logRec.ErrorCode != "invalid_request" || logRec.Error != "query must not be empty" ||
+			logRec.ProviderErrors != 0 || logRec.ProviderErrorDetails != "" || logRec.LatencyMS <= 0 {
+			t.Errorf("validation log record = %+v", logRec)
+		}
+
+		rows := readRequestLogRows(t, path)
+		if len(rows) != 1 {
+			t.Fatalf("request_log rows = %+v, want 1", rows)
+		}
+		row := rows[0]
+		if row.RequestID != "log-validation" || row.Method != http.MethodPost || row.Path != "/v1/search" ||
+			row.Status != http.StatusBadRequest || row.Error != "query must not be empty" ||
+			row.ErrorCode != "invalid_request" || row.ProviderErrors != 0 ||
+			row.ProviderErrorDetails != "" || row.RateLimited {
+			t.Errorf("validation request row = %+v", row)
+		}
+	})
+
+	t.Run("provider_all_failed_logs_error_with_details", func(t *testing.T) {
+		_, path, telLogger := openTelemetryEnv(t)
+		logLogger, logBuf := captureLogs()
+		const secret = "sk-live-secret-provider-key"
+		srv := New(Options{
+			Logger:    logLogger,
+			Telemetry: telLogger,
+			Searcher: searchFunc(func(context.Context, search.Request) (*search.Response, error) {
+				return nil, &search.AllFailedError{Errors: []search.ProviderError{{
+					Provider:          "tavily",
+					Message:           "upstream rejected credential " + secret,
+					Error:             "HTTP 429",
+					Code:              provider.ErrorCodeRateLimited,
+					Retryable:         true,
+					RetryAfterSeconds: 27,
+					StatusCode:        429,
+				}}}
+			}),
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/search", strings.NewReader(`{"query":"x"}`))
+		req.Header.Set("X-Request-ID", "log-allfailed")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		assertErrorResponse(t, rec, http.StatusBadGateway, "provider_error")
+		if err := telLogger.Close(); err != nil {
+			t.Fatalf("telemetry.Close: %v", err)
+		}
+
+		const details = "tavily=rate_limited(status=429,retry_after=27s)"
+		const wantError = "all search providers failed: tavily: HTTP 429"
+		records := readLogRecords(t, logBuf)
+		if len(records) != 1 {
+			t.Fatalf("log records = %+v, want 1 all-failed record", records)
+		}
+		logRec := records[0]
+		if logRec.Level != "ERROR" || logRec.Msg != "request failed" ||
+			logRec.RequestID != "log-allfailed" || logRec.Method != http.MethodPost ||
+			logRec.Path != "/v1/search" || logRec.Status != http.StatusBadGateway ||
+			logRec.ErrorCode != "provider_error" || logRec.Error != wantError ||
+			logRec.ProviderErrors != 1 || logRec.ProviderErrorDetails != details || logRec.LatencyMS <= 0 {
+			t.Errorf("all-failed log record = %+v", logRec)
+		}
+		if strings.Contains(logBuf.String(), secret) {
+			t.Errorf("log output leaked provider credential: %s", logBuf.String())
+		}
+
+		rows := readRequestLogRows(t, path)
+		if len(rows) != 1 {
+			t.Fatalf("request_log rows = %+v, want 1", rows)
+		}
+		row := rows[0]
+		if row.RequestID != "log-allfailed" || row.Status != http.StatusBadGateway ||
+			row.Error != wantError || row.ErrorCode != "provider_error" ||
+			row.ProviderErrors != 1 || row.ProviderErrorDetails != details ||
+			!row.RateLimited || row.RetryAfterSeconds != 27 {
+			t.Errorf("all-failed request row = %+v", row)
+		}
+		if strings.Contains(row.Error, secret) || strings.Contains(row.ProviderErrorDetails, secret) {
+			t.Errorf("telemetry row leaked provider credential: %+v", row)
+		}
+	})
+
+	t.Run("partial_search_logs_warn_with_provider_errors", func(t *testing.T) {
+		_, path, telLogger := openTelemetryEnv(t)
+		logLogger, logBuf := captureLogs()
+		srv := New(Options{
+			Logger:    logLogger,
+			Telemetry: telLogger,
+			Searcher: searchFunc(func(context.Context, search.Request) (*search.Response, error) {
+				return &search.Response{
+					Query:        "x",
+					ProviderUsed: "blended(tavily+exa)",
+					Results: []provider.SearchResult{{
+						Title: "ok", URL: "https://ok.example/", Provider: "tavily",
+					}},
+					ProviderErrors: []search.ProviderError{{
+						Provider: "exa", Message: "timed out", Error: "timeout",
+						Code: provider.ErrorCodeTimeout, Retryable: true,
+					}},
+				}, nil
+			}),
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/search", strings.NewReader(`{"query":"x"}`))
+		req.Header.Set("X-Request-ID", "log-partial-search")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		assertJSONResponse(t, rec, http.StatusOK)
+		if err := telLogger.Close(); err != nil {
+			t.Fatalf("telemetry.Close: %v", err)
+		}
+
+		records := readLogRecords(t, logBuf)
+		if len(records) != 1 {
+			t.Fatalf("log records = %+v, want 1 partial search record", records)
+		}
+		logRec := records[0]
+		if logRec.Level != "WARN" || logRec.Msg != "request completed with provider errors" ||
+			logRec.RequestID != "log-partial-search" || logRec.Method != http.MethodPost ||
+			logRec.Path != "/v1/search" || logRec.Status != http.StatusOK ||
+			logRec.ErrorCode != "" || logRec.Error != "" ||
+			logRec.ProviderUsed != "blended(tavily+exa)" ||
+			logRec.ProviderErrors != 1 || logRec.ProviderErrorDetails != "exa=timeout" || logRec.LatencyMS <= 0 {
+			t.Errorf("partial search log record = %+v", logRec)
+		}
+
+		rows := readRequestLogRows(t, path)
+		if len(rows) != 1 {
+			t.Fatalf("request_log rows = %+v, want 1", rows)
+		}
+		row := rows[0]
+		if row.RequestID != "log-partial-search" || row.Path != "/v1/search" || row.Status != http.StatusOK ||
+			row.ProviderUsed != "blended(tavily+exa)" || row.Error != "" || row.ErrorCode != "" ||
+			row.ProviderErrors != 1 || row.ProviderErrorDetails != "exa=timeout" || row.RateLimited {
+			t.Errorf("partial search request row = %+v", row)
+		}
+	})
+
+	t.Run("partial_extract_and_research_record_provider_details", func(t *testing.T) {
+		_, path, telLogger := openTelemetryEnv(t)
+		logLogger, logBuf := captureLogs()
+		srv := New(Options{
+			Logger:    logLogger,
+			Telemetry: telLogger,
+			Extractor: extractFunc(func(context.Context, extract.Request) (*extract.Response, error) {
+				return &extract.Response{
+					Results: []provider.ExtractResult{{
+						URL: "https://ok.example/", Content: "fine", Provider: "native",
+					}},
+					Errors: []extract.URLError{{
+						URL:               "https://private.example/secret-page",
+						Message:           "failed",
+						Error:             "tavily: HTTP 429",
+						Provider:          "tavily",
+						Code:              provider.ErrorCodeRateLimited,
+						Retryable:         true,
+						RetryAfterSeconds: 8,
+						StatusCode:        429,
+						Attempts: []provider.ErrorInfo{
+							{Provider: "tavily", Message: "rate limited", Code: provider.ErrorCodeRateLimited, Retryable: true, RetryAfterSeconds: 8, StatusCode: 429},
+							{Provider: "native", Message: "not found", Code: provider.ErrorCodeNotFound, StatusCode: 404},
+						},
+					}},
+				}, nil
+			}),
+			Researcher: researchFunc(func(context.Context, research.Request) (*research.Response, error) {
+				return &research.Response{
+					Query: "q",
+					WebResults: []provider.SearchResult{{
+						Title: "R", URL: "https://ok.example/", Provider: "tavily",
+					}},
+					ProviderErrors: []search.ProviderError{{
+						Provider:          "tavily",
+						Message:           "rate limited",
+						Error:             "HTTP 429",
+						Code:              provider.ErrorCodeRateLimited,
+						Retryable:         true,
+						RetryAfterSeconds: 20,
+						StatusCode:        429,
+					}},
+					ScrapedPages: []research.ScrapedPage{{
+						URL:               "https://private.example/secret-research",
+						Provider:          "firecrawl",
+						Error:             "timed out",
+						ErrorCode:         provider.ErrorCodeTimeout,
+						RetryAfterSeconds: 3,
+					}},
+				}, nil
+			}),
+		})
+		extractReq := httptest.NewRequest(http.MethodPost, "/v1/extract", strings.NewReader(`{"urls":["https://ok.example/"]}`))
+		extractReq.Header.Set("X-Request-ID", "log-partial-extract")
+		extractRec := httptest.NewRecorder()
+		srv.ServeHTTP(extractRec, extractReq)
+		assertJSONResponse(t, extractRec, http.StatusOK)
+
+		researchReq := httptest.NewRequest(http.MethodPost, "/v1/research", strings.NewReader(`{"query":"q"}`))
+		researchReq.Header.Set("X-Request-ID", "log-partial-research")
+		researchRec := httptest.NewRecorder()
+		srv.ServeHTTP(researchRec, researchReq)
+		assertJSONResponse(t, researchRec, http.StatusOK)
+
+		if err := telLogger.Close(); err != nil {
+			t.Fatalf("telemetry.Close: %v", err)
+		}
+		const extractDetails = "tavily=rate_limited(status=429,retry_after=8s); native=not_found(status=404)"
+		const researchDetails = "tavily=rate_limited(status=429,retry_after=20s); firecrawl=timeout(retry_after=3s)"
+
+		records := readLogRecords(t, logBuf)
+		if len(records) != 2 {
+			t.Fatalf("log records = %+v, want 2 partial provider records", records)
+		}
+		logByRequest := make(map[string]capturedLogRecord, len(records))
+		for _, rec := range records {
+			logByRequest[rec.RequestID] = rec
+		}
+		extractLog, ok := logByRequest["log-partial-extract"]
+		if !ok {
+			t.Fatalf("missing extract log record: %+v", records)
+		}
+		if extractLog.Level != "WARN" || extractLog.Msg != "request completed with provider errors" ||
+			extractLog.Method != http.MethodPost || extractLog.Path != "/v1/extract" ||
+			extractLog.Status != http.StatusOK || extractLog.ErrorCode != "" || extractLog.Error != "" ||
+			extractLog.ProviderErrors != 1 || extractLog.ProviderErrorDetails != extractDetails {
+			t.Errorf("partial extract log record = %+v", extractLog)
+		}
+		researchLog, ok := logByRequest["log-partial-research"]
+		if !ok {
+			t.Fatalf("missing research log record: %+v", records)
+		}
+		if researchLog.Level != "WARN" || researchLog.Msg != "request completed with provider errors" ||
+			researchLog.Method != http.MethodPost || researchLog.Path != "/v1/research" ||
+			researchLog.Status != http.StatusOK || researchLog.ErrorCode != "" ||
+			researchLog.ProviderErrors != 2 || researchLog.ProviderErrorDetails != researchDetails {
+			t.Errorf("partial research log record = %+v", researchLog)
+		}
+		if strings.Contains(logBuf.String(), "private.example") {
+			t.Errorf("log output leaked page URLs: %s", logBuf.String())
+		}
+
+		rows := readRequestLogRows(t, path)
+		if len(rows) != 2 {
+			t.Fatalf("request_log rows = %+v, want 2", rows)
+		}
+		rowByRequest := make(map[string]requestLogRow, len(rows))
+		for _, row := range rows {
+			rowByRequest[row.RequestID] = row
+		}
+		extractRow, ok := rowByRequest["log-partial-extract"]
+		if !ok {
+			t.Fatalf("missing extract telemetry row: %+v", rows)
+		}
+		if extractRow.Status != http.StatusOK || extractRow.Error != "" || extractRow.ErrorCode != "" ||
+			extractRow.ProviderErrors != 1 || extractRow.ProviderErrorDetails != extractDetails {
+			t.Errorf("partial extract telemetry row = %+v", extractRow)
+		}
+		researchRow, ok := rowByRequest["log-partial-research"]
+		if !ok {
+			t.Fatalf("missing research telemetry row: %+v", rows)
+		}
+		if researchRow.Status != http.StatusOK || researchRow.Error != "" || researchRow.ErrorCode != "" ||
+			researchRow.ProviderErrors != 2 || researchRow.ProviderErrorDetails != researchDetails {
+			t.Errorf("partial research telemetry row = %+v", researchRow)
 		}
 	})
 }

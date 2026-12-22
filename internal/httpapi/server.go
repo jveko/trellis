@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,16 +128,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	cw := &captureWriter{w: w}
 	defer func() {
+		var (
+			panicked   any
+			panicStack string
+		)
 		if rec := recover(); rec != nil {
-			if s.opts.Logger != nil {
-				s.opts.Logger.Error("panic serving request", "method", r.Method, "path", path, "panic", rec)
-			}
-			ev.Error = "internal_error"
+			panicked = rec
+			panicStack = string(debug.Stack())
+			ev.ErrorCode = "internal_error"
+			ev.Error = "internal server error"
 			if cw.status == 0 {
 				writeError(r.Context(), cw, http.StatusInternalServerError, "internal_error", "internal server error")
 			}
 		}
-		s.finishTelemetry(cw, ev, start)
+		s.finishTelemetry(cw, ev, start, panicked, panicStack)
 	}()
 
 	if s.opts.Auth != nil && path != "/healthz" && path != "/live" {
@@ -146,7 +151,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if res.Status == http.StatusUnauthorized {
 				cw.Header().Set("WWW-Authenticate", "Bearer")
 			}
-			ev.Error = res.Code
 			writeAPIError(r.Context(), cw, res.Status, apiErrorEnvelope{
 				Code:              res.Code,
 				Message:           res.Message,
@@ -378,6 +382,10 @@ func (s *Server) doSearch(w http.ResponseWriter, r *http.Request, req search.Req
 		return
 	}
 	setProviderUsed(r.Context(), resp.ProviderUsed)
+	if len(resp.ProviderErrors) > 0 {
+		recordTelemetryProviderIssues(r.Context(), len(resp.ProviderErrors),
+			telemetry.FormatProviderFailures(searchProviderFailures(resp.ProviderErrors)))
+	}
 	buf := acquireBuf()
 	dst := appendSearchResponse((*buf)[:0], resp)
 	writeJSON(w, http.StatusOK, dst)
@@ -412,9 +420,6 @@ func (s *Server) writeSearchError(ctx context.Context, w http.ResponseWriter, er
 	case errors.Is(err, context.Canceled):
 		writeErrorHint(ctx, w, http.StatusGatewayTimeout, "canceled", "request canceled", "retry the request if the result is still needed")
 	default:
-		if s.opts.Logger != nil {
-			s.opts.Logger.Error("search failed", "error", err)
-		}
 		writeError(ctx, w, http.StatusInternalServerError, "internal_error", "internal server error")
 	}
 }
@@ -528,9 +533,6 @@ func (s *Server) doExtract(w http.ResponseWriter, r *http.Request, req extract.R
 		case errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "timed out"):
 			writeErrorHint(r.Context(), w, http.StatusGatewayTimeout, "timeout", truncateMessage(err.Error()), "retry with fewer URLs or a longer TRELLIS_EXTRACT_TIMEOUT")
 		default:
-			if s.opts.Logger != nil {
-				s.opts.Logger.Error("extract failed", "error", err)
-			}
 			writeErrorHint(r.Context(), w, http.StatusInternalServerError, "internal_error", "internal server error", "retry later; if the problem persists, check server logs and /v1/health")
 		}
 		return
@@ -551,7 +553,12 @@ func (s *Server) doExtract(w http.ResponseWriter, r *http.Request, req extract.R
 				break
 			}
 		}
-		recordTelemetryAPIError(r.Context(), "provider_error", status, retryAfter, len(resp.Errors), providerRateLimited)
+		recordTelemetryAPIError(r.Context(), "provider_error", "extraction failed for all requested URLs",
+			telemetry.FormatProviderFailures(extractProviderFailures(resp.Errors)),
+			status, retryAfter, len(resp.Errors), providerRateLimited)
+	} else if len(resp.Results) > 0 && len(resp.Errors) > 0 {
+		recordTelemetryProviderIssues(r.Context(), len(resp.Errors),
+			telemetry.FormatProviderFailures(extractProviderFailures(resp.Errors)))
 	}
 	buf := acquireBuf()
 	dst := appendExtractResponseWithRequestID((*buf)[:0], resp, reqid.FromContext(r.Context()))
@@ -715,6 +722,9 @@ func (s *Server) doResearch(w http.ResponseWriter, r *http.Request, req research
 		return
 	}
 	setProviderUsed(r.Context(), researchProviderUsed(resp))
+	if issues, details := researchProviderIssues(resp); issues > 0 {
+		recordTelemetryProviderIssues(r.Context(), issues, details)
+	}
 	buf := acquireBuf()
 	dst := appendResearchResponse((*buf)[:0], resp)
 	writeJSON(w, http.StatusOK, dst)
@@ -821,9 +831,6 @@ func (s *Server) doMap(w http.ResponseWriter, r *http.Request, req extract.MapRe
 		case errors.Is(err, context.Canceled):
 			writeErrorHint(r.Context(), w, http.StatusGatewayTimeout, "canceled", "request canceled", "retry the request if the result is still needed")
 		default:
-			if s.opts.Logger != nil {
-				s.opts.Logger.Error("map failed", "error", err)
-			}
 			info := provider.ClassifyError(err)
 			writeAPIError(r.Context(), w, http.StatusBadGateway, apiErrorEnvelope{
 				Code:              "provider_error",
@@ -894,6 +901,38 @@ func researchProviderUsed(resp *research.Response) string {
 		appendProviderName(&b, seen, resp.WebResults[i].Provider)
 	}
 	return b.String()
+}
+
+// researchProviderIssues counts failed search providers and failed scraped
+// pages and formats their provider codes without page URLs.
+func researchProviderIssues(resp *research.Response) (int, string) {
+	if resp == nil {
+		return 0, ""
+	}
+	count := len(resp.ProviderErrors)
+	for i := range resp.ScrapedPages {
+		page := &resp.ScrapedPages[i]
+		if page.Error != "" || page.ErrorCode != "" {
+			count++
+		}
+	}
+	if count == 0 {
+		return 0, ""
+	}
+	failures := make([]telemetry.ProviderFailure, 0, count)
+	failures = append(failures, searchProviderFailures(resp.ProviderErrors)...)
+	for i := range resp.ScrapedPages {
+		page := &resp.ScrapedPages[i]
+		if page.Error == "" && page.ErrorCode == "" {
+			continue
+		}
+		failures = append(failures, telemetry.ProviderFailure{
+			Provider:          page.Provider,
+			Code:              string(page.ErrorCode),
+			RetryAfterSeconds: page.RetryAfterSeconds,
+		})
+	}
+	return count, telemetry.FormatProviderFailures(failures)
 }
 
 func appendProviderName(b *strings.Builder, seen map[string]struct{}, name string) {
@@ -1061,8 +1100,12 @@ func writeAPIError(ctx context.Context, w http.ResponseWriter, status int, e api
 		w.Header().Set("Retry-After", strconv.Itoa(e.RetryAfterSeconds))
 	}
 	providerErrors := len(e.ProviderErrors)
-	if providerErrors == 0 {
+	details := ""
+	if providerErrors > 0 {
+		details = telemetry.FormatProviderFailures(searchProviderFailures(e.ProviderErrors))
+	} else if len(e.Attempts) > 0 {
 		providerErrors = len(e.Attempts)
+		details = telemetry.FormatProviderFailures(attemptsProviderFailures(e.Attempts))
 	}
 	providerRateLimited := false
 	for i := range e.ProviderErrors {
@@ -1077,7 +1120,7 @@ func writeAPIError(ctx context.Context, w http.ResponseWriter, status int, e api
 			break
 		}
 	}
-	recordTelemetryAPIError(ctx, e.Code, status, e.RetryAfterSeconds, providerErrors, providerRateLimited)
+	recordTelemetryAPIError(ctx, e.Code, e.Message, details, status, e.RetryAfterSeconds, providerErrors, providerRateLimited)
 	buf := acquireBuf()
 	dst := appendAPIError((*buf)[:0], e)
 	writeJSON(w, status, dst)

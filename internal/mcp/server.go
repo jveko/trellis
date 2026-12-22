@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -53,6 +55,7 @@ type Options struct {
 	Mapper     Mapper
 	Health     HealthFunc
 	Telemetry  *telemetry.Logger
+	Logger     *slog.Logger
 	Costs      map[string]float64
 }
 
@@ -322,12 +325,14 @@ func NewServer(opts Options) *sdk.Server {
 			if token := req.Params.GetProgressToken(); token != nil {
 				session := req.Session
 				onProgress = func(p research.Progress) {
-					_ = session.NotifyProgress(ctx, &sdk.ProgressNotificationParams{
+					if progressErr := session.NotifyProgress(ctx, &sdk.ProgressNotificationParams{
 						ProgressToken: token,
 						Progress:      float64(p.Step),
 						Total:         float64(p.Total),
 						Message:       p.Message,
-					})
+					}); progressErr != nil && opts.Logger != nil {
+						opts.Logger.Debug("notify MCP progress failed", "error", progressErr, "request_id", reqid.FromContext(ctx))
+					}
 				}
 			}
 		}
@@ -386,27 +391,36 @@ func NewServer(opts Options) *sdk.Server {
 		}, result, nil
 	})
 
-	server.AddReceivingMiddleware(panicRecoveryMiddleware)
-	if opts.Telemetry != nil {
-		server.AddReceivingMiddleware(telemetryMiddleware(opts.Telemetry, opts.Costs))
+	server.AddReceivingMiddleware(panicRecoveryMiddleware(opts.Logger))
+	if opts.Telemetry != nil || opts.Logger != nil {
+		server.AddReceivingMiddleware(telemetryMiddleware(opts.Telemetry, opts.Logger, opts.Costs))
 	}
 
 	return server
 }
 
-func panicRecoveryMiddleware(next sdk.MethodHandler) sdk.MethodHandler {
-	return func(ctx context.Context, method string, req sdk.Request) (res sdk.Result, err error) {
-		defer func() {
-			if rec := recover(); rec != nil {
-				panicErr := fmt.Errorf("panic in MCP %s handler: %v", method, rec)
-				if method == telemetryMethodToolsCall {
-					res, err = internalErrorToolResult(panicErr), nil
-					return
+func panicRecoveryMiddleware(logger *slog.Logger) sdk.Middleware {
+	return func(next sdk.MethodHandler) sdk.MethodHandler {
+		return func(ctx context.Context, method string, req sdk.Request) (res sdk.Result, err error) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					if logger != nil {
+						attrs := []any{"method", method, "panic", rec, "stack", string(debug.Stack())}
+						if rid := reqid.FromContext(ctx); rid != "" {
+							attrs = append(attrs, "request_id", rid)
+						}
+						logger.Error("panic in MCP handler", attrs...)
+					}
+					panicErr := fmt.Errorf("panic in MCP %s handler: %v", method, rec)
+					if method == telemetryMethodToolsCall {
+						res, err = internalErrorToolResult(panicErr), nil
+						return
+					}
+					res, err = nil, panicErr
 				}
-				res, err = nil, panicErr
-			}
-		}()
-		return next(ctx, method, req)
+			}()
+			return next(ctx, method, req)
+		}
 	}
 }
 
@@ -443,7 +457,7 @@ func toolErrorHTTPStatus(code string, hasStructured bool) int {
 	}
 }
 
-func telemetryMiddleware(logger *telemetry.Logger, costs map[string]float64) sdk.Middleware {
+func telemetryMiddleware(tel *telemetry.Logger, logger *slog.Logger, costs map[string]float64) sdk.Middleware {
 	return func(next sdk.MethodHandler) sdk.MethodHandler {
 		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
 			if method != telemetryMethodToolsCall {
@@ -471,113 +485,254 @@ func telemetryMiddleware(logger *telemetry.Logger, costs map[string]float64) sdk
 			providerUsed := ""
 			errText := ""
 			errorCode := ""
+			providerErrorDetails := ""
 			var retryAfter, providerErrors int
 			rateLimitedHint := false
+			resultIsError := false
 			if err != nil {
 				status = 500
-				errText = err.Error()
+				errText = telemetry.TruncateMessage(err.Error(), telemetry.MaxErrorMessageRunes)
 			} else if result, ok := res.(*sdk.CallToolResult); ok && result != nil {
 				providerUsed = providerUsedFromStructured(result.StructuredContent)
 				if result.IsError {
-					errText = callToolResultErrorText(result)
-					errorCode, retryAfter, providerErrors, rateLimitedHint = errorMetadataFromStructured(result.StructuredContent)
+					resultIsError = true
+					errText = telemetry.TruncateMessage(callToolResultErrorText(result), telemetry.MaxErrorMessageRunes)
+					meta := errorMetadataFromStructured(result.StructuredContent)
+					errorCode = meta.Code
+					retryAfter = meta.RetryAfterSeconds
+					providerErrors = meta.ProviderErrors
+					providerErrorDetails = meta.ProviderErrorDetails
+					rateLimitedHint = meta.RateLimitedHint
 					status = toolErrorHTTPStatus(errorCode, result.StructuredContent != nil)
+				} else {
+					providerErrors, providerErrorDetails = partialProviderFailuresFromStructured(result.StructuredContent)
 				}
 			}
 			rateLimited := errorCode == "rate_limited" || errorCode == "quota_exceeded" || rateLimitedHint
 
-			logger.Enqueue(telemetry.Event{
-				Timestamp:         time.Now(),
-				RequestID:         reqid.FromContext(ctx),
-				TokenID:           tokenauth.TokenIDFromContext(ctx),
-				Method:            "MCP",
-				Path:              "/mcp",
-				Tool:              tool,
-				ProviderUsed:      providerUsed,
-				Status:            status,
-				LatencyMS:         latencyMS,
-				Error:             errText,
-				ErrorCode:         errorCode,
-				RateLimited:       rateLimited,
-				RetryAfterSeconds: retryAfter,
-				ProviderErrors:    providerErrors,
-				CostUSD:           telemetry.EstimateCost(providerUsed, costs),
-			})
+			requestID := reqid.FromContext(ctx)
+			tokenID := tokenauth.TokenIDFromContext(ctx)
+			if tel != nil {
+				tel.Enqueue(telemetry.Event{
+					Timestamp:            time.Now(),
+					RequestID:            requestID,
+					TokenID:              tokenID,
+					Method:               "MCP",
+					Path:                 "/mcp",
+					Tool:                 tool,
+					ProviderUsed:         providerUsed,
+					Status:               status,
+					LatencyMS:            latencyMS,
+					Error:                errText,
+					ErrorCode:            errorCode,
+					RateLimited:          rateLimited,
+					RetryAfterSeconds:    retryAfter,
+					ProviderErrors:       providerErrors,
+					ProviderErrorDetails: providerErrorDetails,
+					CostUSD:              telemetry.EstimateCost(providerUsed, costs),
+				})
+			}
+
+			if logger != nil && (err != nil || status >= 400 || resultIsError || providerErrors > 0) {
+				msg := "MCP tool completed with provider errors"
+				if err != nil || status >= 400 || resultIsError {
+					msg = "MCP tool failed"
+				}
+				level := slog.LevelWarn
+				if err != nil || status >= 500 {
+					level = slog.LevelError
+				}
+				attrs := []any{"tool", tool, "request_id", requestID}
+				if tokenID > 0 {
+					attrs = append(attrs, "token_id", tokenID)
+				}
+				attrs = append(attrs, "status", status, "latency_ms", latencyMS)
+				if errorCode != "" {
+					attrs = append(attrs, "error_code", errorCode)
+				}
+				if errText != "" {
+					attrs = append(attrs, "error", errText)
+				}
+				if providerUsed != "" {
+					attrs = append(attrs, "provider_used", providerUsed)
+				}
+				if providerErrors > 0 {
+					attrs = append(attrs, "provider_errors", providerErrors)
+				}
+				if providerErrorDetails != "" {
+					attrs = append(attrs, "provider_error_details", providerErrorDetails)
+				}
+				logger.Log(ctx, level, msg, attrs...)
+			}
 			return res, err
 		}
 	}
 }
 
+type telemetryFailureProbe struct {
+	Provider          string                  `json:"provider"`
+	Code              string                  `json:"code"`
+	ErrorCode         string                  `json:"error_code"`
+	StatusCode        int                     `json:"status_code"`
+	RetryAfterSeconds int                     `json:"retry_after_seconds"`
+	Error             string                  `json:"error"`
+	Attempts          []telemetryFailureProbe `json:"attempts"`
+}
+
+func (p telemetryFailureProbe) failureCode() string {
+	if p.Code != "" {
+		return p.Code
+	}
+	return p.ErrorCode
+}
+
+func (p telemetryFailureProbe) failure() telemetry.ProviderFailure {
+	return telemetry.ProviderFailure{
+		Provider:          p.Provider,
+		Code:              p.failureCode(),
+		StatusCode:        p.StatusCode,
+		RetryAfterSeconds: p.RetryAfterSeconds,
+	}
+}
+
+func (p telemetryFailureProbe) isFailure() bool {
+	return p.Error != "" || p.Code != "" || p.ErrorCode != ""
+}
+
 type telemetryToolErrorProbe struct {
-	Code              string `json:"code"`
-	RetryAfterSeconds int    `json:"retry_after_seconds"`
-	ProviderErrors    []struct {
-		Code string `json:"code"`
-	} `json:"provider_errors"`
-	Attempts []struct {
-		Code string `json:"code"`
-	} `json:"attempts"`
+	Code              string                  `json:"code"`
+	RetryAfterSeconds int                     `json:"retry_after_seconds"`
+	ProviderErrors    []telemetryFailureProbe `json:"provider_errors"`
+	Attempts          []telemetryFailureProbe `json:"attempts"`
 }
 
 type telemetryStructuredErrorProbe struct {
-	Error  *telemetryToolErrorProbe `json:"error"`
-	Errors []struct {
-		Code              string `json:"code"`
-		RetryAfterSeconds int    `json:"retry_after_seconds"`
-		Attempts          []struct {
-			Code string `json:"code"`
-		} `json:"attempts"`
-	} `json:"errors"`
+	Error          *telemetryToolErrorProbe `json:"error"`
+	Errors         []telemetryFailureProbe  `json:"errors"`
+	ProviderErrors []telemetryFailureProbe  `json:"provider_errors"`
+	ScrapedPages   []telemetryFailureProbe  `json:"scraped_pages"`
 }
 
-func errorMetadataFromStructured(structured any) (code string, retryAfter, providerErrors int, rateLimitedHint bool) {
+type telemetryErrorMetadata struct {
+	Code                 string
+	RetryAfterSeconds    int
+	ProviderErrors       int
+	ProviderErrorDetails string
+	RateLimitedHint      bool
+}
+
+func probeStructuredError(structured any) (telemetryStructuredErrorProbe, bool) {
 	if structured == nil {
-		return "", 0, 0, false
+		return telemetryStructuredErrorProbe{}, false
 	}
 	raw, err := json.Marshal(structured)
 	if err != nil {
-		return "", 0, 0, false
+		return telemetryStructuredErrorProbe{}, false
 	}
 	var probe telemetryStructuredErrorProbe
 	if err := json.Unmarshal(raw, &probe); err != nil {
-		return "", 0, 0, false
+		return telemetryStructuredErrorProbe{}, false
 	}
+	return probe, true
+}
+
+func errorMetadataFromStructured(structured any) telemetryErrorMetadata {
+	probe, ok := probeStructuredError(structured)
+	if !ok {
+		return telemetryErrorMetadata{}
+	}
+	var meta telemetryErrorMetadata
 	if probe.Error != nil {
-		code = probe.Error.Code
-		retryAfter = probe.Error.RetryAfterSeconds
-		providerErrors = len(probe.Error.ProviderErrors)
-		if providerErrors == 0 {
-			providerErrors = len(probe.Error.Attempts)
+		meta.Code = probe.Error.Code
+		meta.RetryAfterSeconds = probe.Error.RetryAfterSeconds
+		meta.ProviderErrors = len(probe.Error.ProviderErrors)
+		if meta.ProviderErrors == 0 {
+			meta.ProviderErrors = len(probe.Error.Attempts)
 		}
 		for _, pe := range probe.Error.ProviderErrors {
-			if isRateLimitCode(pe.Code) {
-				rateLimitedHint = true
+			if isRateLimitCode(pe.failureCode()) {
+				meta.RateLimitedHint = true
 			}
 		}
 		for _, attempt := range probe.Error.Attempts {
-			if isRateLimitCode(attempt.Code) {
-				rateLimitedHint = true
+			if isRateLimitCode(attempt.failureCode()) {
+				meta.RateLimitedHint = true
 			}
 		}
 	}
-	if code == "" && len(probe.Errors) > 0 {
-		code = "provider_error"
-		providerErrors = len(probe.Errors)
+	if meta.Code == "" && len(probe.Errors) > 0 {
+		meta.Code = "provider_error"
+		meta.ProviderErrors = len(probe.Errors)
 		for _, e := range probe.Errors {
-			if e.RetryAfterSeconds > 0 && (retryAfter == 0 || e.RetryAfterSeconds < retryAfter) {
-				retryAfter = e.RetryAfterSeconds
+			if e.RetryAfterSeconds > 0 && (meta.RetryAfterSeconds == 0 || e.RetryAfterSeconds < meta.RetryAfterSeconds) {
+				meta.RetryAfterSeconds = e.RetryAfterSeconds
 			}
-			if isRateLimitCode(e.Code) {
-				rateLimitedHint = true
+			if isRateLimitCode(e.failureCode()) {
+				meta.RateLimitedHint = true
 			}
 			for _, attempt := range e.Attempts {
-				if isRateLimitCode(attempt.Code) {
-					rateLimitedHint = true
+				if isRateLimitCode(attempt.failureCode()) {
+					meta.RateLimitedHint = true
 				}
 			}
 		}
 	}
-	return code, retryAfter, providerErrors, rateLimitedHint
+	meta.ProviderErrorDetails = failureDetailsFromProbe(probe)
+	return meta
+}
+
+func partialProviderFailuresFromStructured(structured any) (int, string) {
+	probe, ok := probeStructuredError(structured)
+	if !ok {
+		return 0, ""
+	}
+	failures := 0
+	if probe.Error != nil {
+		if n := len(probe.Error.ProviderErrors); n > 0 {
+			failures += n
+		} else {
+			failures += len(probe.Error.Attempts)
+		}
+	}
+	failures += len(probe.Errors) + len(probe.ProviderErrors)
+	for _, page := range probe.ScrapedPages {
+		if page.isFailure() {
+			failures++
+		}
+	}
+	return failures, failureDetailsFromProbe(probe)
+}
+
+func failureDetailsFromProbe(probe telemetryStructuredErrorProbe) string {
+	var failures []telemetry.ProviderFailure
+	if probe.Error != nil {
+		failures = appendFailureProbes(failures, probe.Error.ProviderErrors)
+		failures = appendFailureProbes(failures, probe.Error.Attempts)
+	}
+	failures = appendFailureProbes(failures, probe.ProviderErrors)
+	for _, e := range probe.Errors {
+		if len(e.Attempts) > 0 {
+			failures = appendFailureProbes(failures, e.Attempts)
+			continue
+		}
+		failures = append(failures, e.failure())
+	}
+	for _, page := range probe.ScrapedPages {
+		if page.isFailure() {
+			failures = append(failures, page.failure())
+		}
+	}
+	if len(failures) == 0 {
+		return ""
+	}
+	return telemetry.FormatProviderFailures(failures)
+}
+
+func appendFailureProbes(dst []telemetry.ProviderFailure, probes []telemetryFailureProbe) []telemetry.ProviderFailure {
+	for _, p := range probes {
+		dst = append(dst, p.failure())
+	}
+	return dst
 }
 
 func isRateLimitCode(code string) bool {
