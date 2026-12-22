@@ -3,7 +3,16 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-unformatted="$(gofmt -l .)"
+if [ -f web/package.json ]; then
+  (
+    cd web
+    npm ci --no-audit --no-fund
+    npm exec -- vp check
+    npm run build
+  )
+fi
+
+unformatted="$(gofmt -l . | grep -v '^web/' || true)"
 if [ -n "$unformatted" ]; then
   echo "gofmt check failed; format these files:" >&2
   printf '%s\n' "$unformatted" >&2
