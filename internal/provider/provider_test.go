@@ -956,6 +956,37 @@ func TestDoWithKeysAllKeysCooling(t *testing.T) {
 	}
 }
 
+func TestDoWithKeysPoolEmptiedByAdminReturnsNoKeys(t *testing.T) {
+	t.Parallel()
+	pool := keypool.New([]string{"admin-key-1", "admin-key-2"})
+	var requests atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		pool.Sync(nil)
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"error":"rate limited"}`)),
+			Request:    r,
+		}, nil
+	})}
+	var out testOut
+	err := provider.DoWithKeysOpts(context.Background(), "testprov", client, pool, provider.DoOptions{MaxAttempts: 2},
+		func(ctx context.Context, key string) (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, "https://example.invalid/test", nil)
+		}, &out)
+	if !errors.Is(err, provider.ErrNoKeys) {
+		t.Fatalf("error = %v, want provider.ErrNoKeys", err)
+	}
+	var httpErr *provider.HTTPError
+	if errors.As(err, &httpErr) {
+		t.Fatalf("error = %v, must not be an HTTPError", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("server requests = %d, want 1", got)
+	}
+}
+
 func TestDoWithKeysConfigurationErrors(t *testing.T) {
 	t.Parallel()
 	var out testOut

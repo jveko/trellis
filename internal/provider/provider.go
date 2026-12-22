@@ -708,6 +708,9 @@ func DoWithKeysOpts[T any](
 				if breaker != nil {
 					breaker.ReleaseProbe()
 				}
+				if keys.Len() == 0 {
+					return fmt.Errorf("%s: %w", name, ErrNoKeys)
+				}
 				if lastErr == nil {
 					wait := keys.RetryAfter()
 					logDebug(ctx, opts.Logger, "provider keys cooling down", "provider", name, "retry_after", wait)
