@@ -31,14 +31,7 @@ import { AuthGate } from "./AuthGate";
 import { BrandLockup } from "./Brand";
 import { ConnectDialog } from "./ConnectDialog";
 
-type NavPath =
-  | "/search"
-  | "/extract"
-  | "/research"
-  | "/map"
-  | "/route"
-  | "/providers"
-  | "/tokens";
+type NavPath = "/search" | "/extract" | "/research" | "/map" | "/route" | "/providers" | "/tokens";
 
 type NavItem = {
   to: NavPath;

@@ -148,9 +148,7 @@ export const api = {
     opts: { signal?: AbortSignal; tokenOverride?: string; silentUnauthorized?: boolean } = {},
   ) => request<HealthResponse>("/v1/health", { ...opts }),
 
-  me: (
-    opts: { signal?: AbortSignal; tokenOverride?: string; silentUnauthorized?: boolean } = {},
-  ) =>
+  me: (opts: { signal?: AbortSignal; tokenOverride?: string; silentUnauthorized?: boolean } = {}) =>
     request<MeResponse>("/v1/me", {
       ...opts,
       silentUnauthorized: opts.silentUnauthorized ?? true,

@@ -264,9 +264,7 @@ export function TokensView() {
                 <div className="callout callout--warn tokens-callout" role="status">
                   <AlertTriangle aria-hidden="true" />
                   <div className="callout__body">
-                    <span className="callout__title">
-                      Showing the last successful token list
-                    </span>
+                    <span className="callout__title">Showing the last successful token list</span>
                     <span className="callout__detail">{tokensError.message}</span>
                   </div>
                 </div>
@@ -383,15 +381,14 @@ function TokenRow({
   onToggle: (token: TokenView) => void;
   onRemove: (token: TokenView) => void;
 }) {
-  const isLastActiveAdmin =
-    token.active && token.role === "admin" && activeAdminCount <= 1;
+  const isLastActiveAdmin = token.active && token.role === "admin" && activeAdminCount <= 1;
   const selfLocked = token.is_current;
   const pending = pendingAction !== null;
   const actionDisabled = selfLocked || isLastActiveAdmin || pending;
-  const disabledTitle = selfLocked
-    ? "You're using this token. Switch tokens to change it."
-    : isLastActiveAdmin
-      ? "At least one active admin token is required."
+  const disabledTitle = isLastActiveAdmin
+    ? "At least one active admin token is required."
+    : selfLocked
+      ? "You're using this token. Switch tokens to change it."
       : undefined;
   const dailyLimit =
     token.effective_daily_limit === 0
@@ -421,9 +418,7 @@ function TokenRow({
       <td data-label="Rate limit">
         <span className="token-limit">
           <span className="mono">{formatInteger(token.effective_rpm_limit)} / min</span>
-          {token.rpm_limit === 0 ? (
-            <span className="muted token-limit__note">default</span>
-          ) : null}
+          {token.rpm_limit === 0 ? <span className="muted token-limit__note">default</span> : null}
         </span>
       </td>
       <td data-label="Daily limit">

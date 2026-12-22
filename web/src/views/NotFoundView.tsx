@@ -11,8 +11,8 @@ export function NotFoundView() {
           <div>
             <h1 className="empty-stage__title">That view does not exist</h1>
             <p className="empty-stage__text">
-              The console only has Search, Extract, Research, Map, Route, Providers, and API
-              tokens. Pick one from the sidebar.
+              The console only has Search, Extract, Research, Map, Route, Providers, and API tokens.
+              Pick one from the sidebar.
             </p>
           </div>
         </div>

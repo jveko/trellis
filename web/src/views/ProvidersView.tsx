@@ -260,8 +260,8 @@ export function ProvidersView() {
 
           <p className="field-hint providers-footnote">
             Health scores and circuit states are persisted across restarts. Requests counts are
-            provider-level totals collected by the server. Key changes made here apply
-            immediately. Keys set through environment variables are managed in the environment.
+            provider-level totals collected by the server. Key changes made here apply immediately.
+            Keys set through environment variables are managed in the environment.
           </p>
         </>
       ) : null}
@@ -325,11 +325,7 @@ function ProviderRow({
       </td>
       <td
         data-label="Keys"
-        className={cx(
-          "num",
-          !canManage && "mono",
-          muted && !canManage && "provider-optional",
-        )}
+        className={cx("num", !canManage && "mono", muted && !canManage && "provider-optional")}
       >
         {canManage ? (
           provider.configured ? (
