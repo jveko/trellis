@@ -274,7 +274,7 @@ func (a *Aggregator) providerOrderNames() []string {
 			continue
 		}
 		name := strings.ToLower(strings.TrimSpace(p.Name()))
-		if name == "" {
+		if name == "" || !a.isConfigured(name) {
 			continue
 		}
 		if _, dup := seen[name]; dup {

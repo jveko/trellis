@@ -299,7 +299,7 @@ func (a *Aggregator) executeSingle(
 	chain := a.fallbackChain(decision.Provider)
 	available := make([]fallbackLeg, 0, len(chain))
 	for _, name := range chain {
-		if prov, ok := a.lookupProvider(name); ok && supportsSearch(prov) {
+		if prov, ok := a.lookupProvider(name); ok && supportsSearch(prov) && a.isConfigured(name) {
 			available = append(available, fallbackLeg{name: strings.ToLower(name), provider: prov})
 		}
 	}
@@ -396,7 +396,7 @@ type directLegOutcome struct {
 
 func (a *Aggregator) callDirect(ctx context.Context, name string, q provider.SearchQuery) directLegOutcome {
 	prov, ok := a.lookupProvider(name)
-	if !ok || !supportsSearch(prov) {
+	if !ok || !supportsSearch(prov) || !a.isConfigured(name) {
 		return directLegOutcome{name: name, err: fmt.Errorf("provider %q is not available", name)}
 	}
 	out, actual, err, timedOut := a.callProvider(ctx, name, prov, q)
@@ -693,7 +693,7 @@ func (a *Aggregator) maxSelection(p searchParams) ([]provider.SearchProvider, []
 			continue
 		}
 		prov, ok := a.lookupProvider(name)
-		if !ok || !supportsSearch(prov) {
+		if !ok || !supportsSearch(prov) || !a.isConfigured(name) {
 			continue
 		}
 		selected = append(selected, prov)

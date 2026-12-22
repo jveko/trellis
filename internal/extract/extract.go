@@ -323,6 +323,7 @@ func (e *MapError) Error() string {
 type Aggregator struct {
 	providers            []provider.ExtractProvider
 	byName               map[string]provider.ExtractProvider
+	configured           func(string) bool
 	timeout              time.Duration
 	retryBudget          time.Duration
 	cacheTTL             time.Duration
@@ -394,6 +395,20 @@ func NewAggregatorWithDefaults(provs []provider.ExtractProvider, timeout, cacheT
 // populate provider last-error, rate-limit, and quota health details.
 func (a *Aggregator) SetHealthTracker(tracker *health.Tracker) {
 	a.health = tracker
+}
+
+// SetConfigured installs a predicate reporting whether a registered provider
+// has usable credentials. A nil predicate treats every registered provider as
+// configured. Call before serving requests.
+func (a *Aggregator) SetConfigured(fn func(string) bool) {
+	a.configured = fn
+}
+
+func (a *Aggregator) isConfigured(name string) bool {
+	if a.configured == nil {
+		return true
+	}
+	return a.configured(strings.ToLower(strings.TrimSpace(name)))
 }
 
 // SetLogger attaches a logger for per-provider extract and map attempt
@@ -858,7 +873,7 @@ func (a *Aggregator) selectMapProviders(providerName string, filter []string, re
 	if name := strings.TrimSpace(providerName); name != "" && !strings.EqualFold(name, "auto") {
 		key := strings.ToLower(name)
 		p, ok := a.byName[key]
-		if !ok {
+		if !ok || !a.isConfigured(key) {
 			return nil, nil, a.providerLookupError(key, "map")
 		}
 		mp, ok := p.(provider.MapProvider)
@@ -877,7 +892,7 @@ func (a *Aggregator) selectMapProviders(providerName string, filter []string, re
 			continue
 		}
 		p, ok := a.byName[key]
-		if !ok {
+		if !ok || !a.isConfigured(key) {
 			return nil, nil, a.providerLookupError(key, "map")
 		}
 		if _, ok := p.(provider.MapProvider); !ok {
@@ -891,6 +906,9 @@ func (a *Aggregator) selectMapProviders(providerName string, filter []string, re
 	skippedCaps := make(map[string]struct{})
 	for _, mp := range ordered {
 		key := strings.ToLower(strings.TrimSpace(mp.Name()))
+		if !a.isConfigured(key) {
+			continue
+		}
 		if len(wanted) > 0 {
 			if _, ok := wanted[key]; !ok {
 				continue
@@ -1113,7 +1131,7 @@ func (a *Aggregator) selectProviders(providerName string, filter []string, setti
 	if name := strings.TrimSpace(providerName); name != "" && !strings.EqualFold(name, "auto") {
 		key := strings.ToLower(name)
 		p, ok := a.byName[key]
-		if !ok {
+		if !ok || !a.isConfigured(key) {
 			return nil, nil, a.providerLookupError(key, "extract")
 		}
 		if eligible, missing := providerSupportsRequirements(p.Name(), reqs); !eligible {
@@ -1128,7 +1146,7 @@ func (a *Aggregator) selectProviders(providerName string, filter []string, setti
 		if key == "" {
 			continue
 		}
-		if _, ok := a.byName[key]; !ok {
+		if _, ok := a.byName[key]; !ok || !a.isConfigured(key) {
 			return nil, nil, a.providerLookupError(key, "extract")
 		}
 		wanted[key] = struct{}{}
@@ -1138,6 +1156,9 @@ func (a *Aggregator) selectProviders(providerName string, filter []string, setti
 	names := make([]string, 0, len(a.providers))
 	for _, p := range a.providers {
 		key := strings.ToLower(strings.TrimSpace(p.Name()))
+		if !a.isConfigured(key) {
+			continue
+		}
 		if len(wanted) > 0 {
 			if _, ok := wanted[key]; !ok {
 				continue

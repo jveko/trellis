@@ -151,6 +151,7 @@ type Options struct {
 type Aggregator struct {
 	providers   []provider.SearchProvider
 	lookup      map[string]provider.SearchProvider
+	configured  func(string) bool
 	timeout     time.Duration
 	retryBudget time.Duration
 	cacheTTL    time.Duration
@@ -302,6 +303,20 @@ func (a *Aggregator) HealthTracker() *health.Tracker {
 	return a.health
 }
 
+// SetConfigured installs a predicate reporting whether a registered provider
+// has usable credentials. A nil predicate treats every registered provider as
+// configured. Call before serving requests.
+func (a *Aggregator) SetConfigured(fn func(string) bool) {
+	a.configured = fn
+}
+
+func (a *Aggregator) isConfigured(name string) bool {
+	if a.configured == nil {
+		return true
+	}
+	return a.configured(strings.ToLower(strings.TrimSpace(name)))
+}
+
 func normalizeEnum(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if value == "" {
@@ -433,10 +448,10 @@ func supportsSearch(p provider.SearchProvider) bool {
 
 func (a *Aggregator) canServe(name string) bool {
 	p, ok := a.lookupProvider(name)
-	if !ok {
+	if !ok || !supportsSearch(p) || !a.isConfigured(name) {
 		return false
 	}
-	return supportsSearch(p)
+	return true
 }
 
 func (a *Aggregator) selectExplicitProviders(names []string) ([]provider.SearchProvider, []string, error) {
@@ -447,7 +462,7 @@ func (a *Aggregator) selectExplicitProviders(names []string) ([]provider.SearchP
 			continue
 		}
 		p, ok := a.lookupProvider(name)
-		if !ok || !supportsSearch(p) {
+		if !ok || !supportsSearch(p) || !a.isConfigured(name) {
 			return nil, nil, &UnknownProviderError{Name: name}
 		}
 		wanted[name] = struct{}{}

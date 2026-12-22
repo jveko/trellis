@@ -147,6 +147,9 @@ func (a *Aggregator) providerExplanations(selected map[string]struct{}) []Provid
 	for _, prov := range a.providers {
 		name := strings.TrimSpace(prov.Name())
 		key := strings.ToLower(name)
+		if !a.isConfigured(name) {
+			continue
+		}
 		searchCap := supportsSearch(prov)
 		extractCap := false
 		circuitState := "closed"

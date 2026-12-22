@@ -6878,3 +6878,207 @@ func TestSearchProviderAttemptLogging(t *testing.T) {
 		}
 	})
 }
+
+func TestSearchConfiguredPredicateFiltersProviders(t *testing.T) {
+	t.Parallel()
+
+	t.Run("all unconfigured returns ErrNoProviders", func(t *testing.T) {
+		t.Parallel()
+		alpha := &stubProvider{name: "alpha"}
+		beta := &stubProvider{name: "beta"}
+		agg := search.NewAggregator([]provider.SearchProvider{alpha, beta}, search.Options{Timeout: time.Second})
+		agg.SetConfigured(func(string) bool { return false })
+		ctx := context.Background()
+		if resp, err := agg.Search(ctx, search.Request{Query: "population of Tokyo"}); resp != nil || !errors.Is(err, search.ErrNoProviders) {
+			t.Fatalf("Search() = %+v, %v; want ErrNoProviders", resp, err)
+		}
+		if exp, err := agg.Explain(ctx, search.Request{Query: "population of Tokyo"}); exp != nil || !errors.Is(err, search.ErrNoProviders) {
+			t.Fatalf("Explain() = %+v, %v; want ErrNoProviders", exp, err)
+		}
+		if resp, err := agg.Search(ctx, search.Request{Query: "population of Tokyo", Strategy: "max"}); resp != nil || !errors.Is(err, search.ErrNoProviders) {
+			t.Fatalf("max Search() = %+v, %v; want ErrNoProviders", resp, err)
+		}
+		if alpha.Calls() != 0 || beta.Calls() != 0 {
+			t.Fatalf("calls alpha=%d beta=%d, want 0", alpha.Calls(), beta.Calls())
+		}
+	})
+
+	t.Run("only configured providers participate in routing and explanation", func(t *testing.T) {
+		t.Parallel()
+		var enabled sync.Map
+		enabled.Store("alpha", true)
+		tracker := health.NewTracker()
+		alpha := &stubProvider{name: "alpha"}
+		beta := &stubProvider{name: "beta", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{}, errors.New("unconfigured beta must not be called")
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{alpha, beta}, search.Options{
+			Timeout: time.Second,
+			Health:  tracker,
+		})
+		agg.SetConfigured(func(name string) bool {
+			v, ok := enabled.Load(name)
+			return ok && v.(bool)
+		})
+		ctx := context.Background()
+
+		resp, err := agg.Search(ctx, search.Request{Query: "population of Tokyo"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "alpha" {
+			t.Fatalf("ProviderUsed = %q, want alpha", resp.ProviderUsed)
+		}
+		if alpha.Calls() != 1 || beta.Calls() != 0 {
+			t.Fatalf("calls alpha=%d beta=%d, want alpha=1 beta=0", alpha.Calls(), beta.Calls())
+		}
+
+		exp, err := agg.Explain(ctx, search.Request{Query: "population of Tokyo"})
+		if err != nil {
+			t.Fatalf("Explain() error = %v", err)
+		}
+		if exp.Provider != "alpha" {
+			t.Fatalf("Explain Provider = %q, want alpha", exp.Provider)
+		}
+		if !slices.Equal(exp.FallbackChain, []string{"alpha"}) {
+			t.Fatalf("FallbackChain = %v, want [alpha]", exp.FallbackChain)
+		}
+		if slices.Contains(exp.BlendProviders, "beta") {
+			t.Fatalf("BlendProviders = %v, want no unconfigured beta", exp.BlendProviders)
+		}
+		if len(exp.Providers) != 1 || exp.Providers[0].Name != "alpha" || !exp.Providers[0].Eligible {
+			t.Fatalf("Providers = %+v, want only eligible alpha", exp.Providers)
+		}
+
+		maxResp, err := agg.Search(ctx, search.Request{Query: "population of Tokyo", Strategy: "max"})
+		if err != nil {
+			t.Fatalf("max Search() error = %v", err)
+		}
+		if maxResp.ProviderUsed != "max(alpha)" {
+			t.Fatalf("max ProviderUsed = %q, want max(alpha)", maxResp.ProviderUsed)
+		}
+		if alpha.Calls() != 2 || beta.Calls() != 0 {
+			t.Fatalf("calls after max alpha=%d beta=%d, want alpha=2 beta=0", alpha.Calls(), beta.Calls())
+		}
+		if _, ok := tracker.Snapshot()["beta"]; ok {
+			t.Fatalf("health tracker recorded unconfigured beta: %+v", tracker.Snapshot())
+		}
+		if details := tracker.Details("beta"); details.TotalRequests != 0 || details.ErrorCount != 0 || details.LastError != "" {
+			t.Fatalf("beta health details = %+v, want zero", details)
+		}
+	})
+
+	t.Run("configured provider with disabled keys is still called", func(t *testing.T) {
+		t.Parallel()
+		alpha := &stubProvider{name: "alpha", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{}, fmt.Errorf("alpha: %w", provider.ErrNoKeys)
+		}}
+		agg := search.NewAggregator([]provider.SearchProvider{alpha}, search.Options{Timeout: time.Second})
+		agg.SetConfigured(func(string) bool { return true })
+		resp, err := agg.Search(context.Background(), search.Request{Query: "q"})
+		if resp != nil {
+			t.Fatalf("Search() resp = %+v, want nil", resp)
+		}
+		var allFailed *search.AllFailedError
+		if !errors.As(err, &allFailed) || len(allFailed.Errors) != 1 ||
+			allFailed.Errors[0].Provider != "alpha" ||
+			allFailed.Errors[0].Code != provider.ErrorCodeNotConfigured {
+			t.Fatalf("Search() error = %v, want AllFailedError alpha not_configured", err)
+		}
+		if alpha.Calls() != 1 {
+			t.Fatalf("alpha calls = %d, want 1", alpha.Calls())
+		}
+	})
+}
+
+func TestSearchExplicitProvidersSkipsUnconfigured(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	newAgg := func(t *testing.T, enabled map[string]bool) (*search.Aggregator, *stubProvider, *stubProvider) {
+		t.Helper()
+		alpha := &stubProvider{name: "alpha"}
+		beta := &stubProvider{name: "beta"}
+		agg := search.NewAggregator([]provider.SearchProvider{alpha, beta}, search.Options{Timeout: time.Second})
+		agg.SetConfigured(func(name string) bool { return enabled[name] })
+		return agg, alpha, beta
+	}
+
+	t.Run("plural list rejects unconfigured entry before calling any provider", func(t *testing.T) {
+		t.Parallel()
+		agg, alpha, beta := newAgg(t, map[string]bool{"alpha": true})
+		for _, req := range []search.Request{
+			{Query: "q", Providers: []string{"alpha", "beta"}},
+			{Query: "q", Strategy: "max", Providers: []string{"alpha", "beta"}},
+		} {
+			_, err := agg.Search(ctx, req)
+			var unknown *search.UnknownProviderError
+			if !errors.As(err, &unknown) || unknown.Name != "beta" {
+				t.Fatalf("Search(%+v) error = %v, want UnknownProviderError beta", req, err)
+			}
+		}
+		_, err := agg.Explain(ctx, search.Request{Query: "q", Providers: []string{"alpha", "beta"}})
+		var unknown *search.UnknownProviderError
+		if !errors.As(err, &unknown) || unknown.Name != "beta" {
+			t.Fatalf("Explain() error = %v, want UnknownProviderError beta", err)
+		}
+		if alpha.Calls() != 0 || beta.Calls() != 0 {
+			t.Fatalf("calls alpha=%d beta=%d, want 0", alpha.Calls(), beta.Calls())
+		}
+	})
+
+	t.Run("configured filter only works", func(t *testing.T) {
+		t.Parallel()
+		agg, alpha, beta := newAgg(t, map[string]bool{"alpha": true})
+		resp, err := agg.Search(ctx, search.Request{Query: "q", Providers: []string{" ALPHA "}})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "blended(alpha)" {
+			t.Fatalf("ProviderUsed = %q, want blended(alpha)", resp.ProviderUsed)
+		}
+		if alpha.Calls() != 1 || beta.Calls() != 0 {
+			t.Fatalf("calls alpha=%d beta=%d, want alpha=1 beta=0", alpha.Calls(), beta.Calls())
+		}
+	})
+
+	t.Run("unconfigured singular and plural selections error while another is configured", func(t *testing.T) {
+		t.Parallel()
+		agg, alpha, beta := newAgg(t, map[string]bool{"beta": true})
+		for _, req := range []search.Request{
+			{Query: "q", Provider: "alpha"},
+			{Query: "q", Strategy: "max", Provider: "alpha"},
+			{Query: "q", Providers: []string{"alpha"}},
+			{Query: "q", Strategy: "max", Providers: []string{"alpha"}},
+		} {
+			_, err := agg.Search(ctx, req)
+			var unknown *search.UnknownProviderError
+			if !errors.As(err, &unknown) || unknown.Name != "alpha" {
+				t.Fatalf("Search(%+v) error = %v, want UnknownProviderError alpha", req, err)
+			}
+		}
+		_, err := agg.Explain(ctx, search.Request{Query: "q", Provider: "alpha"})
+		var unknown *search.UnknownProviderError
+		if !errors.As(err, &unknown) || unknown.Name != "alpha" {
+			t.Fatalf("Explain() error = %v, want UnknownProviderError alpha", err)
+		}
+		if alpha.Calls() != 0 || beta.Calls() != 0 {
+			t.Fatalf("calls alpha=%d beta=%d, want 0", alpha.Calls(), beta.Calls())
+		}
+	})
+
+	t.Run("configured singular works when sibling is unconfigured", func(t *testing.T) {
+		t.Parallel()
+		agg, alpha, beta := newAgg(t, map[string]bool{"beta": true})
+		resp, err := agg.Search(ctx, search.Request{Query: "q", Provider: "beta"})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if resp.ProviderUsed != "beta" {
+			t.Fatalf("ProviderUsed = %q, want beta", resp.ProviderUsed)
+		}
+		if alpha.Calls() != 0 || beta.Calls() != 1 {
+			t.Fatalf("calls alpha=%d beta=%d, want alpha=0 beta=1", alpha.Calls(), beta.Calls())
+		}
+	})
+}

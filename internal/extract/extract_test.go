@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jveko/trellis/internal/extract"
+	"github.com/jveko/trellis/internal/health"
 	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/provider/native"
 	"github.com/jveko/trellis/internal/reqid"
@@ -3793,4 +3794,275 @@ func TestExtractAndMapAttemptLogging(t *testing.T) {
 			t.Errorf("request_id = %q, want map-req-2", got)
 		}
 	})
+}
+
+func TestExtractConfiguredPredicateSkipsUnconfigured(t *testing.T) {
+	t.Parallel()
+	const pageURL = "https://example.com/page"
+
+	newStub := func(name string, calls *atomic.Int32) *stubExtractProvider {
+		return &stubExtractProvider{name: name, fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+			calls.Add(1)
+			return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
+		}}
+	}
+
+	t.Run("auto skips unconfigured providers without health errors", func(t *testing.T) {
+		t.Parallel()
+		var fireCalls, tavCalls, nativeCalls atomic.Int32
+		fire := newStub("firecrawl", &fireCalls)
+		tav := newStub("tavily", &tavCalls)
+		nativeStub := newStub("native", &nativeCalls)
+		tracker := health.NewTracker()
+		agg := extract.NewAggregator([]provider.ExtractProvider{fire, tav, nativeStub}, time.Second, 0, 16)
+		agg.SetConfigured(func(name string) bool { return name == "native" })
+		agg.SetHealthTracker(tracker)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 || resp.Results[0].Provider != "native" {
+			t.Fatalf("response = %+v, want only native result", resp)
+		}
+		if fireCalls.Load() != 0 || tavCalls.Load() != 0 || nativeCalls.Load() != 1 {
+			t.Fatalf("calls firecrawl=%d tavily=%d native=%d, want 0/0/1", fireCalls.Load(), tavCalls.Load(), nativeCalls.Load())
+		}
+		snap := tracker.Snapshot()
+		for _, name := range []string{"firecrawl", "tavily"} {
+			if _, ok := snap[name]; ok {
+				t.Fatalf("health tracker recorded unconfigured %s: %+v", name, snap)
+			}
+			details := tracker.Details(name)
+			if details.TotalRequests != 0 || details.ErrorCount != 0 || details.LastError != "" {
+				t.Fatalf("%s health details = %+v, want zero", name, details)
+			}
+		}
+	})
+
+	t.Run("explicit unconfigured provider returns not configured", func(t *testing.T) {
+		t.Parallel()
+		var fireCalls, tavCalls, nativeCalls atomic.Int32
+		fire := newStub("firecrawl", &fireCalls)
+		tav := newStub("tavily", &tavCalls)
+		nativeStub := newStub("native", &nativeCalls)
+		agg := extract.NewAggregator([]provider.ExtractProvider{fire, tav, nativeStub}, time.Second, 0, 16)
+		agg.SetConfigured(func(name string) bool { return name == "native" })
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Provider: "firecrawl"})
+		if resp != nil {
+			t.Fatalf("Extract() response = %+v, want nil", resp)
+		}
+		var unknown *extract.UnknownProviderError
+		if !errors.As(err, &unknown) || unknown.Name != "firecrawl" ||
+			!strings.Contains(err.Error(), "not configured") || strings.Contains(err.Error(), "unknown") {
+			t.Fatalf("Extract() error = %v, want UnknownProviderError firecrawl not configured", err)
+		}
+		if fireCalls.Load() != 0 || tavCalls.Load() != 0 || nativeCalls.Load() != 0 {
+			t.Fatalf("calls firecrawl=%d tavily=%d native=%d, want 0", fireCalls.Load(), tavCalls.Load(), nativeCalls.Load())
+		}
+	})
+
+	t.Run("enabling a provider routes auto extraction to it", func(t *testing.T) {
+		t.Parallel()
+		var fireCalls, tavCalls, nativeCalls atomic.Int32
+		fire := newStub("firecrawl", &fireCalls)
+		tav := newStub("tavily", &tavCalls)
+		nativeStub := newStub("native", &nativeCalls)
+		agg := extract.NewAggregator([]provider.ExtractProvider{fire, tav, nativeStub}, time.Second, 0, 16)
+		agg.SetConfigured(func(name string) bool { return name == "firecrawl" || name == "native" })
+		res, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{})
+		if err != nil {
+			t.Fatalf("ExtractOne() error = %v", err)
+		}
+		if res.Provider != "firecrawl" {
+			t.Fatalf("Provider = %q, want firecrawl", res.Provider)
+		}
+		if fireCalls.Load() != 1 || tavCalls.Load() != 0 || nativeCalls.Load() != 0 {
+			t.Fatalf("calls firecrawl=%d tavily=%d native=%d, want 1/0/0", fireCalls.Load(), tavCalls.Load(), nativeCalls.Load())
+		}
+	})
+
+	t.Run("filter rejects unconfigured and uses configured", func(t *testing.T) {
+		t.Parallel()
+		var fireCalls, tavCalls, nativeCalls atomic.Int32
+		fire := newStub("firecrawl", &fireCalls)
+		tav := newStub("tavily", &tavCalls)
+		nativeStub := newStub("native", &nativeCalls)
+		agg := extract.NewAggregator([]provider.ExtractProvider{fire, tav, nativeStub}, time.Second, 0, 16)
+		agg.SetConfigured(func(name string) bool { return name == "tavily" || name == "native" })
+		ctx := context.Background()
+		if resp, err := agg.Extract(ctx, extract.Request{URLs: []string{pageURL}, Providers: []string{"firecrawl"}}); resp != nil {
+			t.Fatalf("Extract() response = %+v, want nil", resp)
+		} else {
+			var unknown *extract.UnknownProviderError
+			if !errors.As(err, &unknown) || unknown.Name != "firecrawl" ||
+				!strings.Contains(err.Error(), "not configured") || strings.Contains(err.Error(), "unknown") {
+				t.Fatalf("Extract(filter) error = %v, want UnknownProviderError firecrawl not configured", err)
+			}
+		}
+		_, err := agg.ExtractOne(ctx, pageURL, extract.ExtractOptions{Providers: []string{"firecrawl"}})
+		var unknown *extract.UnknownProviderError
+		if !errors.As(err, &unknown) || unknown.Name != "firecrawl" || !strings.Contains(err.Error(), "not configured") {
+			t.Fatalf("ExtractOne(filter) error = %v, want UnknownProviderError firecrawl not configured", err)
+		}
+		if fireCalls.Load() != 0 || tavCalls.Load() != 0 || nativeCalls.Load() != 0 {
+			t.Fatalf("calls after rejected filters firecrawl=%d tavily=%d native=%d, want 0", fireCalls.Load(), tavCalls.Load(), nativeCalls.Load())
+		}
+		resp, err := agg.Extract(ctx, extract.Request{URLs: []string{pageURL}, Providers: []string{"tavily"}})
+		if err != nil {
+			t.Fatalf("Extract(configured filter) error = %v", err)
+		}
+		if len(resp.Results) != 1 || resp.Results[0].Provider != "tavily" {
+			t.Fatalf("response = %+v, want tavily result", resp)
+		}
+		res, err := agg.ExtractOne(ctx, pageURL, extract.ExtractOptions{Providers: []string{" TAVILY "}})
+		if err != nil {
+			t.Fatalf("ExtractOne(configured filter) error = %v", err)
+		}
+		if res.Provider != "tavily" {
+			t.Fatalf("Provider = %q, want tavily", res.Provider)
+		}
+		if fireCalls.Load() != 0 || tavCalls.Load() != 2 || nativeCalls.Load() != 0 {
+			t.Fatalf("calls firecrawl=%d tavily=%d native=%d, want 0/2/0", fireCalls.Load(), tavCalls.Load(), nativeCalls.Load())
+		}
+	})
+
+	t.Run("all unconfigured without native returns ErrNoProviders", func(t *testing.T) {
+		t.Parallel()
+		var fireCalls, tavCalls atomic.Int32
+		fire := newStub("firecrawl", &fireCalls)
+		tav := newStub("tavily", &tavCalls)
+		agg := extract.NewAggregator([]provider.ExtractProvider{fire, tav}, time.Second, 0, 16)
+		agg.SetConfigured(func(string) bool { return false })
+		ctx := context.Background()
+		if resp, err := agg.Extract(ctx, extract.Request{URLs: []string{pageURL}}); resp != nil || !errors.Is(err, extract.ErrNoProviders) {
+			t.Fatalf("Extract() = %+v, %v; want ErrNoProviders", resp, err)
+		}
+		if _, err := agg.ExtractOne(ctx, pageURL, extract.ExtractOptions{}); !errors.Is(err, extract.ErrNoProviders) {
+			t.Fatalf("ExtractOne() error = %v, want ErrNoProviders", err)
+		}
+		if fireCalls.Load() != 0 || tavCalls.Load() != 0 {
+			t.Fatalf("calls firecrawl=%d tavily=%d, want 0", fireCalls.Load(), tavCalls.Load())
+		}
+	})
+
+	t.Run("configured provider with disabled keys surfaces typed error", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		fire := &stubExtractProvider{name: "firecrawl", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			calls.Add(1)
+			return provider.ExtractResult{}, fmt.Errorf("firecrawl: %w", provider.ErrNoKeys)
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{fire}, time.Second, 0, 16)
+		agg.SetConfigured(func(name string) bool { return name == "firecrawl" })
+		_, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{})
+		if err == nil {
+			t.Fatal("ExtractOne() error = nil, want typed provider failure")
+		}
+		var failures *extract.ProviderFailuresError
+		if !errors.As(err, &failures) || len(failures.Failures) != 1 ||
+			failures.Failures[0].Provider != "firecrawl" ||
+			failures.Failures[0].Code != provider.ErrorCodeNotConfigured {
+			t.Fatalf("ExtractOne() error = %v, want firecrawl not_configured failure", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("firecrawl calls = %d, want 1", calls.Load())
+		}
+		if info := extract.ClassifyError(err); info.Code != provider.ErrorCodeNotConfigured {
+			t.Fatalf("ClassifyError() = %+v, want not_configured", info)
+		}
+	})
+}
+
+func TestMapConfiguredPredicate(t *testing.T) {
+	t.Parallel()
+	const targetURL = "https://example.com/site"
+
+	var enabled sync.Map
+	setEnabled := func(name string, on bool) { enabled.Store(name, on) }
+	isConfigured := func(name string) bool {
+		v, ok := enabled.Load(name)
+		return ok && v.(bool)
+	}
+
+	firecrawl := &stubMapProvider{name: "firecrawl", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+		return []provider.MapResult{{URL: "https://example.com/from-firecrawl"}}, nil
+	}}
+	tavily := &stubMapProvider{name: "tavily", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+		return []provider.MapResult{{URL: "https://example.com/from-tavily"}}, nil
+	}}
+	agg := extract.NewAggregator([]provider.ExtractProvider{firecrawl, tavily}, time.Second, 0, 16)
+	agg.SetConfigured(isConfigured)
+	ctx := context.Background()
+
+	setEnabled("firecrawl", false)
+	setEnabled("tavily", false)
+
+	if resp, err := agg.Map(ctx, extract.MapRequest{URL: targetURL}); resp != nil || !errors.Is(err, extract.ErrNoProviders) {
+		t.Fatalf("Map(all unconfigured) = %+v, %v; want ErrNoProviders", resp, err)
+	}
+	for _, req := range []extract.MapRequest{
+		{URL: targetURL, Provider: "firecrawl"},
+		{URL: targetURL, Providers: []string{"firecrawl"}},
+		{URL: targetURL, Providers: []string{"firecrawl", "tavily"}},
+	} {
+		resp, err := agg.Map(ctx, req)
+		if resp != nil {
+			t.Fatalf("Map(%+v) response = %+v, want nil", req, resp)
+		}
+		var unknown *extract.UnknownProviderError
+		if !errors.As(err, &unknown) || unknown.Name != "firecrawl" ||
+			!strings.Contains(err.Error(), "not configured") || strings.Contains(err.Error(), "unknown") {
+			t.Fatalf("Map(%+v) error = %v, want UnknownProviderError firecrawl not configured", req, err)
+		}
+	}
+	if len(firecrawl.Queries()) != 0 || len(tavily.Queries()) != 0 {
+		t.Fatalf("calls firecrawl=%d tavily=%d, want 0", len(firecrawl.Queries()), len(tavily.Queries()))
+	}
+
+	setEnabled("tavily", true)
+	resp, err := agg.Map(ctx, extract.MapRequest{URL: targetURL})
+	if err != nil {
+		t.Fatalf("Map() error = %v", err)
+	}
+	if resp == nil || resp.Provider != "tavily" || len(resp.Results) != 1 || resp.Results[0].URL != "https://example.com/from-tavily" {
+		t.Fatalf("Map() response = %+v, want tavily result", resp)
+	}
+	if len(firecrawl.Queries()) != 0 || len(tavily.Queries()) != 1 {
+		t.Fatalf("calls firecrawl=%d tavily=%d, want 0/1", len(firecrawl.Queries()), len(tavily.Queries()))
+	}
+
+	resp, err = agg.Map(ctx, extract.MapRequest{URL: targetURL, Providers: []string{"tavily"}})
+	if err != nil {
+		t.Fatalf("Map(configured filter) error = %v", err)
+	}
+	if resp == nil || resp.Provider != "tavily" {
+		t.Fatalf("Map(configured filter) response = %+v, want tavily", resp)
+	}
+	if len(firecrawl.Queries()) != 0 || len(tavily.Queries()) != 2 {
+		t.Fatalf("calls firecrawl=%d tavily=%d, want 0/2", len(firecrawl.Queries()), len(tavily.Queries()))
+	}
+
+	if _, err := agg.Map(ctx, extract.MapRequest{URL: targetURL, Provider: "firecrawl"}); err == nil {
+		t.Fatal("Map(explicit unconfigured firecrawl) error = nil, want UnknownProviderError")
+	} else {
+		var unknown *extract.UnknownProviderError
+		if !errors.As(err, &unknown) || unknown.Name != "firecrawl" || !strings.Contains(err.Error(), "not configured") {
+			t.Fatalf("Map(explicit unconfigured firecrawl) error = %v, want not configured", err)
+		}
+	}
+	if len(firecrawl.Queries()) != 0 {
+		t.Fatalf("firecrawl calls = %d, want 0", len(firecrawl.Queries()))
+	}
+
+	setEnabled("firecrawl", true)
+	resp, err = agg.Map(ctx, extract.MapRequest{URL: targetURL})
+	if err != nil {
+		t.Fatalf("Map(both configured) error = %v", err)
+	}
+	if resp == nil || resp.Provider != "firecrawl" {
+		t.Fatalf("Map(both configured) response = %+v, want firecrawl first by registry order", resp)
+	}
+	if len(firecrawl.Queries()) != 1 || len(tavily.Queries()) != 2 {
+		t.Fatalf("calls firecrawl=%d tavily=%d, want 1/2", len(firecrawl.Queries()), len(tavily.Queries()))
+	}
 }
