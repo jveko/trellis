@@ -1,5 +1,20 @@
 # syntax=docker/dockerfile:1.10
 
+# Build the web console from source. The committed internal/webui/dist is
+# excluded from the Docker build context so the image always embeds a fresh
+# bundle built here.
+FROM --platform=$BUILDPLATFORM node:24.22.2-bookworm-slim AS web
+
+WORKDIR /src/web
+
+COPY web/package.json web/package-lock.json ./
+RUN --mount=type=cache,id=npm,target=/root/.npm \
+    npm ci --no-audit --no-fund
+
+COPY web ./
+RUN --mount=type=cache,id=vite,target=/src/web/node_modules/.vite \
+    npm run build
+
 FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm AS build
 
 # BuildKit populates TARGETOS/TARGETARCH for the target platform. TARGETOS
@@ -17,7 +32,11 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
     go mod download
 
-COPY . .
+# Copy only the Go sources so frontend-only edits do not invalidate this layer,
+# then add the freshly built console bundle for go:embed.
+COPY cmd ./cmd
+COPY internal ./internal
+COPY --from=web /src/internal/webui/dist ./internal/webui/dist
 
 # Build only the server binary. CGO is disabled so the result is a static ELF
 # suitable for the distroless nonroot base image. cmd/trellis/default.pgo is
@@ -42,7 +61,7 @@ ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 
 LABEL org.opencontainers.image.title="trellis" \
-      org.opencontainers.image.description="Trellis search aggregation server" \
+      org.opencontainers.image.description="Trellis search aggregation server and web console" \
       org.opencontainers.image.source="https://github.com/jveko/trellis" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.version="${VERSION}" \
@@ -60,7 +79,7 @@ VOLUME ["/data"]
 USER nonroot:nonroot
 STOPSIGNAL SIGTERM
 
-HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=30s --start-period=10s --timeout=3s --retries=3 \
   CMD ["/usr/local/bin/trellis", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/trellis"]

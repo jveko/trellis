@@ -18,4 +18,5 @@ README.md
 coverage*
 .DS_Store
 web/node_modules
+internal/webui/dist
 **/*_test.go
