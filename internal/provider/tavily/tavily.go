@@ -18,18 +18,26 @@ import (
 	"github.com/jveko/trellis/internal/provider"
 )
 
+// tavilyKeyQuota reports per-account plan/paygo usage limits as key-scoped
+// exhaustion; a 429 rate limit remains handled by the team cooldown path.
+func tavilyKeyQuota(status int, _ []byte) bool {
+	return status == statusTavilyPlanLimit || status == statusTavilyPaygoLimit
+}
+
 const (
 	// DefaultBaseURL is the production Tavily API endpoint.
-	DefaultBaseURL     = "https://api.tavily.com"
-	defaultMaxResults  = 10
-	maxSearchResults   = 20
-	defaultMaxChars    = 8000
-	searchMaxAttempts  = 3
-	extractMaxAttempts = 2
-	defaultMapResults  = 50
-	maxIncludeDomains  = 300
-	maxExcludeDomains  = 150
-	statusTavilyFull   = 434
+	DefaultBaseURL         = "https://api.tavily.com"
+	defaultMaxResults      = 10
+	maxSearchResults       = 20
+	defaultMaxChars        = 8000
+	searchMaxAttempts      = 3
+	extractMaxAttempts     = 2
+	defaultMapResults      = 50
+	maxIncludeDomains      = 300
+	maxExcludeDomains      = 150
+	statusTavilyPlanLimit  = 432
+	statusTavilyPaygoLimit = 433
+	statusTavilyFull       = 434
 )
 
 // Config configures a Tavily provider.
@@ -340,10 +348,10 @@ func (p *Provider) doSearch(ctx context.Context, payload searchRequest, defer434
 	var resp searchResponse
 	opts := provider.DoOptions{
 		Logger:            p.logger,
-		TeamCooldown:      true,
 		MaxAttempts:       searchMaxAttempts,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		KeyQuota:          tavilyKeyQuota,
 		DefaultCooldown:   2 * time.Second,
 	}
 	if defer434 {
@@ -516,11 +524,11 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	var usedKey string
 	err := provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:            p.logger,
-		TeamCooldown:      true,
 		MaxAttempts:       extractMaxAttempts,
 		StopOnTimeout:     true,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		KeyQuota:          tavilyKeyQuota,
 		DefaultCooldown:   2 * time.Second,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		usedKey = key
@@ -647,11 +655,11 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 	var resp mapResponse
 	err := provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:            p.logger,
-		TeamCooldown:      true,
 		MaxAttempts:       extractMaxAttempts,
 		StopOnTimeout:     true,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		KeyQuota:          tavilyKeyQuota,
 		DefaultCooldown:   2 * time.Second,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		body, err := json.Marshal(payload)

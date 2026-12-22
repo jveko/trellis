@@ -115,6 +115,13 @@ type pacingPolicy struct {
 
 var defaultPacingPolicy = pacingPolicy{ratePerSec: 20, burst: 20, concurrency: 16}
 
+const (
+	// maxPacingKeyScale bounds the per-pool pacing multiplier for large key
+	// sets, and maxPacingConcurrency bounds total in-flight provider calls.
+	maxPacingKeyScale    = 8
+	maxPacingConcurrency = 64
+)
+
 var defaultPacingPolicies = map[string]pacingPolicy{
 	"firecrawl": {ratePerSec: 10.0 / 60.0, burst: 10, concurrency: 2},
 	"exa":       {ratePerSec: 10, burst: 10, concurrency: 8},
@@ -148,6 +155,19 @@ var (
 
 func normalizeProviderName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// scalePacingPolicy multiplies a per-key pacing policy by the pool's key
+// count (up to maxPacingKeyScale) and caps total in-flight concurrency.
+func scalePacingPolicy(policy pacingPolicy, keys int) pacingPolicy {
+	if keys < 1 {
+		return policy
+	}
+	scale := min(keys, maxPacingKeyScale)
+	policy.ratePerSec *= float64(scale)
+	policy.burst *= float64(scale)
+	policy.concurrency = min(policy.concurrency*scale, maxPacingConcurrency)
+	return policy
 }
 
 func providerPacingPolicy(name string) pacingPolicy {
@@ -333,6 +353,9 @@ func AcquireSlotForPool(ctx context.Context, providerName string, pool *keypool.
 		ctx = context.Background()
 	}
 	policy := providerPacingPolicy(providerName)
+	if pool != nil {
+		policy = scalePacingPolicy(policy, pool.Len())
+	}
 	if err := takePacingToken(ctx, providerName, pool, policy); err != nil {
 		return nil, err
 	}
@@ -598,10 +621,11 @@ type DoOptions struct {
 	// AuthFailure optionally classifies provider-specific auth failures
 	// (for example Brave 422 SUBSCRIPTION_TOKEN_INVALID or xAI 400 bad key).
 	AuthFailure func(status int, body []byte) bool
-	// TeamCooldown makes a 429/exhausted response cool down the whole provider
-	// name (not just the current key) and stop retrying so callers can fail
-	// over to another provider. Further calls return 429 immediately until the
-	// team cooldown expires. Default false preserves per-key failover.
+	// TeamCooldown is an opt-in for pools whose keys share one provider team
+	// or account limit: a 429/exhausted response then cools down the whole
+	// provider name (not just the current key) and stops retrying so callers
+	// can fail over to another provider. Key-per-account pools leave it false
+	// so only the affected key is cooled and rotated.
 	TeamCooldown bool
 	// BackoffBase overrides the base delay for 5xx/transport/read exponential
 	// backoff between key attempts (0 uses the default 50ms).
@@ -673,20 +697,16 @@ func DoWithKeysOpts[T any](
 	breaker := opts.Breaker
 	rateLimitRetries := 0
 	for {
-		if opts.TeamCooldown {
-			if wait := activeTeamCooldown(name, keys); wait > 0 {
-				logDebug(ctx, opts.Logger, "provider team cooldown active", "provider", name, "cooldown", wait)
-				return teamCooldownError(name, wait)
-			}
+		if wait := activeTeamCooldown(name, keys); wait > 0 {
+			logDebug(ctx, opts.Logger, "provider team cooldown active", "provider", name, "cooldown", wait)
+			return teamCooldownError(name, wait)
 		}
 		var lastErr error
 	attemptsLoop:
 		for attempt := range attempts {
-			if opts.TeamCooldown {
-				if wait := activeTeamCooldown(name, keys); wait > 0 {
-					logDebug(ctx, opts.Logger, "provider team cooldown active", "provider", name, "cooldown", wait)
-					return teamCooldownError(name, wait)
-				}
+			if wait := activeTeamCooldown(name, keys); wait > 0 {
+				logDebug(ctx, opts.Logger, "provider team cooldown active", "provider", name, "cooldown", wait)
+				return teamCooldownError(name, wait)
 			}
 			if breaker != nil {
 				if ok, retryAfter := breaker.Allow(); !ok {
@@ -703,7 +723,7 @@ func DoWithKeysOpts[T any](
 					}
 				}
 			}
-			idx, key, ok := keys.Acquire()
+			idx, key, version, ok := keys.AcquireLease()
 			if !ok {
 				if breaker != nil {
 					breaker.ReleaseProbe()
@@ -840,7 +860,7 @@ func DoWithKeysOpts[T any](
 				return newHTTPError(name, status, body, key, resp.Header, retryable, retryAfter)
 			}
 			if responseErr == nil && effectiveStatus >= 200 && effectiveStatus < 300 {
-				keys.Success(idx)
+				keys.SuccessLease(idx, version)
 				return nil
 			}
 			applyTerminalCooldown := func() {
@@ -860,7 +880,7 @@ func DoWithKeysOpts[T any](
 				opts.KeyQuota(effectiveStatus, body)
 			switch {
 			case opts.AuthFailure != nil && opts.AuthFailure(effectiveStatus, body):
-				keys.Fail(idx)
+				keys.FailLease(idx, version)
 				logDebug(ctx, opts.Logger, "provider key rejected; rotating key", "provider", name, "status", effectiveStatus, "attempt", attempt+1)
 				lastErr = errorFor(effectiveStatus, true, 0)
 			case keyQuota:
@@ -930,7 +950,7 @@ func DoWithKeysOpts[T any](
 					logDebug(ctx, opts.Logger, "provider upstream error; retrying", attrs...)
 				}
 			case effectiveStatus == http.StatusUnauthorized:
-				keys.Fail(idx)
+				keys.FailLease(idx, version)
 				logDebug(ctx, opts.Logger, "provider key rejected; rotating key", "provider", name, "status", effectiveStatus, "attempt", attempt+1)
 				lastErr = errorFor(effectiveStatus, true, 0)
 			case effectiveStatus == http.StatusForbidden:
@@ -938,7 +958,7 @@ func DoWithKeysOpts[T any](
 					applyTerminalCooldown()
 					return errorFor(effectiveStatus, false, 0)
 				}
-				keys.Fail(idx)
+				keys.FailLease(idx, version)
 				logDebug(ctx, opts.Logger, "provider key rejected; rotating key", "provider", name, "status", effectiveStatus, "attempt", attempt+1)
 				lastErr = errorFor(effectiveStatus, true, 0)
 			case effectiveStatus >= 500:

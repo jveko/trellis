@@ -811,6 +811,7 @@ func TestSearchMultiKeyFailoverOn401And500(t *testing.T) {
 		wantAvailable int
 	}{
 		{name: "401 unauthorized rotates keys", status: http.StatusUnauthorized, body: "unauthorized", wantAvailable: 1},
+		{name: "403 team block rotates keys", status: http.StatusForbidden, body: `{"tag":"TEAM_BLOCKED"}`, wantAvailable: 1},
 		{name: "500 server error rotates keys without penalizing the key", status: http.StatusInternalServerError, body: "upstream down", wantAvailable: 2},
 	}
 	for _, tc := range tests {
@@ -861,7 +862,87 @@ func TestSearchMultiKeyFailoverOn401And500(t *testing.T) {
 	}
 }
 
-func TestSearch402TriggersTeamCooldown(t *testing.T) {
+func TestSearchNoMoreCredits402RotatesWithoutTeamCooldown(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		path        string
+		successBody string
+		call        func(*exa.Provider) error
+	}{
+		{
+			name:        "search",
+			path:        "/search",
+			successBody: `{"results":[{"title":"T","url":"https://t.test","text":"ok"}]}`,
+			call: func(p *exa.Provider) error {
+				_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+				return err
+			},
+		},
+		{
+			name:        "extract",
+			path:        "/contents",
+			successBody: `{"results":[{"url":"https://example.com/page","title":"T","text":"ok"}]}`,
+			call: func(p *exa.Provider) error {
+				_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+				return err
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu    sync.Mutex
+				auths []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tc.path {
+					t.Errorf("path = %q, want %q", r.URL.Path, tc.path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				mu.Lock()
+				auths = append(auths, r.Header.Get("Authorization"))
+				n := len(auths)
+				mu.Unlock()
+				if n == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusPaymentRequired)
+					_, _ = io.WriteString(w, `{"requestId":"req-402","error":"No more credits","tag":"NO_MORE_CREDITS"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.successBody)
+			}))
+			defer srv.Close()
+
+			p := exa.New(exa.Config{
+				APIKeys: []string{"exa-first", "exa-second"},
+				BaseURL: srv.URL,
+				Client:  srv.Client(),
+			})
+			if err := tc.call(p); err != nil {
+				t.Fatalf("first call error = %v, want rotation past NO_MORE_CREDITS 402", err)
+			}
+			if got := p.AvailableKeys(); got != 1 {
+				t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling for 60s)", got)
+			}
+			if err := tc.call(p); err != nil {
+				t.Fatalf("follow-up call error = %v, want no team cooldown", err)
+			}
+			mu.Lock()
+			gotAuths := append([]string(nil), auths...)
+			mu.Unlock()
+			want := []string{"Bearer exa-first", "Bearer exa-second", "Bearer exa-second"}
+			if !reflect.DeepEqual(gotAuths, want) {
+				t.Fatalf("Authorization sequence = %v, want %v", gotAuths, want)
+			}
+		})
+	}
+}
+
+func TestSearch402AllKeysExhaustedReturnsQuotaError(t *testing.T) {
 	t.Parallel()
 	var (
 		mu    sync.Mutex
@@ -870,16 +951,10 @@ func TestSearch402TriggersTeamCooldown(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		auths = append(auths, r.Header.Get("Authorization"))
-		n := len(auths)
 		mu.Unlock()
-		if n == 1 {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusPaymentRequired)
-			_, _ = io.WriteString(w, `{"requestId":"req-402","error":"No more credits","tag":"NO_MORE_CREDITS"}`)
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"results":[{"title":"T","url":"https://t.test","text":"ok"}]}`)
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = io.WriteString(w, `{"requestId":"req-402","error":"No more credits","tag":"NO_MORE_CREDITS"}`)
 	}))
 	defer srv.Close()
 
@@ -907,11 +982,11 @@ func TestSearch402TriggersTeamCooldown(t *testing.T) {
 	mu.Lock()
 	gotAuths := append([]string(nil), auths...)
 	mu.Unlock()
-	if want := []string{"Bearer exa-first"}; !reflect.DeepEqual(gotAuths, want) {
-		t.Fatalf("Authorization sequence = %v, want %v (team cooldown must stop key rotation)", gotAuths, want)
+	if want := []string{"Bearer exa-first", "Bearer exa-second"}; !reflect.DeepEqual(gotAuths, want) {
+		t.Fatalf("Authorization sequence = %v, want %v (both keys exhausted)", gotAuths, want)
 	}
-	if got := p.AvailableKeys(); got != 1 {
-		t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
+	if got := p.AvailableKeys(); got != 0 {
+		t.Fatalf("AvailableKeys() = %d, want 0 (both keys cooling)", got)
 	}
 
 	_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
@@ -919,16 +994,14 @@ func TestSearch402TriggersTeamCooldown(t *testing.T) {
 		t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
 	}
 	if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-		!strings.Contains(httpErr.Body, "provider team cooldown active") || httpErr.RetryAfter <= 0 {
-		t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter", *httpErr)
-	}
-	if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
-		t.Fatalf("follow-up classified error = %+v, want rate_limited", info)
+		!strings.Contains(httpErr.Body, "all API keys are cooling down") ||
+		strings.Contains(httpErr.Body, "team cooldown") || httpErr.RetryAfter <= 0 {
+		t.Fatalf("follow-up HTTPError = %+v, want 429 all keys cooling without team cooldown", *httpErr)
 	}
 	mu.Lock()
 	gotAuths = append([]string(nil), auths...)
 	mu.Unlock()
-	if len(gotAuths) != 1 {
+	if len(gotAuths) != 2 {
 		t.Fatalf("follow-up Authorization sequence = %v, want no additional upstream request", gotAuths)
 	}
 }

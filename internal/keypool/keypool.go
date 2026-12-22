@@ -33,19 +33,21 @@ type Options struct {
 }
 
 // slot is one stable handle's mutable state. slots is append-only so handles
-// are never reused; active and key are guarded by Pool.mu, while failures and
-// cooldownUntil are accessed atomically.
+// are never reused; active, key, and version are guarded by Pool.mu, while
+// failures and cooldownUntil are accessed atomically.
 type slot struct {
 	id            int64
 	key           string
 	active        bool
 	failures      atomic.Uint32
 	cooldownUntil atomic.Int64
+	version       uint64
 }
 
 // Pool is a round-robin pool of API keys with per-key cooldowns and
 // consecutive-failure tracking. Membership can be reconciled live with Sync
-// while handles remain stable.
+// while handles remain stable. State transitions are serialized and
+// version-gated so late in-flight reports cannot overwrite newer state.
 type Pool struct {
 	mu            sync.RWMutex
 	slots         []*slot // index = stable handle, append-only
@@ -182,7 +184,9 @@ func (p *Pool) Sync(keys []Key) {
 
 // ResetState clears the failure count and cooldown of the active slot whose
 // record ID matches id, keeping its handle, membership, and key unchanged. It
-// never invokes OnChange. Zero, unknown, and removed IDs are no-ops.
+// bumps the slot's state version so leases acquired before the reset cannot
+// reapply stale state, and it never invokes OnChange. Zero, unknown, and
+// removed IDs are no-ops.
 func (p *Pool) ResetState(id int64) {
 	if id == 0 {
 		return
@@ -196,6 +200,7 @@ func (p *Pool) ResetState(id int64) {
 		}
 		s.failures.Store(0)
 		s.cooldownUntil.Store(0)
+		s.version++
 		return
 	}
 }
@@ -249,11 +254,20 @@ func (p *Pool) Available() int {
 // handle is a stable slot handle. ok is false when the pool has no active keys
 // or every active key is cooling down.
 func (p *Pool) Acquire() (handle int, key string, ok bool) {
+	handle, key, _, ok = p.AcquireLease()
+	return handle, key, ok
+}
+
+// AcquireLease returns the next ready key plus the key's state version. Pass
+// the version to SuccessLease or FailLease so a report that arrives after a
+// newer transition (such as a 429 cooldown recorded while the request was in
+// flight) is ignored.
+func (p *Pool) AcquireLease() (handle int, key string, version uint64, ok bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	n := len(p.active)
 	if n == 0 {
-		return 0, "", false
+		return 0, "", 0, false
 	}
 	start := int((p.next.Add(1) - 1) % uint64(n))
 	now := p.now().UnixNano()
@@ -261,10 +275,10 @@ func (p *Pool) Acquire() (handle int, key string, ok bool) {
 		h := p.active[(start+i)%n]
 		s := p.slots[h]
 		if s.cooldownUntil.Load() <= now {
-			return h, s.key, true
+			return h, s.key, s.version, true
 		}
 	}
-	return 0, "", false
+	return 0, "", 0, false
 }
 
 func (p *Pool) coolSlot(s *slot, d time.Duration) bool {
@@ -283,16 +297,21 @@ func (p *Pool) coolSlot(s *slot, d time.Duration) bool {
 	}
 }
 
-func (p *Pool) cool(handle int, d time.Duration) bool {
+func (p *Pool) coolState(handle int, d time.Duration) bool {
 	if d <= 0 {
 		return false
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if handle < 0 || handle >= len(p.slots) || !p.slots[handle].active {
 		return false
 	}
-	return p.coolSlot(p.slots[handle], d)
+	s := p.slots[handle]
+	if !p.coolSlot(s, d) {
+		return false
+	}
+	s.version++
+	return true
 }
 
 func (p *Pool) notify(handle int) {
@@ -317,7 +336,7 @@ func (p *Pool) notify(handle int) {
 // Cool marks the key at handle unavailable for d without changing its failure
 // count. It never shortens an existing cooldown. Inactive handles are ignored.
 func (p *Pool) Cool(handle int, d time.Duration) {
-	if p.cool(handle, d) {
+	if p.coolState(handle, d) {
 		p.notify(handle)
 	}
 }
@@ -326,55 +345,90 @@ func (p *Pool) Cool(handle int, d time.Duration) {
 // is left untouched (mirrors mysearch's report('exhausted')). Inactive handles
 // are ignored.
 func (p *Pool) Exhaust(handle int, d time.Duration) {
-	if p.cool(handle, d) {
+	if p.coolState(handle, d) {
 		p.notify(handle)
 	}
 }
 
 // Fail records one failure outcome for the key at handle. Failures cool the
-// key for 2^fails seconds; after three consecutive failures the key is
-// disabled for the pool's re-enable window and its strike count resets.
-// Inactive handles are ignored.
+// key for 2^fails seconds; after three consecutive failures the key is disabled
+// for the pool's re-enable window and its strike count resets. Inactive handles
+// are ignored.
 func (p *Pool) Fail(handle int) {
-	if !p.fail(handle) {
-		return
+	if p.fail(handle, nil) {
+		p.notify(handle)
 	}
-	p.notify(handle)
 }
 
-func (p *Pool) fail(handle int) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+// FailLease records a failure only when the key's state version still matches
+// the version returned by AcquireLease. A newer transition wins over a stale
+// in-flight report.
+func (p *Pool) FailLease(handle int, version uint64) {
+	if p.fail(handle, &version) {
+		p.notify(handle)
+	}
+}
+
+func (p *Pool) fail(handle int, version *uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if handle < 0 || handle >= len(p.slots) || !p.slots[handle].active {
 		return false
 	}
 	s := p.slots[handle]
-	fails := s.failures.Add(1)
+	if version != nil && s.version != *version {
+		return false
+	}
+	fails := s.failures.Load() + 1
 	if fails >= maxConsecutiveFailures {
 		s.failures.Store(0)
 		p.coolSlot(s, p.reenableAfter)
-		return true
+	} else {
+		s.failures.Store(fails)
+		cooldown := min(time.Duration(1<<fails)*time.Second, maxFailureCooldown)
+		p.coolSlot(s, cooldown)
 	}
-	cooldown := min(time.Duration(1<<fails)*time.Second, maxFailureCooldown)
-	p.coolSlot(s, cooldown)
+	s.version++
 	return true
 }
 
 // Success clears any cooldown and failure count on the key at handle. Inactive
 // handles are ignored.
 func (p *Pool) Success(handle int) {
-	p.mu.RLock()
-	if handle < 0 || handle >= len(p.slots) || !p.slots[handle].active {
-		p.mu.RUnlock()
-		return
-	}
-	s := p.slots[handle]
-	prevFails := s.failures.Swap(0)
-	prevCooldown := s.cooldownUntil.Swap(0)
-	p.mu.RUnlock()
-	if prevFails != 0 || prevCooldown != 0 {
+	if p.success(handle, nil) {
 		p.notify(handle)
 	}
+}
+
+// SuccessLease clears failure and cooldown state only when the key's state
+// version still matches the version returned by AcquireLease. A late success
+// therefore cannot erase a cooldown or strikes recorded while the request was
+// in flight.
+func (p *Pool) SuccessLease(handle int, version uint64) {
+	if p.success(handle, &version) {
+		p.notify(handle)
+	}
+}
+
+func (p *Pool) success(handle int, version *uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if handle < 0 || handle >= len(p.slots) || !p.slots[handle].active {
+		return false
+	}
+	s := p.slots[handle]
+	if version != nil && s.version != *version {
+		return false
+	}
+	prevFails := s.failures.Load()
+	prevCooldown := s.cooldownUntil.Load()
+	if prevFails == 0 && prevCooldown == 0 {
+		return false
+	}
+	s.failures.Store(0)
+	s.cooldownUntil.Store(0)
+	s.version++
+	return true
 }
 
 // Failures reports the current consecutive failure count for the key at

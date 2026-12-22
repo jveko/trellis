@@ -529,7 +529,7 @@ func TestSearchCountryNormalization(t *testing.T) {
 func TestSearchErrors(t *testing.T) {
 	t.Parallel()
 
-	t.Run("402 is terminal with team cooldown and does not penalize keys", func(t *testing.T) {
+	t.Run("402 cools the key and rotates without team cooldown", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu       sync.Mutex
@@ -539,10 +539,16 @@ func TestSearchErrors(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
 			requests++
+			n := requests
 			keys = append(keys, r.Header.Get("x-api-key"))
 			mu.Unlock()
-			w.WriteHeader(http.StatusPaymentRequired)
-			_, _ = io.WriteString(w, "no credits")
+			if n == 1 {
+				w.WriteHeader(http.StatusPaymentRequired)
+				_, _ = io.WriteString(w, "no credits")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"title":"T","url":"https://t.test","snippet":"ok"}]}`)
 		}))
 		defer srv.Close()
 
@@ -551,42 +557,25 @@ func TestSearchErrors(t *testing.T) {
 			BaseURL: srv.URL,
 			Client:  srv.Client(),
 		})
-		_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("Search() error = %v, want *provider.HTTPError", err)
+		out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+		if err != nil {
+			t.Fatalf("first Search() error = %v, want rotation past 402", err)
 		}
-		if httpErr.Provider != "epochal" || httpErr.Status != http.StatusPaymentRequired ||
-			httpErr.Body != "no credits" || httpErr.Retryable || httpErr.RetryAfter != 0 {
-			t.Fatalf("HTTPError = %+v, want non-retryable terminal epochal 402", *httpErr)
+		if len(out.Results) != 1 || out.Results[0].URL != "https://t.test" {
+			t.Fatalf("Results = %+v, want one result", out.Results)
 		}
-		if !errors.Is(err, provider.ErrQuotaExhausted) {
-			t.Fatalf("errors.Is(err, ErrQuotaExhausted) = false for %v", err)
-		}
-		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeQuotaExceeded || info.Retryable {
-			t.Fatalf("classified error = %+v, want non-retryable quota_exceeded", info)
-		}
-		if got := p.AvailableKeys(); got != 2 {
-			t.Fatalf("AvailableKeys() = %d, want 2 (terminal 402 must not penalize or cool keys)", got)
+		if got := p.AvailableKeys(); got != 1 {
+			t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
 		}
 
-		_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") ||
-			httpErr.RetryAfter <= 0 || httpErr.RetryAfter > 5*time.Minute {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown within 5m", *httpErr)
-		}
-		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
-			t.Fatalf("follow-up classified error = %+v, want rate_limited", info)
+		if _, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"}); err != nil {
+			t.Fatalf("follow-up Search() error = %v, want no team cooldown", err)
 		}
 		mu.Lock()
 		gotRequests, gotKeys := requests, append([]string(nil), keys...)
 		mu.Unlock()
-		if gotRequests != 1 || !reflect.DeepEqual(gotKeys, []string{"epochal-first"}) {
-			t.Fatalf("requests = %d keys = %v, want single request with first key", gotRequests, gotKeys)
+		if want := []string{"epochal-first", "epochal-second", "epochal-second"}; gotRequests != 3 || !reflect.DeepEqual(gotKeys, want) {
+			t.Fatalf("requests = %d keys = %v, want 3 requests with %v", gotRequests, gotKeys, want)
 		}
 	})
 
@@ -793,11 +782,11 @@ func TestSearchErrors(t *testing.T) {
 				mu.Lock()
 				gotRequests := requests
 				mu.Unlock()
-				if gotRequests != 1 {
-					t.Fatalf("requests = %d, want 1 (team cooldown must stop rotation)", gotRequests)
+				if gotRequests != 2 {
+					t.Fatalf("requests = %d, want 2 (both keys attempted and cooled)", gotRequests)
 				}
-				if got := p.AvailableKeys(); got != 1 {
-					t.Fatalf("AvailableKeys() = %d, want 1 while first key cooling down", got)
+				if got := p.AvailableKeys(); got != 0 {
+					t.Fatalf("AvailableKeys() = %d, want 0 while both keys are cooling", got)
 				}
 			})
 		}
@@ -1615,58 +1604,100 @@ func TestExtractStaleSourceWarning(t *testing.T) {
 	}
 }
 
-func TestExtractTerminalStatusesNoKeyRotation(t *testing.T) {
+func TestExtract402CoolsKeyWithoutTeamCooldown(t *testing.T) {
 	t.Parallel()
-	for _, status := range []int{http.StatusPaymentRequired, http.StatusForbidden} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			t.Parallel()
-			var (
-				mu       sync.Mutex
-				requests int
-				keys     []string
-			)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				requests++
-				keys = append(keys, r.Header.Get("x-api-key"))
-				mu.Unlock()
-				w.WriteHeader(status)
-				_, _ = io.WriteString(w, "terminal")
-			}))
-			defer srv.Close()
+	var (
+		mu       sync.Mutex
+		requests int
+		keys     []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		keys = append(keys, r.Header.Get("x-api-key"))
+		mu.Unlock()
+		if requests == 1 {
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = io.WriteString(w, "no credits")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"success","final_url":"https://example.com/page","content":"ok"}`)
+	}))
+	defer srv.Close()
 
-			p := epochal.New(epochal.Config{
-				APIKeys: []string{"epochal-first", "epochal-second"},
-				BaseURL: srv.URL,
-				Client:  srv.Client(),
-			})
-			_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
-			var httpErr *provider.HTTPError
-			if !errors.As(err, &httpErr) {
-				t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
-			}
-			if httpErr.Provider != "epochal" || httpErr.Status != status || httpErr.Retryable {
-				t.Fatalf("HTTPError = %+v, want non-retryable terminal epochal %d", *httpErr, status)
-			}
-			if got := p.AvailableKeys(); got != 2 {
-				t.Fatalf("AvailableKeys() = %d, want 2 (terminal status must not penalize keys)", got)
-			}
+	p := epochal.New(epochal.Config{
+		APIKeys: []string{"epochal-first", "epochal-second"},
+		BaseURL: srv.URL,
+		Client:  srv.Client(),
+	})
+	res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+	if err != nil {
+		t.Fatalf("first Extract() error = %v, want rotation past 402", err)
+	}
+	if res.Content != "ok" {
+		t.Fatalf("Content = %q, want ok", res.Content)
+	}
+	if got := p.AvailableKeys(); got != 1 {
+		t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
+	}
+	if _, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100}); err != nil {
+		t.Fatalf("follow-up Extract() error = %v, want no team cooldown", err)
+	}
+	mu.Lock()
+	gotRequests, gotKeys := requests, append([]string(nil), keys...)
+	mu.Unlock()
+	if want := []string{"epochal-first", "epochal-second", "epochal-second"}; gotRequests != 3 || !reflect.DeepEqual(gotKeys, want) {
+		t.Fatalf("requests = %d keys = %v, want 3 requests with %v", gotRequests, gotKeys, want)
+	}
+}
 
-			_, err = p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
-			if !errors.As(err, &httpErr) {
-				t.Fatalf("follow-up Extract() error = %v, want *provider.HTTPError", err)
-			}
-			if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-				!strings.Contains(httpErr.Body, "provider team cooldown active") {
-				t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown", *httpErr)
-			}
-			mu.Lock()
-			gotRequests, gotKeys := requests, append([]string(nil), keys...)
-			mu.Unlock()
-			if gotRequests != 1 || !reflect.DeepEqual(gotKeys, []string{"epochal-first"}) {
-				t.Fatalf("requests = %d keys = %v, want single request with first key", gotRequests, gotKeys)
-			}
-		})
+func TestExtract403TerminalWithTeamCooldown(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		requests int
+		keys     []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		keys = append(keys, r.Header.Get("x-api-key"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, "terminal")
+	}))
+	defer srv.Close()
+
+	p := epochal.New(epochal.Config{
+		APIKeys: []string{"epochal-first", "epochal-second"},
+		BaseURL: srv.URL,
+		Client:  srv.Client(),
+	})
+	_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+	var httpErr *provider.HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+	}
+	if httpErr.Provider != "epochal" || httpErr.Status != http.StatusForbidden || httpErr.Retryable {
+		t.Fatalf("HTTPError = %+v, want non-retryable terminal epochal 403", *httpErr)
+	}
+	if got := p.AvailableKeys(); got != 2 {
+		t.Fatalf("AvailableKeys() = %d, want 2 (terminal 403 must not penalize keys)", got)
+	}
+	_, err = p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page", MaxChars: 100})
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("follow-up Extract() error = %v, want *provider.HTTPError", err)
+	}
+	if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
+		!strings.Contains(httpErr.Body, "provider team cooldown active") {
+		t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown", *httpErr)
+	}
+	mu.Lock()
+	gotRequests, gotKeys := requests, append([]string(nil), keys...)
+	mu.Unlock()
+	if gotRequests != 1 || !reflect.DeepEqual(gotKeys, []string{"epochal-first"}) {
+		t.Fatalf("requests = %d keys = %v, want single request with first key", gotRequests, gotKeys)
 	}
 }
 

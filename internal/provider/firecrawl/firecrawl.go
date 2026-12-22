@@ -96,10 +96,13 @@ type scrapeOptions struct {
 	Proxy           string   `json:"proxy"`
 }
 
+// firecrawlKeyQuota treats a 402 payment-required response as key-scoped
+// credit exhaustion so the pool can rotate to another key.
+func firecrawlKeyQuota(status int, _ []byte) bool {
+	return status == http.StatusPaymentRequired
+}
+
 func firecrawlTerminalRateLimit(status int, body []byte) bool {
-	if status == http.StatusPaymentRequired {
-		return true
-	}
 	if status != http.StatusTooManyRequests {
 		return false
 	}
@@ -199,10 +202,10 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:            p.logger,
-		TeamCooldown:      true,
 		MaxAttempts:       3,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		KeyQuota:          firecrawlKeyQuota,
 		DefaultCooldown:   2 * time.Second,
 		RateLimitTerminal: firecrawlTerminalRateLimit,
 		ResponseError: func() *provider.HTTPError {
@@ -443,11 +446,11 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:            p.logger,
-		TeamCooldown:      true,
 		MaxAttempts:       2,
 		StopOnTimeout:     true,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		KeyQuota:          firecrawlKeyQuota,
 		DefaultCooldown:   2 * time.Second,
 		RateLimitTerminal: firecrawlTerminalRateLimit,
 		ResponseError: func() *provider.HTTPError {
@@ -589,10 +592,10 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:            p.logger,
-		TeamCooldown:      true,
 		MaxAttempts:       3,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		KeyQuota:          firecrawlKeyQuota,
 		DefaultCooldown:   2 * time.Second,
 		RateLimitTerminal: firecrawlTerminalRateLimit,
 		ResponseError: func() *provider.HTTPError {

@@ -1070,7 +1070,7 @@ func TestSearchErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("402 triggers team cooldown without trying all keys", func(t *testing.T) {
+	t.Run("402 cools the key and rotates without team cooldown", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu   sync.Mutex
@@ -1111,11 +1111,11 @@ func TestSearchErrors(t *testing.T) {
 		mu.Lock()
 		gotKeys := append([]string(nil), keys...)
 		mu.Unlock()
-		if want := []string{"you-first"}; !reflect.DeepEqual(gotKeys, want) {
-			t.Fatalf("X-API-Key sequence = %v, want %v (team cooldown must stop key rotation)", gotKeys, want)
+		if want := []string{"you-first", "you-second"}; !reflect.DeepEqual(gotKeys, want) {
+			t.Fatalf("X-API-Key sequence = %v, want %v (both keys attempted and cooled)", gotKeys, want)
 		}
-		if got := p.AvailableKeys(); got != 1 {
-			t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
+		if got := p.AvailableKeys(); got != 0 {
+			t.Fatalf("AvailableKeys() = %d, want 0 (both keys cooling)", got)
 		}
 
 		_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
@@ -1123,8 +1123,9 @@ func TestSearchErrors(t *testing.T) {
 			t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
 		}
 		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") || httpErr.RetryAfter <= 0 {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter", *httpErr)
+			!strings.Contains(httpErr.Body, "all API keys are cooling down") ||
+			strings.Contains(httpErr.Body, "team cooldown") || httpErr.RetryAfter <= 0 {
+			t.Fatalf("follow-up HTTPError = %+v, want 429 all keys cooling without team cooldown", *httpErr)
 		}
 		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
 			t.Fatalf("follow-up classified error = %+v, want rate_limited", info)
@@ -1132,7 +1133,7 @@ func TestSearchErrors(t *testing.T) {
 		mu.Lock()
 		gotKeys = append([]string(nil), keys...)
 		mu.Unlock()
-		if len(gotKeys) != 1 {
+		if len(gotKeys) != 2 {
 			t.Fatalf("follow-up X-API-Key sequence = %v, want no additional upstream request", gotKeys)
 		}
 	})
@@ -1225,7 +1226,7 @@ func TestSearchErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("429 triggers team cooldown without rotating keys", func(t *testing.T) {
+	t.Run("429 cools key and rotates without team cooldown", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu    sync.Mutex
@@ -1254,50 +1255,25 @@ func TestSearchErrors(t *testing.T) {
 			BaseURL: srv.URL,
 			Client:  srv.Client(),
 		})
-		_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("Search() error = %v, want *provider.HTTPError", err)
+		if _, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"}); err != nil {
+			t.Fatalf("first Search() error = %v, want rotation past 429", err)
 		}
-		if httpErr.Provider != "you" || httpErr.Status != http.StatusTooManyRequests ||
-			!httpErr.Retryable || httpErr.RetryAfter != 120*time.Second {
-			t.Fatalf("HTTPError = %+v, want retryable you 429 with RetryAfter 120s", *httpErr)
+		if got := p.AvailableKeys(); got != 1 {
+			t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
 		}
-		if !errors.Is(err, provider.ErrRateLimited) {
-			t.Fatalf("errors.Is(err, ErrRateLimited) = false for %v", err)
-		}
-		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
-			t.Fatalf("classified error = %+v, want rate_limited", info)
+		if _, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"}); err != nil {
+			t.Fatalf("follow-up Search() error = %v, want no team cooldown", err)
 		}
 		mu.Lock()
 		gotKeys := append([]string(nil), keys...)
 		gotCalls := calls
 		mu.Unlock()
-		if gotCalls != 1 || !reflect.DeepEqual(gotKeys, []string{"you-first"}) {
-			t.Fatalf("calls = %d keys = %v, want one request with you-first", gotCalls, gotKeys)
-		}
-		if got := p.AvailableKeys(); got != 1 {
-			t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
-		}
-
-		_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") ||
-			httpErr.RetryAfter <= 0 || httpErr.RetryAfter > 120*time.Second {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter in (0, 120s]", *httpErr)
-		}
-		mu.Lock()
-		gotCalls = calls
-		mu.Unlock()
-		if gotCalls != 1 {
-			t.Fatalf("HTTP calls after follow-up = %d, want 1", gotCalls)
+		if gotCalls != 3 || !reflect.DeepEqual(gotKeys, []string{"you-first", "you-second", "you-second"}) {
+			t.Fatalf("calls = %d keys = %v, want 3 calls with [you-first you-second you-second]", gotCalls, gotKeys)
 		}
 	})
 
-	t.Run("429 exhausted returns retryable HTTPError and activates team cooldown", func(t *testing.T) {
+	t.Run("429 exhausted cools all keys and returns retryable HTTPError", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu    sync.Mutex
@@ -1332,11 +1308,11 @@ func TestSearchErrors(t *testing.T) {
 		mu.Lock()
 		gotCalls := calls
 		mu.Unlock()
-		if gotCalls != 1 {
-			t.Fatalf("HTTP calls = %d, want 1 (team cooldown must stop key rotation)", gotCalls)
+		if gotCalls != 2 {
+			t.Fatalf("HTTP calls = %d, want 2 (both keys attempted and cooled)", gotCalls)
 		}
-		if got := p.AvailableKeys(); got != 1 {
-			t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
+		if got := p.AvailableKeys(); got != 0 {
+			t.Fatalf("AvailableKeys() = %d, want 0 (both keys cooling)", got)
 		}
 
 		_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
@@ -1344,15 +1320,15 @@ func TestSearchErrors(t *testing.T) {
 			t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
 		}
 		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") ||
-			httpErr.RetryAfter <= 0 || httpErr.RetryAfter > time.Second {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter in (0, 1s]", *httpErr)
+			!strings.Contains(httpErr.Body, "all API keys are cooling down") ||
+			strings.Contains(httpErr.Body, "team cooldown") || httpErr.RetryAfter <= 0 {
+			t.Fatalf("follow-up HTTPError = %+v, want 429 all keys cooling without team cooldown", *httpErr)
 		}
 		mu.Lock()
 		gotCalls = calls
 		mu.Unlock()
-		if gotCalls != 1 {
-			t.Fatalf("HTTP calls after follow-up = %d, want 1", gotCalls)
+		if gotCalls != 2 {
+			t.Fatalf("HTTP calls after follow-up = %d, want 2", gotCalls)
 		}
 	})
 }
@@ -1450,7 +1426,7 @@ func TestSearchRateLimitCooldownAndTerminal(t *testing.T) {
 		}
 	})
 
-	t.Run("X-RateLimit-Reset epoch returns typed 429 without waiting", func(t *testing.T) {
+	t.Run("X-RateLimit-Reset epoch waits and retries when budget allows", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu       sync.Mutex
@@ -1479,43 +1455,17 @@ func TestSearchRateLimitCooldownAndTerminal(t *testing.T) {
 			BaseURL: srv.URL,
 			Client:  srv.Client(),
 		})
-		_, err := p.Search(ctx, provider.SearchQuery{Query: "q"})
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("Search() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Provider != "you" || httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable {
-			t.Fatalf("HTTPError = %+v, want retryable you 429", *httpErr)
-		}
-		if httpErr.RetryAfter <= 0 || httpErr.RetryAfter > 2*time.Second {
-			t.Fatalf("HTTPError.RetryAfter = %v, want in (0, 2s]", httpErr.RetryAfter)
-		}
-		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
-			t.Fatalf("classified error = %+v, want rate_limited", info)
+		if _, err := p.Search(ctx, provider.SearchQuery{Query: "q"}); err != nil {
+			t.Fatalf("Search() error = %v, want success after cooldown retry", err)
 		}
 		mu.Lock()
 		gotRequests := requests
 		mu.Unlock()
-		if gotRequests != 1 {
-			t.Fatalf("server requests = %d, want 1 (team cooldown must not sleep and retry)", gotRequests)
+		if gotRequests != 2 {
+			t.Fatalf("server requests = %d, want 2 (429 then retry after reset)", gotRequests)
 		}
-		if got := p.AvailableKeys(); got != 0 {
-			t.Fatalf("AvailableKeys() = %d, want 0 while key is cooling", got)
-		}
-
-		_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") || httpErr.RetryAfter <= 0 {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter", *httpErr)
-		}
-		mu.Lock()
-		gotRequests = requests
-		mu.Unlock()
-		if gotRequests != 1 {
-			t.Fatalf("server requests after follow-up = %d, want 1", gotRequests)
+		if got := p.AvailableKeys(); got != 1 {
+			t.Fatalf("AvailableKeys() = %d, want 1 after successful retry", got)
 		}
 	})
 
@@ -1943,7 +1893,7 @@ func TestExtractErrorsAndFailover(t *testing.T) {
 	t.Parallel()
 	const rawURL = "https://example.com/page"
 
-	t.Run("402 triggers team cooldown without rotating keys", func(t *testing.T) {
+	t.Run("402 cools the key and rotates on extract", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu   sync.Mutex
@@ -1971,44 +1921,24 @@ func TestExtractErrorsAndFailover(t *testing.T) {
 			BaseURL: srv.URL,
 			Client:  srv.Client(),
 		})
-		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: rawURL})
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+		res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: rawURL})
+		if err != nil {
+			t.Fatalf("first Extract() error = %v, want rotation past 402", err)
 		}
-		if httpErr.Provider != "you" || httpErr.Status != http.StatusPaymentRequired ||
-			!httpErr.Retryable || httpErr.RetryAfter != 60*time.Second {
-			t.Fatalf("HTTPError = %+v, want retryable you 402 with 60s cooldown", *httpErr)
-		}
-		if !errors.Is(err, provider.ErrQuotaExhausted) {
-			t.Fatalf("errors.Is(err, ErrQuotaExhausted) = false for %v", err)
-		}
-		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeQuotaExceeded {
-			t.Fatalf("classified error = %+v, want quota_exceeded", info)
-		}
-		mu.Lock()
-		gotKeys := append([]string(nil), keys...)
-		mu.Unlock()
-		if want := []string{"you-first"}; !reflect.DeepEqual(gotKeys, want) {
-			t.Fatalf("X-API-Key sequence = %v, want %v (team cooldown must stop key rotation)", gotKeys, want)
+		if res.Content != "hello" {
+			t.Fatalf("Content = %q, want hello", res.Content)
 		}
 		if got := p.AvailableKeys(); got != 1 {
 			t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
 		}
-
-		_, err = p.Extract(context.Background(), provider.ExtractQuery{URL: rawURL})
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("follow-up Extract() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") || httpErr.RetryAfter <= 0 {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter", *httpErr)
+		if _, err := p.Extract(context.Background(), provider.ExtractQuery{URL: rawURL}); err != nil {
+			t.Fatalf("follow-up Extract() error = %v, want no team cooldown", err)
 		}
 		mu.Lock()
-		gotKeys = append([]string(nil), keys...)
+		gotKeys := append([]string(nil), keys...)
 		mu.Unlock()
-		if len(gotKeys) != 1 {
-			t.Fatalf("follow-up X-API-Key sequence = %v, want no additional upstream request", gotKeys)
+		if want := []string{"you-first", "you-second", "you-second"}; !reflect.DeepEqual(gotKeys, want) {
+			t.Fatalf("X-API-Key sequence = %v, want %v", gotKeys, want)
 		}
 	})
 

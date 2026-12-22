@@ -55,7 +55,7 @@ mise run pgo:build     # production build; Go applies cmd/trellis/default.pgo au
 | Research | Web search with 4 scrape workers, 60s outer budget, 2s reserve, skip scrape under 5s remaining; signed cursors + cached page slicing |
 | Auth | Disabled default is a nil-store pass-through; enabled path uses amortized in-memory token cache, single mutex for atomic RPM/daily windows |
 | Telemetry | Lock-light buffered channel enqueue; one background worker batching inserts every 250ms; cost parsing only on provider attribution labels |
-| State | Keypool membership/rotation guarded by an RWMutex with per-slot atomic cooldowns/failure counters and callbacks outside the lock; health tracker and circuit breaker use tiny mutex critical sections; SQLite write-through only on key state transitions; periodic snapshot flush every 10s |
+| State | Keypool membership/rotation guarded by an RWMutex with per-slot atomic cooldowns/failure counters, version-gated state transitions, and callbacks outside the lock; health tracker and circuit breaker use tiny mutex critical sections; SQLite write-through only on key state transitions; periodic snapshot flush every 10s |
 | Persistence | Pure-Go SQLite (WAL, one connection), env-key seed + state load at startup, migrations on open, `0600` database file |
 | MCP | Stateless Streamable HTTP with `JSONResponse: true` (no sessions, no SSE) plus stdio over the same server; enum schemas built once at startup; untrusted framing is string concatenation around rendered content |
 | Compile | `-trimpath`, `-ldflags="-s -w"`, `CGO_ENABLED=0`, PGO with `default.pgo` |

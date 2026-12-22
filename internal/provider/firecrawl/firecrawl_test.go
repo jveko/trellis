@@ -1225,7 +1225,7 @@ func TestExtractEmptyContentError(t *testing.T) {
 func TestSearch429RetryAfterAndTerminal(t *testing.T) {
 	t.Parallel()
 
-	t.Run("Retry-After returns typed 429 and activates team cooldown", func(t *testing.T) {
+	t.Run("Retry-After 429 cools key and retries after cooldown", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu       sync.Mutex
@@ -1254,45 +1254,17 @@ func TestSearch429RetryAfterAndTerminal(t *testing.T) {
 			BaseURL: srv.URL,
 			Client:  srv.Client(),
 		})
-		_, err := p.Search(ctx, provider.SearchQuery{Query: "q"})
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("Search() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Provider != "firecrawl" || httpErr.Status != http.StatusTooManyRequests ||
-			!httpErr.Retryable || httpErr.RetryAfter != time.Second {
-			t.Fatalf("HTTPError = %+v, want retryable firecrawl 429 with RetryAfter 1s", *httpErr)
-		}
-		if !errors.Is(err, provider.ErrRateLimited) {
-			t.Fatalf("errors.Is(err, ErrRateLimited) = false for %v", err)
-		}
-		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
-			t.Fatalf("classified error = %+v, want rate_limited", info)
+		if _, err := p.Search(ctx, provider.SearchQuery{Query: "q"}); err != nil {
+			t.Fatalf("Search() error = %v, want success after cooldown retry", err)
 		}
 		mu.Lock()
 		gotRequests := requests
 		mu.Unlock()
-		if gotRequests != 1 {
-			t.Fatalf("server requests = %d, want 1 (team cooldown must not retry)", gotRequests)
+		if gotRequests != 2 {
+			t.Fatalf("server requests = %d, want 2 (429 then retry after cooldown)", gotRequests)
 		}
-		if got := p.AvailableKeys(); got != 0 {
-			t.Fatalf("AvailableKeys() = %d, want 0 while key is cooling", got)
-		}
-
-		_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") ||
-			httpErr.RetryAfter <= 0 || httpErr.RetryAfter > time.Second {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter in (0, 1s]", *httpErr)
-		}
-		mu.Lock()
-		gotRequests = requests
-		mu.Unlock()
-		if gotRequests != 1 {
-			t.Fatalf("server requests after follow-up = %d, want 1", gotRequests)
+		if got := p.AvailableKeys(); got != 1 {
+			t.Fatalf("AvailableKeys() = %d, want 1 after successful retry", got)
 		}
 	})
 
@@ -1411,7 +1383,7 @@ func TestSearchMultiKeyFailoverOn401And500(t *testing.T) {
 	}
 }
 
-func Test402TerminalNoRetry(t *testing.T) {
+func Test402CoolsKeyAndRotates(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name string
@@ -1461,39 +1433,94 @@ func Test402TerminalNoRetry(t *testing.T) {
 				BaseURL: srv.URL,
 				Client:  srv.Client(),
 			})
-			for attempt := range 2 {
-				err := tc.call(p)
-				var httpErr *provider.HTTPError
-				if !errors.As(err, &httpErr) {
-					t.Fatalf("call %d error = %v, want *provider.HTTPError", attempt, err)
-				}
-				if httpErr.Provider != "firecrawl" || httpErr.Status != http.StatusPaymentRequired ||
-					httpErr.Body != "no credits" || httpErr.Retryable || httpErr.RetryAfter != 0 {
-					t.Fatalf("call %d HTTPError = %+v, want non-retryable firecrawl 402", attempt, *httpErr)
-				}
-				if !errors.Is(err, provider.ErrQuotaExhausted) {
-					t.Fatalf("call %d errors.Is(err, ErrQuotaExhausted) = false for %v", attempt, err)
-				}
-				if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeQuotaExceeded {
-					t.Fatalf("call %d classified error = %+v, want quota_exceeded", attempt, info)
-				}
+			err := tc.call(p)
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("error = %v, want *provider.HTTPError", err)
+			}
+			if httpErr.Provider != "firecrawl" || httpErr.Status != http.StatusPaymentRequired ||
+				httpErr.Body != "no credits" || !httpErr.Retryable || httpErr.RetryAfter != 60*time.Second {
+				t.Fatalf("HTTPError = %+v, want retryable firecrawl 402 with 60s cooldown", *httpErr)
+			}
+			if !errors.Is(err, provider.ErrQuotaExhausted) {
+				t.Fatalf("errors.Is(err, ErrQuotaExhausted) = false for %v", err)
+			}
+			if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeQuotaExceeded {
+				t.Fatalf("classified error = %+v, want quota_exceeded", info)
 			}
 			mu.Lock()
 			gotAuths := append([]string(nil), auths...)
 			mu.Unlock()
-			if len(gotAuths) != 2 {
-				t.Fatalf("request count = %d, want 2 (one per call, no retry or team cooldown)", len(gotAuths))
+			if want := []string{"Bearer fc-first", "Bearer fc-second"}; !reflect.DeepEqual(gotAuths, want) {
+				t.Fatalf("Authorization sequence = %v, want %v (both keys tried and cooled)", gotAuths, want)
 			}
 			if got := pool.Failures(0); got != 0 {
-				t.Fatalf("Failures(0) = %d, want 0 for terminal 402", got)
+				t.Fatalf("Failures(0) = %d, want 0 (quota exhaustion is not a strike)", got)
 			}
 			if got := pool.Failures(1); got != 0 {
-				t.Fatalf("Failures(1) = %d, want 0 for terminal 402", got)
+				t.Fatalf("Failures(1) = %d, want 0 (quota exhaustion is not a strike)", got)
 			}
-			if got := p.AvailableKeys(); got != 2 {
-				t.Fatalf("AvailableKeys() = %d, want 2 for terminal 402", got)
+			if got := p.AvailableKeys(); got != 0 {
+				t.Fatalf("AvailableKeys() = %d, want 0 (both keys cooling)", got)
+			}
+
+			err = tc.call(p)
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("follow-up error = %v, want *provider.HTTPError", err)
+			}
+			if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
+				!strings.Contains(httpErr.Body, "all API keys are cooling down") ||
+				strings.Contains(httpErr.Body, "team cooldown") {
+				t.Fatalf("follow-up HTTPError = %+v, want 429 all keys cooling without team cooldown", *httpErr)
+			}
+			mu.Lock()
+			gotAuths = append([]string(nil), auths...)
+			mu.Unlock()
+			if len(gotAuths) != 2 {
+				t.Fatalf("follow-up Authorization sequence = %v, want no additional upstream request", gotAuths)
 			}
 		})
+	}
+}
+
+func TestSearch402RotatesToHealthyKey(t *testing.T) {
+	t.Parallel()
+	var (
+		mu    sync.Mutex
+		auths []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		n := len(auths)
+		mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = io.WriteString(w, "no credits")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"success":true,"data":{"web":[{"title":"T","url":"https://t.test","description":"d"}]}}`)
+	}))
+	defer srv.Close()
+
+	pool := keypool.New([]string{"fc-first", "fc-second"})
+	p := firecrawl.New(firecrawl.Config{Keys: pool, BaseURL: srv.URL, Client: srv.Client()})
+	out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+	if err != nil {
+		t.Fatalf("Search() error = %v, want rotation past 402", err)
+	}
+	if len(out.Results) != 1 || out.Results[0].URL != "https://t.test" {
+		t.Fatalf("Results = %+v, want one result", out.Results)
+	}
+	mu.Lock()
+	gotAuths := append([]string(nil), auths...)
+	mu.Unlock()
+	if want := []string{"Bearer fc-first", "Bearer fc-second"}; !reflect.DeepEqual(gotAuths, want) {
+		t.Fatalf("Authorization sequence = %v, want %v", gotAuths, want)
+	}
+	if got := p.AvailableKeys(); got != 1 {
+		t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
 	}
 }
 
@@ -1851,14 +1878,15 @@ func TestHTTP200InsufficientCreditsMapsTo402(t *testing.T) {
 	if !errors.As(err, &httpErr) {
 		t.Fatalf("error = %v, want *provider.HTTPError", err)
 	}
-	if httpErr.Status != http.StatusPaymentRequired || httpErr.Retryable || httpErr.Body != "insufficient_credits" {
-		t.Fatalf("HTTPError = %+v, want non-retryable 402 with body", *httpErr)
+	if httpErr.Status != http.StatusPaymentRequired || !httpErr.Retryable ||
+		httpErr.RetryAfter != 60*time.Second || httpErr.Body != "insufficient_credits" {
+		t.Fatalf("HTTPError = %+v, want retryable 402 with 60s cooldown and body", *httpErr)
 	}
-	if calls != 1 {
-		t.Fatalf("requests = %d, want 1 (402 envelope failure is terminal)", calls)
+	if calls != 2 {
+		t.Fatalf("requests = %d, want 2 (both keys rotated on envelope 402)", calls)
 	}
-	if got := p.AvailableKeys(); got != 2 {
-		t.Fatalf("AvailableKeys() = %d, want 2 (402 must not penalize keys)", got)
+	if got := p.AvailableKeys(); got != 0 {
+		t.Fatalf("AvailableKeys() = %d, want 0 (both keys cooling)", got)
 	}
 }
 

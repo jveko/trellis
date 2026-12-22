@@ -34,6 +34,7 @@ const (
 	maxSnippetRunes     = 300
 
 	defaultCooldown  = 10 * time.Second
+	keyQuotaCooldown = 60 * time.Second
 	terminalCooldown = 5 * time.Minute
 )
 
@@ -158,11 +159,10 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	var resp searchResponse
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:            p.logger,
-		TeamCooldown:      true,
 		MaxAttempts:       searchMaxAttempts,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
-		RateLimitTerminal: epochalTerminal,
+		KeyQuota:          epochalKeyQuota,
 		TerminalCooldown:  epochalTerminalCooldown,
 		DefaultCooldown:   defaultCooldown,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
@@ -560,13 +560,17 @@ func epochalDomainStrings(entries []epochalDomain) []string {
 	return out
 }
 
-func epochalTerminal(status int, _ []byte) bool {
+// epochalKeyQuota treats a 402 payment-required response as key-scoped credit
+// exhaustion so other keys in the pool can serve the request.
+func epochalKeyQuota(status int, _ []byte) bool {
 	return status == http.StatusPaymentRequired
 }
 
 func epochalTerminalCooldown(status int, _ []byte) (team, key time.Duration) {
 	switch status {
-	case http.StatusPaymentRequired, http.StatusForbidden:
+	case http.StatusPaymentRequired:
+		return 0, keyQuotaCooldown
+	case http.StatusForbidden:
 		return terminalCooldown, 0
 	default:
 		return 0, 0
@@ -623,12 +627,11 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	var activeKey string
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:            p.logger,
-		TeamCooldown:      true,
 		MaxAttempts:       extractMaxAttempts,
 		StopOnTimeout:     true,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
-		RateLimitTerminal: epochalTerminal,
+		KeyQuota:          epochalKeyQuota,
 		TerminalCooldown:  epochalTerminalCooldown,
 		DefaultCooldown:   defaultCooldown,
 		ResponseError: func() *provider.HTTPError {

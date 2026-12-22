@@ -588,7 +588,8 @@ func TestPacingConcurrencyAndRateLimits(t *testing.T) {
 	const name = "pacing-test-provider"
 	provider.ResetProviderPacingForTest()
 	defer provider.ResetProviderPacingForTest()
-	provider.SetProviderPacingForTest(name, 1000, 100, 2)
+	// A 2-key pool scales the per-key concurrency cap of 1 to 2.
+	provider.SetProviderPacingForTest(name, 1000, 100, 1)
 
 	var active, peak atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -625,7 +626,7 @@ func TestPacingConcurrencyAndRateLimits(t *testing.T) {
 		}
 	}
 	if got := peak.Load(); got > 2 {
-		t.Fatalf("peak concurrent requests = %d, want <= 2", got)
+		t.Fatalf("peak concurrent requests = %d, want <= 2 (per-key cap 1 x 2 keys)", got)
 	}
 }
 

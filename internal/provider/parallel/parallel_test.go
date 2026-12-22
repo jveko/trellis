@@ -12,7 +12,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/jveko/trellis/internal/keypool"
 	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/provider/parallel"
 )
@@ -912,7 +914,7 @@ func TestSearchKeyFailoverOn401(t *testing.T) {
 
 func TestSearchErrorStatuses(t *testing.T) {
 	t.Parallel()
-	t.Run("402 is terminal without exhausting keys", func(t *testing.T) {
+	t.Run("402 cools keys and rotates without strikes", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu      sync.Mutex
@@ -928,8 +930,9 @@ func TestSearchErrorStatuses(t *testing.T) {
 			_, _ = io.WriteString(w, "no credits for "+r.Header.Get("x-api-key"))
 		}))
 		defer srv.Close()
+		pool := keypool.New([]string{"par-key-1", "par-key-2"})
 		p := parallel.New(parallel.Config{
-			APIKeys: []string{"par-key-1", "par-key-2"},
+			Keys:    pool,
 			BaseURL: srv.URL,
 			Client:  srv.Client(),
 		})
@@ -941,24 +944,76 @@ func TestSearchErrorStatuses(t *testing.T) {
 		if !errors.As(err, &httpErr) {
 			t.Fatalf("error = %v, want *provider.HTTPError", err)
 		}
-		if httpErr.Provider != "parallel" || httpErr.Status != http.StatusPaymentRequired || httpErr.Retryable {
-			t.Fatalf("HTTPError = %+v, want non-retryable parallel 402", *httpErr)
+		if httpErr.Provider != "parallel" || httpErr.Status != http.StatusPaymentRequired ||
+			!httpErr.Retryable || httpErr.RetryAfter != 60*time.Second {
+			t.Fatalf("HTTPError = %+v, want retryable parallel 402 with 60s cooldown", *httpErr)
 		}
 		if !errors.Is(err, provider.ErrQuotaExhausted) {
 			t.Fatalf("errors.Is(err, ErrQuotaExhausted) = false for %v", err)
 		}
+		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeQuotaExceeded {
+			t.Fatalf("classified error = %+v, want quota_exceeded", info)
+		}
 		mu.Lock()
 		secret := lastKey
-		gotCount := len(auths)
+		gotAuths := append([]string(nil), auths...)
 		mu.Unlock()
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("error leaked API key: %v", err)
 		}
-		if gotCount != 1 {
-			t.Fatalf("requests = %d, want 1 terminal request on 402", gotCount)
+		if want := []string{"par-key-1", "par-key-2"}; !reflect.DeepEqual(gotAuths, want) {
+			t.Fatalf("x-api-key sequence = %v, want %v", gotAuths, want)
 		}
-		if got := p.AvailableKeys(); got != 2 {
-			t.Fatalf("AvailableKeys() = %d, want 2 (402 must not penalize keys)", got)
+		if got := p.AvailableKeys(); got != 0 {
+			t.Fatalf("AvailableKeys() = %d, want 0 (both keys cooling)", got)
+		}
+		for i := range 2 {
+			if got := pool.Failures(i); got != 0 {
+				t.Fatalf("Failures(%d) = %d, want 0 (quota exhaustion is not a strike)", i, got)
+			}
+		}
+	})
+
+	t.Run("402 on first key rotates to healthy second key", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu    sync.Mutex
+			auths []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			auths = append(auths, r.Header.Get("x-api-key"))
+			n := len(auths)
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(http.StatusPaymentRequired)
+				_, _ = io.WriteString(w, "no credits")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"url":"https://ok.test","title":"OK","excerpts":["ok"]}]}`)
+		}))
+		defer srv.Close()
+		p := parallel.New(parallel.Config{
+			APIKeys: []string{"par-key-1", "par-key-2"},
+			BaseURL: srv.URL,
+			Client:  srv.Client(),
+		})
+		out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+		if err != nil {
+			t.Fatalf("Search() error = %v, want rotation past 402", err)
+		}
+		if len(out.Results) != 1 || out.Results[0].URL != "https://ok.test" {
+			t.Fatalf("Results = %+v, want one result", out.Results)
+		}
+		mu.Lock()
+		gotAuths := append([]string(nil), auths...)
+		mu.Unlock()
+		if want := []string{"par-key-1", "par-key-2"}; !reflect.DeepEqual(gotAuths, want) {
+			t.Fatalf("x-api-key sequence = %v, want %v", gotAuths, want)
+		}
+		if got := p.AvailableKeys(); got != 1 {
+			t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
 		}
 	})
 
@@ -1070,18 +1125,26 @@ func TestForbiddenTerminalNoKeyRotation(t *testing.T) {
 	}
 }
 
-func TestExtract402TerminalNoKeyRotation(t *testing.T) {
+func TestExtract402CoolsKeyAndRotates(t *testing.T) {
 	t.Parallel()
 	var (
 		mu       sync.Mutex
+		keys     []string
 		requests int
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		requests++
+		n := requests
+		keys = append(keys, r.Header.Get("x-api-key"))
 		mu.Unlock()
-		w.WriteHeader(http.StatusPaymentRequired)
-		_, _ = io.WriteString(w, "no credits")
+		if n == 1 {
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = io.WriteString(w, "no credits")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"url":"https://example.com/page","title":"T","full_content":"body"}]}`)
 	}))
 	defer srv.Close()
 	p := parallel.New(parallel.Config{
@@ -1089,22 +1152,21 @@ func TestExtract402TerminalNoKeyRotation(t *testing.T) {
 		BaseURL: srv.URL,
 		Client:  srv.Client(),
 	})
-	_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
-	var httpErr *provider.HTTPError
-	if !errors.As(err, &httpErr) {
-		t.Fatalf("error = %v, want *provider.HTTPError", err)
+	res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/page"})
+	if err != nil {
+		t.Fatalf("Extract() error = %v, want rotation past 402", err)
 	}
-	if httpErr.Provider != "parallel" || httpErr.Status != http.StatusPaymentRequired || httpErr.Retryable {
-		t.Fatalf("HTTPError = %+v, want non-retryable parallel 402", *httpErr)
+	if res.Content != "body" {
+		t.Fatalf("Content = %q, want body", res.Content)
 	}
 	mu.Lock()
-	gotRequests := requests
+	gotRequests, gotKeys := requests, append([]string(nil), keys...)
 	mu.Unlock()
-	if gotRequests != 1 {
-		t.Fatalf("requests = %d, want 1 terminal request on 402", gotRequests)
+	if gotRequests != 2 || !reflect.DeepEqual(gotKeys, []string{"par-first", "par-second"}) {
+		t.Fatalf("requests = %d keys = %v, want 2 requests with [par-first par-second]", gotRequests, gotKeys)
 	}
-	if got := p.AvailableKeys(); got != 2 {
-		t.Fatalf("AvailableKeys() = %d, want 2 (402 must not penalize keys)", got)
+	if got := p.AvailableKeys(); got != 1 {
+		t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
 	}
 }
 

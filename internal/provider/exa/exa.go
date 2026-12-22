@@ -180,10 +180,10 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	var resp searchResponse
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:            p.logger,
-		TeamCooldown:      true,
 		MaxAttempts:       searchMaxAttempts,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		AuthFailure:       exaAuthFailure,
 		KeyQuota:          exaKeyQuota,
 		TerminalCooldown:  exaTerminalCooldown,
 		DefaultCooldown:   time.Second,
@@ -291,8 +291,18 @@ func exaSearchType(depth string, freshness, forceFresh bool) string {
 	return searchType
 }
 
-func exaKeyQuota(status int, body []byte) bool {
-	return status == http.StatusPaymentRequired && bytes.Contains(body, []byte("API_KEY_BUDGET_EXCEEDED"))
+// exaKeyQuota reports Exa's 402 payment-required responses as key-scoped
+// credit exhaustion. Exa returns NO_MORE_CREDITS for a depleted account and
+// API_KEY_BUDGET_EXCEEDED for a key budget; both cool only the selected key so
+// the pool rotates to other account keys.
+func exaKeyQuota(status int, _ []byte) bool {
+	return status == http.StatusPaymentRequired
+}
+
+// exaAuthFailure treats an account/team access block as a key fault so the
+// pool rotates to other accounts instead of failing the whole request.
+func exaAuthFailure(status int, body []byte) bool {
+	return status == http.StatusForbidden && bytes.Contains(body, []byte("TEAM_BLOCKED"))
 }
 
 func exaTerminalCooldown(status int, body []byte) (team, key time.Duration) {
@@ -481,11 +491,11 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	var activeKey string
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:            p.logger,
-		TeamCooldown:      true,
 		MaxAttempts:       extractMaxAttempts,
 		StopOnTimeout:     true,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
+		AuthFailure:       exaAuthFailure,
 		KeyQuota:          exaKeyQuota,
 		TerminalCooldown:  exaTerminalCooldown,
 		DefaultCooldown:   time.Second,

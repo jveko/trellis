@@ -174,7 +174,7 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		MaxAttempts:       searchMaxAttempts,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
-		RateLimitTerminal: parallelTerminal,
+		KeyQuota:          parallelKeyQuota,
 		DefaultCooldown:   time.Second,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/search", bytes.NewReader(body))
@@ -559,9 +559,9 @@ func mapMode(depth string) string {
 	}
 }
 
-// parallelTerminal treats 402 as terminal account credit exhaustion instead of
-// rotating or cooling down API keys.
-func parallelTerminal(status int, _ []byte) bool {
+// parallelKeyQuota treats a 402 payment-required response as key-scoped credit
+// exhaustion: the key is cooled and the pool rotates to the next key.
+func parallelKeyQuota(status int, _ []byte) bool {
 	return status == http.StatusPaymentRequired
 }
 
@@ -676,7 +676,7 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		StopOnTimeout:     true,
 		Breaker:           p.breaker,
 		ForbiddenTerminal: true,
-		RateLimitTerminal: parallelTerminal,
+		KeyQuota:          parallelKeyQuota,
 		DefaultCooldown:   time.Second,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		usedKey = key

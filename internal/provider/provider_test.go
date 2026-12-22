@@ -3228,3 +3228,73 @@ func TestProviderLogging(t *testing.T) {
 		}
 	})
 }
+
+func TestDoWithKeysLateSuccessDoesNotClearNewerCooldown(t *testing.T) {
+	t.Parallel()
+	const providerName = "late-success-race-test"
+	var (
+		releaseA = make(chan struct{})
+		arrivedA = make(chan struct{})
+		onceA    sync.Once
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow":
+			onceA.Do(func() { close(arrivedA) })
+			<-releaseA
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"value":"ok"}`)
+		default:
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, "slow down")
+		}
+	}))
+	defer srv.Close()
+
+	pool := keypool.New([]string{"only-key"})
+	build := func(path string) func(context.Context, string) (*http.Request, error) {
+		return func(ctx context.Context, _ string) (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
+		}
+	}
+	var outA, outB testOut
+	doneA := make(chan error, 1)
+	go func() {
+		doneA <- provider.DoWithKeysOpts(context.Background(), providerName, srv.Client(), pool,
+			provider.DoOptions{MaxAttempts: 1}, build("/slow"), &outA)
+	}()
+	<-arrivedA
+
+	errB := provider.DoWithKeysOpts(context.Background(), providerName, srv.Client(), pool,
+		provider.DoOptions{MaxAttempts: 1}, build("/rate-limited"), &outB)
+	availWhileCooling := pool.Available()
+	retryWhileCooling := pool.RetryAfter()
+
+	close(releaseA)
+	errA := <-doneA
+	availAfterSuccess := pool.Available()
+	retryAfterSuccess := pool.RetryAfter()
+
+	if errB == nil || !errors.As(errB, new(*provider.HTTPError)) {
+		t.Fatalf("second request error = %v, want 429 HTTP error", errB)
+	}
+	if availWhileCooling != 0 {
+		t.Fatalf("Available() = %d while cooldown set, want 0", availWhileCooling)
+	}
+	if retryWhileCooling <= 0 || retryWhileCooling > time.Minute {
+		t.Fatalf("RetryAfter() = %v while cooldown set, want (0, 1m]", retryWhileCooling)
+	}
+	if errA != nil {
+		t.Fatalf("in-flight request error = %v, want nil", errA)
+	}
+	if outA.Value != "ok" {
+		t.Fatalf("in-flight out.Value = %q, want ok", outA.Value)
+	}
+	if availAfterSuccess != 0 {
+		t.Fatalf("Available() = %d after late success, want 0 (newer cooldown must survive)", availAfterSuccess)
+	}
+	if retryAfterSuccess <= 0 || retryAfterSuccess > time.Minute {
+		t.Fatalf("RetryAfter() = %v after late success, want (0, 1m]", retryAfterSuccess)
+	}
+}

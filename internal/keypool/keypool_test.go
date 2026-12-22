@@ -1123,3 +1123,77 @@ func TestResetStateClearsActiveSlotWithoutMembershipChange(t *testing.T) {
 		t.Fatalf("IsActiveHandle(0) = true after Sync removed ID 10 and ResetState")
 	}
 }
+
+func TestSuccessLeaseIgnoresNewerCooldownAndStrikes(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(5_000, 0)
+	p := New([]string{"a"})
+	p.now = func() time.Time { return now }
+
+	idx, _, version, ok := p.AcquireLease()
+	if !ok || idx != 0 {
+		t.Fatalf("AcquireLease() = (%d, %v), want (0, true)", idx, ok)
+	}
+	p.Exhaust(idx, time.Minute)
+	p.SuccessLease(idx, version)
+	if got := p.Available(); got != 0 {
+		t.Fatalf("Available() = %d after stale success, want 0 (cooldown preserved)", got)
+	}
+	if got := p.RetryAfter(); got != time.Minute {
+		t.Fatalf("RetryAfter() = %v after stale success, want 1m", got)
+	}
+
+	now = now.Add(time.Minute)
+	idx2, _, version2, ok := p.AcquireLease()
+	if !ok || idx2 != idx {
+		t.Fatalf("AcquireLease() after expiry = (%d, %v), want (%d, true)", idx2, ok, idx)
+	}
+	if version2 == version {
+		t.Fatalf("version did not change across cooldown transition")
+	}
+	p.SuccessLease(idx2, version2)
+	if got := p.Available(); got != 1 {
+		t.Fatalf("Available() = %d after fresh success, want 1", got)
+	}
+
+	// A late success must also not clear the three-strike disable window.
+	p2 := New([]string{"a"})
+	idx, _, stale, ok := p2.AcquireLease()
+	if !ok || idx != 0 {
+		t.Fatalf("AcquireLease() = (%d, %v), want (0, true)", idx, ok)
+	}
+	p2.Fail(idx)
+	p2.Fail(idx)
+	p2.Fail(idx)
+	p2.SuccessLease(idx, stale)
+	if got := p2.Available(); got != 0 {
+		t.Fatalf("Available() = %d after stale success on disabled key, want 0", got)
+	}
+	if got := p2.RetryAfter(); got <= 0 {
+		t.Fatalf("RetryAfter() = %v after stale success on disabled key, want > 0", got)
+	}
+}
+
+func TestFailLeaseIgnoresStateChangedAfterAcquire(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(6_000, 0)
+	p := New([]string{"a"})
+	p.now = func() time.Time { return now }
+
+	idx, _, version, ok := p.AcquireLease()
+	if !ok || idx != 0 {
+		t.Fatalf("AcquireLease() = (%d, %v), want (0, true)", idx, ok)
+	}
+	p.Cool(idx, time.Minute)
+	p.FailLease(idx, version)
+	if got := p.Failures(idx); got != 0 {
+		t.Fatalf("Failures(0) = %d after stale failure, want 0", got)
+	}
+	if got := p.RetryAfter(); got != time.Minute {
+		t.Fatalf("RetryAfter() = %v after stale failure, want 1m", got)
+	}
+	p.Fail(idx)
+	if got := p.Failures(idx); got != 1 {
+		t.Fatalf("Failures(0) = %d after fresh failure, want 1", got)
+	}
+}

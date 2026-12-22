@@ -101,6 +101,12 @@ func (p *Provider) AvailableKeys() int { return p.keys.Available() }
 // CircuitState returns the provider's circuit breaker state.
 func (p *Provider) CircuitState() string { return p.breaker.State() }
 
+// youKeyQuota treats a 402 payment-required response as key-scoped credit
+// exhaustion so other keys in the pool can serve the request.
+func youKeyQuota(status int, _ []byte) bool {
+	return status == http.StatusPaymentRequired
+}
+
 func youTerminalRateLimit(status int, body []byte) bool {
 	if status != http.StatusTooManyRequests {
 		return false
@@ -206,13 +212,13 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 	var resp searchResponse
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:               p.logger,
-		TeamCooldown:         true,
 		MaxAttempts:          searchMaxAttempts,
 		Breaker:              p.breaker,
 		RetryAfterUnixHeader: "X-RateLimit-Reset",
 		DefaultCooldown:      time.Second,
 		RateLimitTerminal:    youTerminalRateLimit,
 		TerminalCooldown:     youTerminalCooldown,
+		KeyQuota:             youKeyQuota,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/search", bytes.NewReader(body))
 		if err != nil {
@@ -485,7 +491,6 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
 		Logger:               p.logger,
-		TeamCooldown:         true,
 		MaxAttempts:          extractMaxAttempts,
 		StopOnTimeout:        true,
 		Breaker:              p.breaker,
@@ -493,6 +498,7 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		DefaultCooldown:      time.Second,
 		RateLimitTerminal:    youTerminalRateLimit,
 		TerminalCooldown:     youTerminalCooldown,
+		KeyQuota:             youKeyQuota,
 	}, func(ctx context.Context, key string) (*http.Request, error) {
 		usedKey = key
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/extract", bytes.NewReader(body))

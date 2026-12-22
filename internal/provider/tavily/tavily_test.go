@@ -340,7 +340,7 @@ func TestMapRequestResponseAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("rate limit triggers team cooldown without rotating keys", func(t *testing.T) {
+	t.Run("rate limit cools key and rotates without team cooldown", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu    sync.Mutex
@@ -361,45 +361,20 @@ func TestMapRequestResponseAndErrors(t *testing.T) {
 		}))
 		defer srv.Close()
 		p := tavily.New(tavily.Config{APIKeys: []string{"tok-first", "tok-second"}, BaseURL: srv.URL, Client: srv.Client()})
-		_, err := p.Map(context.Background(), provider.MapQuery{URL: targetURL})
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("Map() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Provider != "tavily" || httpErr.Status != http.StatusTooManyRequests ||
-			!httpErr.Retryable || httpErr.RetryAfter != 2*time.Second {
-			t.Fatalf("HTTPError = %+v, want retryable tavily 429 with 2s default cooldown", *httpErr)
-		}
-		if !errors.Is(err, provider.ErrRateLimited) {
-			t.Fatalf("errors.Is(err, ErrRateLimited) = false for %v", err)
-		}
-		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
-			t.Fatalf("classified error = %+v, want rate_limited", info)
-		}
-		mu.Lock()
-		gotAuths := append([]string(nil), auths...)
-		mu.Unlock()
-		if wantAuths := []string{"Bearer tok-first"}; !reflect.DeepEqual(gotAuths, wantAuths) {
-			t.Fatalf("Authorization sequence = %v, want %v (team cooldown must stop key rotation)", gotAuths, wantAuths)
+		if _, err := p.Map(context.Background(), provider.MapQuery{URL: targetURL}); err != nil {
+			t.Fatalf("first Map() error = %v, want rotation past 429", err)
 		}
 		if got := p.AvailableKeys(); got != 1 {
 			t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
 		}
-
-		_, err = p.Map(context.Background(), provider.MapQuery{URL: targetURL})
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("follow-up Map() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") ||
-			httpErr.RetryAfter <= 0 || httpErr.RetryAfter > 2*time.Second {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter in (0, 2s]", *httpErr)
+		if _, err := p.Map(context.Background(), provider.MapQuery{URL: targetURL}); err != nil {
+			t.Fatalf("follow-up Map() error = %v, want no team cooldown", err)
 		}
 		mu.Lock()
-		gotAuths = append([]string(nil), auths...)
+		gotAuths := append([]string(nil), auths...)
 		mu.Unlock()
-		if len(gotAuths) != 1 {
-			t.Fatalf("follow-up Authorization sequence = %v, want no additional upstream request", gotAuths)
+		if wantAuths := []string{"Bearer tok-first", "Bearer tok-second", "Bearer tok-second"}; !reflect.DeepEqual(gotAuths, wantAuths) {
+			t.Fatalf("Authorization sequence = %v, want %v", gotAuths, wantAuths)
 		}
 	})
 
@@ -671,7 +646,7 @@ func TestSearchDepthTopicAndMaxResultsValidation(t *testing.T) {
 func TestSearchMultiKeyFailoverAndNoKeyLeak(t *testing.T) {
 	t.Parallel()
 
-	t.Run("429 triggers team cooldown without rotating keys", func(t *testing.T) {
+	t.Run("429 cools key and rotates without team cooldown", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu   sync.Mutex
@@ -698,45 +673,24 @@ func TestSearchMultiKeyFailoverAndNoKeyLeak(t *testing.T) {
 			BaseURL: srv.URL,
 			Client:  srv.Client(),
 		})
-		_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("Search() error = %v, want *provider.HTTPError", err)
+		out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+		if err != nil {
+			t.Fatalf("first Search() error = %v, want rotation past 429", err)
 		}
-		if httpErr.Provider != "tavily" || httpErr.Status != http.StatusTooManyRequests ||
-			!httpErr.Retryable || httpErr.RetryAfter != 60*time.Second {
-			t.Fatalf("HTTPError = %+v, want retryable tavily 429 with RetryAfter 60s", *httpErr)
-		}
-		if !errors.Is(err, provider.ErrRateLimited) {
-			t.Fatalf("errors.Is(err, ErrRateLimited) = false for %v", err)
-		}
-		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
-			t.Fatalf("classified error = %+v, want rate_limited", info)
-		}
-		mu.Lock()
-		gotKeys := append([]string(nil), keys...)
-		mu.Unlock()
-		if want := []string{"Bearer tok-first"}; !reflect.DeepEqual(gotKeys, want) {
-			t.Fatalf("Authorization sequence = %v, want %v (team cooldown must stop key rotation)", gotKeys, want)
+		if len(out.Results) != 1 || out.Results[0].URL != "https://x.test" {
+			t.Fatalf("Results = %+v, want one result", out.Results)
 		}
 		if got := p.AvailableKeys(); got != 1 {
 			t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
 		}
-
-		_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") ||
-			httpErr.RetryAfter <= 0 || httpErr.RetryAfter > 60*time.Second {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter in (0, 60s]", *httpErr)
+		if _, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"}); err != nil {
+			t.Fatalf("follow-up Search() error = %v, want no team cooldown", err)
 		}
 		mu.Lock()
-		gotKeys = append([]string(nil), keys...)
+		gotKeys := append([]string(nil), keys...)
 		mu.Unlock()
-		if len(gotKeys) != 1 {
-			t.Fatalf("follow-up Authorization sequence = %v, want no additional upstream request", gotKeys)
+		if want := []string{"Bearer tok-first", "Bearer tok-second", "Bearer tok-second"}; !reflect.DeepEqual(gotKeys, want) {
+			t.Fatalf("Authorization sequence = %v, want %v", gotKeys, want)
 		}
 	})
 
@@ -988,7 +942,7 @@ func TestExtractMappingAndTruncation(t *testing.T) {
 	}
 }
 
-func TestExtract429TriggersTeamCooldown(t *testing.T) {
+func TestExtract429CoolsKeyAndRotates(t *testing.T) {
 	t.Parallel()
 	var (
 		mu   sync.Mutex
@@ -1015,42 +969,24 @@ func TestExtract429TriggersTeamCooldown(t *testing.T) {
 		BaseURL: srv.URL,
 		Client:  srv.Client(),
 	})
-	_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://x.test", MaxChars: 100})
-	var httpErr *provider.HTTPError
-	if !errors.As(err, &httpErr) {
-		t.Fatalf("Extract() error = %v, want *provider.HTTPError", err)
+	res, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://x.test", MaxChars: 100})
+	if err != nil {
+		t.Fatalf("first Extract() error = %v, want rotation past 429", err)
 	}
-	if httpErr.Provider != "tavily" || httpErr.Status != http.StatusTooManyRequests ||
-		!httpErr.Retryable || httpErr.RetryAfter != 60*time.Second {
-		t.Fatalf("HTTPError = %+v, want retryable tavily 429 with RetryAfter 60s", *httpErr)
-	}
-	if !errors.Is(err, provider.ErrRateLimited) {
-		t.Fatalf("errors.Is(err, ErrRateLimited) = false for %v", err)
-	}
-	mu.Lock()
-	gotKeys := append([]string(nil), keys...)
-	mu.Unlock()
-	if want := []string{"Bearer tok-first"}; !reflect.DeepEqual(gotKeys, want) {
-		t.Fatalf("Authorization sequence = %v, want %v (team cooldown must stop key rotation)", gotKeys, want)
+	if res.Content == "" {
+		t.Fatal("Extract() content empty, want raw content")
 	}
 	if got := p.AvailableKeys(); got != 1 {
 		t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
 	}
-
-	_, err = p.Extract(context.Background(), provider.ExtractQuery{URL: "https://x.test", MaxChars: 100})
-	if !errors.As(err, &httpErr) {
-		t.Fatalf("follow-up Extract() error = %v, want *provider.HTTPError", err)
-	}
-	if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-		!strings.Contains(httpErr.Body, "provider team cooldown active") ||
-		httpErr.RetryAfter <= 0 || httpErr.RetryAfter > 60*time.Second {
-		t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter in (0, 60s]", *httpErr)
+	if _, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://x.test", MaxChars: 100}); err != nil {
+		t.Fatalf("follow-up Extract() error = %v, want no team cooldown", err)
 	}
 	mu.Lock()
-	gotKeys = append([]string(nil), keys...)
+	gotKeys := append([]string(nil), keys...)
 	mu.Unlock()
-	if len(gotKeys) != 1 {
-		t.Fatalf("follow-up Authorization sequence = %v, want no additional upstream request", gotKeys)
+	if want := []string{"Bearer tok-first", "Bearer tok-second", "Bearer tok-second"}; !reflect.DeepEqual(gotKeys, want) {
+		t.Fatalf("Authorization sequence = %v, want %v", gotKeys, want)
 	}
 }
 
@@ -1397,7 +1333,7 @@ func TestSearchDateValidation(t *testing.T) {
 func TestSearch434CapacityFailover(t *testing.T) {
 	t.Parallel()
 
-	t.Run("two keys 434 triggers team cooldown without failure strikes", func(t *testing.T) {
+	t.Run("two keys 434 cools first key and rotates", func(t *testing.T) {
 		t.Parallel()
 		var (
 			mu    sync.Mutex
@@ -1424,26 +1360,12 @@ func TestSearch434CapacityFailover(t *testing.T) {
 			BaseURL: srv.URL,
 			Client:  srv.Client(),
 		})
-		_, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-		var httpErr *provider.HTTPError
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("Search() error = %v, want *provider.HTTPError", err)
+		out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+		if err != nil {
+			t.Fatalf("first Search() error = %v, want rotation past 434", err)
 		}
-		if httpErr.Provider != "tavily" || httpErr.Status != 434 || !httpErr.Retryable ||
-			httpErr.RetryAfter != 5*time.Second {
-			t.Fatalf("HTTPError = %+v, want retryable tavily 434 with 5s cooldown", *httpErr)
-		}
-		if !errors.Is(err, provider.ErrRateLimited) {
-			t.Fatalf("errors.Is(err, ErrRateLimited) = false for %v", err)
-		}
-		if info := provider.ClassifyError(err); info.Code != provider.ErrorCodeRateLimited {
-			t.Fatalf("classified error = %+v, want rate_limited", info)
-		}
-		mu.Lock()
-		gotAuths := append([]string(nil), auths...)
-		mu.Unlock()
-		if want := []string{"Bearer tok-first"}; !reflect.DeepEqual(gotAuths, want) {
-			t.Fatalf("Authorization sequence = %v, want %v (team cooldown must stop key rotation)", gotAuths, want)
+		if len(out.Results) != 1 || out.Results[0].URL != "https://t.test" {
+			t.Fatalf("Results = %+v, want one result", out.Results)
 		}
 		if got := pool.Failures(0); got != 0 {
 			t.Fatalf("Failures(0) = %d, want 0 after 434 capacity error", got)
@@ -1454,21 +1376,14 @@ func TestSearch434CapacityFailover(t *testing.T) {
 		if got := pool.Available(); got != 1 {
 			t.Fatalf("Available() = %d, want 1 (first key cooling, second ready)", got)
 		}
-
-		_, err = p.Search(context.Background(), provider.SearchQuery{Query: "q"})
-		if !errors.As(err, &httpErr) {
-			t.Fatalf("follow-up Search() error = %v, want *provider.HTTPError", err)
-		}
-		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable ||
-			!strings.Contains(httpErr.Body, "provider team cooldown active") ||
-			httpErr.RetryAfter <= 0 || httpErr.RetryAfter > 5*time.Second {
-			t.Fatalf("follow-up HTTPError = %+v, want 429 team cooldown with RetryAfter in (0, 5s]", *httpErr)
+		if _, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"}); err != nil {
+			t.Fatalf("follow-up Search() error = %v, want no team cooldown", err)
 		}
 		mu.Lock()
-		gotAuths = append([]string(nil), auths...)
+		gotAuths := append([]string(nil), auths...)
 		mu.Unlock()
-		if len(gotAuths) != 1 {
-			t.Fatalf("follow-up Authorization sequence = %v, want no additional upstream request", gotAuths)
+		if want := []string{"Bearer tok-first", "Bearer tok-second", "Bearer tok-second"}; !reflect.DeepEqual(gotAuths, want) {
+			t.Fatalf("Authorization sequence = %v, want %v", gotAuths, want)
 		}
 	})
 
@@ -1849,4 +1764,59 @@ func TestSearch434ForceFreshCacheFallback(t *testing.T) {
 			t.Fatalf("server requests = %d, want 2 (one forced, one cached fallback)", gotRequests)
 		}
 	})
+}
+
+func TestSearch432And433CoolKeyAndRotate(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{432, 433} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu    sync.Mutex
+				auths []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				auths = append(auths, r.Header.Get("Authorization"))
+				n := len(auths)
+				mu.Unlock()
+				if n == 1 {
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, "plan limit exceeded")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[{"title":"T","url":"https://t.test","content":"ok"}]}`)
+			}))
+			defer srv.Close()
+
+			pool := keypool.New([]string{"tok-first", "tok-second"})
+			p := tavily.New(tavily.Config{Keys: pool, BaseURL: srv.URL, Client: srv.Client()})
+			out, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"})
+			if err != nil {
+				t.Fatalf("first Search() error = %v, want rotation past %d", err, status)
+			}
+			if len(out.Results) != 1 || out.Results[0].URL != "https://t.test" {
+				t.Fatalf("Results = %+v, want one result", out.Results)
+			}
+			if _, err := p.Search(context.Background(), provider.SearchQuery{Query: "q"}); err != nil {
+				t.Fatalf("follow-up Search() error = %v, want no team cooldown", err)
+			}
+			mu.Lock()
+			gotAuths := append([]string(nil), auths...)
+			mu.Unlock()
+			want := []string{"Bearer tok-first", "Bearer tok-second", "Bearer tok-second"}
+			if !reflect.DeepEqual(gotAuths, want) {
+				t.Fatalf("Authorization sequence = %v, want %v", gotAuths, want)
+			}
+			if got := p.AvailableKeys(); got != 1 {
+				t.Fatalf("AvailableKeys() = %d, want 1 (first key cooling, second ready)", got)
+			}
+			for i := range 2 {
+				if got := pool.Failures(i); got != 0 {
+					t.Fatalf("Failures(%d) = %d, want 0 (usage limit is not a strike)", i, got)
+				}
+			}
+		})
+	}
 }
