@@ -5,28 +5,30 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 )
 
 // RequestLogEntry is one persisted API request log row.
 type RequestLogEntry struct {
-	ID                int64
-	Timestamp         time.Time
-	RequestID         string
-	TokenID           int64
-	Method            string
-	Path              string
-	Tool              string
-	ProviderUsed      string
-	Status            int
-	LatencyMS         float64
-	BytesOut          int
-	CostUSD           float64
-	Error             string
-	ErrorCode         string
-	RateLimited       bool
-	RetryAfterSeconds int
-	ProviderErrors    int
+	ID                   int64     `json:"id"`
+	Timestamp            time.Time `json:"timestamp"`
+	RequestID            string    `json:"request_id"`
+	TokenID              int64     `json:"token_id"`
+	Method               string    `json:"method"`
+	Path                 string    `json:"path"`
+	Tool                 string    `json:"tool"`
+	ProviderUsed         string    `json:"provider_used"`
+	Status               int       `json:"status"`
+	LatencyMS            float64   `json:"latency_ms"`
+	BytesOut             int       `json:"bytes_out"`
+	CostUSD              float64   `json:"cost_usd"`
+	Error                string    `json:"error"`
+	ErrorCode            string    `json:"error_code"`
+	RateLimited          bool      `json:"rate_limited"`
+	RetryAfterSeconds    int       `json:"retry_after_seconds"`
+	ProviderErrors       int       `json:"provider_errors"`
+	ProviderErrorDetails string    `json:"provider_error_details"`
 }
 
 // RequestStat aggregates request log rows for one dimension and value.
@@ -53,8 +55,8 @@ func (s *Store) InsertRequestLogs(entries []RequestLogEntry) error {
 	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.PrepareContext(context.Background(), `INSERT INTO request_log
 		(ts, request_id, token_id, method, path, tool, provider_used, status, latency_ms, bytes_out, cost_usd, error,
-		 error_code, rate_limited, retry_after_seconds, provider_errors)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		 error_code, rate_limited, retry_after_seconds, provider_errors, provider_error_details)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return fmt.Errorf("prepare request log insert: %w", err)
 	}
@@ -67,7 +69,7 @@ func (s *Store) InsertRequestLogs(entries []RequestLogEntry) error {
 		if _, err := stmt.ExecContext(context.Background(), toMillis(entry.Timestamp), entry.RequestID, entry.TokenID,
 			entry.Method, entry.Path, entry.Tool, entry.ProviderUsed, entry.Status, entry.LatencyMS,
 			entry.BytesOut, entry.CostUSD, entry.Error, entry.ErrorCode, rateLimited,
-			entry.RetryAfterSeconds, entry.ProviderErrors); err != nil {
+			entry.RetryAfterSeconds, entry.ProviderErrors, entry.ProviderErrorDetails); err != nil {
 			return fmt.Errorf("insert request log: %w", err)
 		}
 	}
@@ -75,6 +77,99 @@ func (s *Store) InsertRequestLogs(entries []RequestLogEntry) error {
 		return fmt.Errorf("commit request log insert: %w", err)
 	}
 	return nil
+}
+
+// RequestLogFilter narrows and bounds request log queries. Zero fields do not
+// filter; Limit <= 0 defaults to 20 rows.
+type RequestLogFilter struct {
+	Since      time.Time
+	Limit      int
+	ErrorCode  string
+	Path       string
+	Tool       string
+	Provider   string
+	MinStatus  int
+	MaxStatus  int
+	FailedOnly bool
+}
+
+// RequestLogs returns request log rows matching filter, newest first.
+func (s *Store) RequestLogs(filter RequestLogFilter) ([]RequestLogEntry, error) {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	where := make([]string, 0, 8)
+	args := make([]any, 0, 9)
+	if !filter.Since.IsZero() {
+		where = append(where, "ts >= ?")
+		args = append(args, toMillis(filter.Since))
+	}
+	if filter.ErrorCode != "" {
+		where = append(where, "error_code = ?")
+		args = append(args, filter.ErrorCode)
+	}
+	if filter.Path != "" {
+		where = append(where, "path = ?")
+		args = append(args, filter.Path)
+	}
+	if filter.Tool != "" {
+		where = append(where, "tool = ?")
+		args = append(args, filter.Tool)
+	}
+	if filter.Provider != "" {
+		where = append(where, "instr(provider_used, ?) > 0")
+		args = append(args, filter.Provider)
+	}
+	if filter.MinStatus > 0 {
+		where = append(where, "status >= ?")
+		args = append(args, filter.MinStatus)
+	}
+	if filter.MaxStatus > 0 {
+		where = append(where, "status <= ?")
+		args = append(args, filter.MaxStatus)
+	}
+	if filter.FailedOnly {
+		where = append(where, "(status >= 400 OR error != '' OR error_code != '' OR provider_errors > 0)")
+	}
+	var query strings.Builder
+	query.WriteString(`SELECT id, ts, request_id, token_id, method, path, tool, provider_used, status, latency_ms, bytes_out,
+		cost_usd, error, error_code, rate_limited, retry_after_seconds, provider_errors, provider_error_details
+		FROM request_log`)
+	if len(where) > 0 {
+		query.WriteString(" WHERE ")
+		query.WriteString(strings.Join(where, " AND "))
+	}
+	query.WriteString(" ORDER BY id DESC LIMIT ?")
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(context.Background(), query.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("query request logs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	entries := make([]RequestLogEntry, 0)
+	for rows.Next() {
+		var (
+			entry       RequestLogEntry
+			ts          int64
+			rateLimited int
+		)
+		if err := rows.Scan(&entry.ID, &ts, &entry.RequestID, &entry.TokenID, &entry.Method, &entry.Path,
+			&entry.Tool, &entry.ProviderUsed, &entry.Status, &entry.LatencyMS, &entry.BytesOut, &entry.CostUSD,
+			&entry.Error, &entry.ErrorCode, &rateLimited, &entry.RetryAfterSeconds, &entry.ProviderErrors,
+			&entry.ProviderErrorDetails); err != nil {
+			return nil, fmt.Errorf("scan request log: %w", err)
+		}
+		entry.Timestamp = fromMillis(ts)
+		entry.RateLimited = rateLimited != 0
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate request logs: %w", err)
+	}
+	return entries, nil
 }
 
 // PruneRequestLogs deletes rows older than retention and then the oldest rows

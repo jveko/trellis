@@ -533,7 +533,7 @@ func TestOpenRejectsNewerSchemaVersion(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("create schema_migrations: %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (4, 1)`); err != nil {
+	if _, err := db.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (5, 1)`); err != nil {
 		_ = db.Close()
 		t.Fatalf("insert future schema version: %v", err)
 	}
@@ -546,8 +546,8 @@ func TestOpenRejectsNewerSchemaVersion(t *testing.T) {
 		_ = st.Close()
 		t.Fatal("Open(newer schema) error = nil, want rejection")
 	}
-	if !strings.Contains(err.Error(), "newer") || !strings.Contains(err.Error(), "4") {
-		t.Fatalf("Open(newer schema) error = %v, want message naming newer version 4", err)
+	if !strings.Contains(err.Error(), "newer") || !strings.Contains(err.Error(), "5") {
+		t.Fatalf("Open(newer schema) error = %v, want message naming newer version 5", err)
 	}
 }
 

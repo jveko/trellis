@@ -4,6 +4,7 @@ package telemetry
 
 import (
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,24 +20,89 @@ const (
 	dropWarnInterval     = 5 * time.Second
 )
 
+// MaxErrorMessageRunes bounds sanitized human-readable error messages.
+const MaxErrorMessageRunes = 512
+
+// MaxProviderErrorDetailsRunes bounds formatted provider failure summaries.
+const MaxProviderErrorDetailsRunes = 512
+
+// ProviderFailure describes one provider failure for compact log summaries.
+type ProviderFailure struct {
+	Provider          string
+	Code              string
+	StatusCode        int
+	RetryAfterSeconds int
+}
+
+// FormatProviderFailures renders provider failures as a single-line compact
+// summary such as "tavily=rate_limited(status=429,retry_after=27s); firecrawl=timeout".
+func FormatProviderFailures(failures []ProviderFailure) string {
+	if len(failures) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(failures))
+	for _, failure := range failures {
+		provider := strings.TrimSpace(failure.Provider)
+		if provider == "" {
+			provider = "provider"
+		}
+		code := strings.TrimSpace(failure.Code)
+		if code == "" {
+			code = "unknown"
+		}
+		meta := make([]string, 0, 2)
+		if failure.StatusCode > 0 {
+			meta = append(meta, "status="+strconv.Itoa(failure.StatusCode))
+		}
+		if failure.RetryAfterSeconds > 0 {
+			meta = append(meta, "retry_after="+strconv.Itoa(failure.RetryAfterSeconds)+"s")
+		}
+		entry := provider + "=" + code
+		if len(meta) > 0 {
+			entry += "(" + strings.Join(meta, ",") + ")"
+		}
+		parts = append(parts, entry)
+	}
+	return TruncateMessage(strings.Join(parts, "; "), MaxProviderErrorDetailsRunes)
+}
+
+// TruncateMessage collapses whitespace, trims, and rune-safely truncates
+// message to at most maxRunes runes, appending "..." when cut. A non-positive
+// maxRunes returns an empty string.
+func TruncateMessage(message string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	collapsed := strings.Join(strings.Fields(message), " ")
+	runes := []rune(collapsed)
+	if len(runes) <= maxRunes {
+		return collapsed
+	}
+	if maxRunes <= len("...") {
+		return string([]rune("...")[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
+}
+
 // Event is one request telemetry record.
 type Event struct {
-	Timestamp         time.Time
-	RequestID         string
-	TokenID           int64
-	Method            string
-	Path              string
-	Tool              string
-	ProviderUsed      string
-	Status            int
-	LatencyMS         float64
-	BytesOut          int
-	CostUSD           float64
-	Error             string
-	ErrorCode         string
-	RateLimited       bool
-	RetryAfterSeconds int
-	ProviderErrors    int
+	Timestamp            time.Time
+	RequestID            string
+	TokenID              int64
+	Method               string
+	Path                 string
+	Tool                 string
+	ProviderUsed         string
+	Status               int
+	LatencyMS            float64
+	BytesOut             int
+	CostUSD              float64
+	Error                string
+	ErrorCode            string
+	ProviderErrorDetails string
+	RateLimited          bool
+	RetryAfterSeconds    int
+	ProviderErrors       int
 }
 
 // Logger asynchronously batches events into the request log store.
@@ -152,22 +218,23 @@ func (l *Logger) worker() {
 		entries = entries[:0]
 		for _, e := range batch {
 			entries = append(entries, store.RequestLogEntry{
-				Timestamp:         e.Timestamp,
-				RequestID:         e.RequestID,
-				TokenID:           e.TokenID,
-				Method:            e.Method,
-				Path:              e.Path,
-				Tool:              e.Tool,
-				ProviderUsed:      e.ProviderUsed,
-				Status:            e.Status,
-				LatencyMS:         e.LatencyMS,
-				BytesOut:          e.BytesOut,
-				CostUSD:           e.CostUSD,
-				Error:             e.Error,
-				ErrorCode:         e.ErrorCode,
-				RateLimited:       e.RateLimited,
-				RetryAfterSeconds: e.RetryAfterSeconds,
-				ProviderErrors:    e.ProviderErrors,
+				Timestamp:            e.Timestamp,
+				RequestID:            e.RequestID,
+				TokenID:              e.TokenID,
+				Method:               e.Method,
+				Path:                 e.Path,
+				Tool:                 e.Tool,
+				ProviderUsed:         e.ProviderUsed,
+				Status:               e.Status,
+				LatencyMS:            e.LatencyMS,
+				BytesOut:             e.BytesOut,
+				CostUSD:              e.CostUSD,
+				Error:                e.Error,
+				ErrorCode:            e.ErrorCode,
+				RateLimited:          e.RateLimited,
+				RetryAfterSeconds:    e.RetryAfterSeconds,
+				ProviderErrors:       e.ProviderErrors,
+				ProviderErrorDetails: e.ProviderErrorDetails,
 			})
 		}
 		batch = batch[:0]

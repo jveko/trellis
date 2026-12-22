@@ -462,16 +462,18 @@ func TestRequestLogV3MigrationAndErrorQueries(t *testing.T) {
 		}
 	}()
 
+	const details = "tavily=rate_limited(status=429,retry_after=11s); firecrawl=timeout"
 	if err := st.InsertRequestLogs([]store.RequestLogEntry{{
-		Timestamp:         time.Now().UTC(),
-		RequestID:         "err-req-1",
-		Method:            "POST",
-		Path:              "/v1/search",
-		Status:            502,
-		ErrorCode:         "provider_error",
-		RateLimited:       true,
-		RetryAfterSeconds: 11,
-		ProviderErrors:    2,
+		Timestamp:            time.Now().UTC(),
+		RequestID:            "err-req-1",
+		Method:               "POST",
+		Path:                 "/v1/search",
+		Status:               502,
+		ErrorCode:            "provider_error",
+		RateLimited:          true,
+		RetryAfterSeconds:    11,
+		ProviderErrors:       2,
+		ProviderErrorDetails: details,
 	}}); err != nil {
 		t.Fatalf("InsertRequestLogs after migration: %v", err)
 	}
@@ -480,15 +482,17 @@ func TestRequestLogV3MigrationAndErrorQueries(t *testing.T) {
 		t.Fatalf("sql.Open verify: %v", err)
 	}
 	defer func() { _ = verifyDB.Close() }()
-	var requestID, errorCode string
+	var requestID, errorCode, providerDetails string
 	var rateLimited, retryAfter, providerErrors int
-	if err := verifyDB.QueryRow(`SELECT request_id, error_code, rate_limited, retry_after_seconds, provider_errors
-		FROM request_log WHERE request_id = 'err-req-1'`).Scan(&requestID, &errorCode, &rateLimited, &retryAfter, &providerErrors); err != nil {
+	if err := verifyDB.QueryRow(`SELECT request_id, error_code, rate_limited, retry_after_seconds, provider_errors, provider_error_details
+		FROM request_log WHERE request_id = 'err-req-1'`).
+		Scan(&requestID, &errorCode, &rateLimited, &retryAfter, &providerErrors, &providerDetails); err != nil {
 		t.Fatalf("query migrated row: %v", err)
 	}
-	if requestID != "err-req-1" || errorCode != "provider_error" || rateLimited != 1 || retryAfter != 11 || providerErrors != 2 {
-		t.Errorf("persisted error row = request_id:%q error_code:%q rate_limited:%d retry_after:%d provider_errors:%d",
-			requestID, errorCode, rateLimited, retryAfter, providerErrors)
+	if requestID != "err-req-1" || errorCode != "provider_error" || rateLimited != 1 || retryAfter != 11 ||
+		providerErrors != 2 || providerDetails != details {
+		t.Errorf("persisted error row = request_id:%q error_code:%q rate_limited:%d retry_after:%d provider_errors:%d details:%q",
+			requestID, errorCode, rateLimited, retryAfter, providerErrors, providerDetails)
 	}
 	var legacyCount int
 	if err := verifyDB.QueryRow(`SELECT COUNT(*) FROM request_log WHERE request_id = 'legacy-req'`).Scan(&legacyCount); err != nil || legacyCount != 1 {
@@ -511,5 +515,318 @@ func TestRequestLogV3MigrationAndErrorQueries(t *testing.T) {
 	oldBreakdown, err := st.RequestLogErrorBreakdown(-time.Second)
 	if err != nil || len(oldBreakdown) != 1 {
 		t.Errorf("non-positive since breakdown = (%+v, %v), want all rows", oldBreakdown, err)
+	}
+}
+
+func TestRequestLogV4MigrationPreservesRowsAndAddsDetails(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "v3.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	ddl := []string{
+		`CREATE TABLE schema_migrations (
+			version INTEGER PRIMARY KEY,
+			applied_at INTEGER NOT NULL
+		)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, 1)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (3, 1)`,
+		`CREATE TABLE request_log (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			ts INTEGER NOT NULL,
+			request_id TEXT NOT NULL DEFAULT '',
+			token_id INTEGER NOT NULL DEFAULT 0,
+			method TEXT NOT NULL DEFAULT '',
+			path TEXT NOT NULL DEFAULT '',
+			tool TEXT NOT NULL DEFAULT '',
+			provider_used TEXT NOT NULL DEFAULT '',
+			status INTEGER NOT NULL DEFAULT 0,
+			latency_ms REAL NOT NULL DEFAULT 0,
+			bytes_out INTEGER NOT NULL DEFAULT 0,
+			cost_usd REAL NOT NULL DEFAULT 0,
+			error TEXT NOT NULL DEFAULT '',
+			error_code TEXT NOT NULL DEFAULT '',
+			rate_limited INTEGER NOT NULL DEFAULT 0,
+			retry_after_seconds INTEGER NOT NULL DEFAULT 0,
+			provider_errors INTEGER NOT NULL DEFAULT 0
+		)`,
+		`INSERT INTO request_log (ts, request_id, method, path, status, error, error_code, rate_limited, retry_after_seconds, provider_errors)
+			VALUES (1800000000000, 'v3-req', 'POST', '/v1/search', 429, 'rate limited', 'rate_limited', 1, 9, 2)`,
+	}
+	for _, stmt := range ddl {
+		if _, err := db.Exec(stmt); err != nil {
+			_ = db.Close()
+			t.Fatalf("setup v3 schema: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("store.Open(v3 db): %v", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+
+	verifyDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open verify: %v", err)
+	}
+	defer func() { _ = verifyDB.Close() }()
+	exists, err := requestLogColumnExistsForTest(verifyDB, "provider_error_details")
+	if err != nil {
+		t.Fatalf("inspect provider_error_details column: %v", err)
+	}
+	if !exists {
+		t.Fatal("request_log missing provider_error_details column after v4 migration")
+	}
+	var maxVersion int
+	if err := verifyDB.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&maxVersion); err != nil {
+		t.Fatalf("query max schema version: %v", err)
+	}
+	if maxVersion != 4 {
+		t.Errorf("max schema version = %d, want 4", maxVersion)
+	}
+	var requestID, errorMsg, errorCode, details string
+	var rateLimited, retryAfter, providerErrors int
+	if err := verifyDB.QueryRow(`SELECT request_id, error, error_code, rate_limited, retry_after_seconds,
+		provider_errors, provider_error_details FROM request_log WHERE request_id = 'v3-req'`).
+		Scan(&requestID, &errorMsg, &errorCode, &rateLimited, &retryAfter, &providerErrors, &details); err != nil {
+		t.Fatalf("query migrated legacy row: %v", err)
+	}
+	if requestID != "v3-req" || errorMsg != "rate limited" || errorCode != "rate_limited" ||
+		rateLimited != 1 || retryAfter != 9 || providerErrors != 2 || details != "" {
+		t.Errorf("migrated row = id:%q error:%q code:%q rate_limited:%d retry_after:%d provider_errors:%d details:%q",
+			requestID, errorMsg, errorCode, rateLimited, retryAfter, providerErrors, details)
+	}
+
+	const wantDetails = "tavily=rate_limited(status=429,retry_after=9s)"
+	if err := st.InsertRequestLogs([]store.RequestLogEntry{{
+		Timestamp:            time.UnixMilli(1800000001000).UTC(),
+		RequestID:            "v4-req",
+		Method:               "POST",
+		Path:                 "/v1/search",
+		ProviderUsed:         "blended(tavily+firecrawl)",
+		Status:               502,
+		Error:                "all search providers failed",
+		ErrorCode:            "provider_error",
+		ProviderErrors:       1,
+		ProviderErrorDetails: wantDetails,
+	}}); err != nil {
+		t.Fatalf("InsertRequestLogs after v4 migration: %v", err)
+	}
+	rows, err := st.RequestLogs(store.RequestLogFilter{Provider: "tavily", Limit: 10})
+	if err != nil {
+		t.Fatalf("RequestLogs: %v", err)
+	}
+	if len(rows) != 1 || rows[0].RequestID != "v4-req" || rows[0].ProviderErrorDetails != wantDetails {
+		t.Fatalf("RequestLogs after v4 migration = %+v, want v4-req with details %q", rows, wantDetails)
+	}
+}
+
+func requestLogColumnExistsForTest(db *sql.DB, column string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(request_log)`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			cid    int
+			name   string
+			typ    string
+			notNil int
+			dflt   sql.NullString
+			pk     int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNil, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func TestRequestLogsOrderingAndLimit(t *testing.T) {
+	t.Parallel()
+	st := openMemory(t)
+	base := time.UnixMilli(1_800_000_000_000).UTC()
+	entries := make([]store.RequestLogEntry, 25)
+	for i := range entries {
+		entries[i] = store.RequestLogEntry{
+			Timestamp: base.Add(time.Duration(i) * time.Second),
+			RequestID: fmt.Sprintf("req-%02d", i),
+			Path:      "/v1/search",
+			Status:    200,
+		}
+	}
+	if err := st.InsertRequestLogs(entries); err != nil {
+		t.Fatalf("InsertRequestLogs: %v", err)
+	}
+
+	got, err := st.RequestLogs(store.RequestLogFilter{})
+	if err != nil {
+		t.Fatalf("RequestLogs(default limit): %v", err)
+	}
+	if got == nil {
+		t.Fatal("RequestLogs() returned nil slice")
+	}
+	if len(got) != 20 {
+		t.Fatalf("RequestLogs(default limit) len = %d, want 20", len(got))
+	}
+	for i, want := range []int{24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5} {
+		if got[i].RequestID != fmt.Sprintf("req-%02d", want) {
+			t.Fatalf("row %d request_id = %q, want req-%02d", i, got[i].RequestID, want)
+		}
+	}
+
+	limited, err := st.RequestLogs(store.RequestLogFilter{Limit: 3})
+	if err != nil {
+		t.Fatalf("RequestLogs(limit=3): %v", err)
+	}
+	if len(limited) != 3 {
+		t.Fatalf("RequestLogs(limit=3) len = %d, want 3", len(limited))
+	}
+	for i, want := range []int{24, 23, 22} {
+		if limited[i].RequestID != fmt.Sprintf("req-%02d", want) {
+			t.Fatalf("limited row %d request_id = %q, want req-%02d", i, limited[i].RequestID, want)
+		}
+	}
+
+	all, err := st.RequestLogs(store.RequestLogFilter{Limit: 100})
+	if err != nil {
+		t.Fatalf("RequestLogs(limit=100): %v", err)
+	}
+	if len(all) != 25 || all[0].RequestID != "req-24" || all[24].RequestID != "req-00" {
+		t.Fatalf("RequestLogs(limit=100) = len %d first %q last %q", len(all), all[0].RequestID, all[len(all)-1].RequestID)
+	}
+}
+
+func TestRequestLogsFiltersAndRoundTrip(t *testing.T) {
+	t.Parallel()
+	st := openMemory(t)
+	base := time.Unix(1_800_000_000, 0).UTC()
+	entries := []store.RequestLogEntry{
+		{
+			Timestamp: base, RequestID: "ok-search", TokenID: 7, Method: "POST", Path: "/v1/search",
+			Tool: "search", ProviderUsed: "blended(tavily+firecrawl)", Status: 200,
+			LatencyMS: 12.5, BytesOut: 100, CostUSD: 0.015,
+		},
+		{
+			Timestamp: base.Add(time.Second), RequestID: "status-500", Method: "POST", Path: "/v1/search",
+			Tool: "search", ProviderUsed: "tavily", Status: 500, Error: "internal server error",
+			ErrorCode: "internal_error",
+		},
+		{
+			Timestamp: base.Add(2 * time.Second), RequestID: "error-message-only", Method: "POST", Path: "/v1/research",
+			Tool: "research", ProviderUsed: "exa", Status: 200, Error: "partial warning",
+		},
+		{
+			Timestamp: base.Add(3 * time.Second), RequestID: "error-code-only", Method: "POST", Path: "/v1/extract",
+			Tool: "extract", ProviderUsed: "native", Status: 200, ErrorCode: "timeout",
+		},
+		{
+			Timestamp: base.Add(4 * time.Second), RequestID: "partial-provider", Method: "POST", Path: "/v1/search",
+			Tool: "search", ProviderUsed: "blended(tavily+exa)", Status: 200, ProviderErrors: 2,
+			ProviderErrorDetails: "tavily=timeout; exa=rate_limited(status=429,retry_after=5s)",
+		},
+		{
+			Timestamp: base.Add(5 * time.Second), RequestID: "full-fields", TokenID: 42, Method: "PUT",
+			Path: "/v1/extract", Tool: "extract", ProviderUsed: "blended(tavily+firecrawl)", Status: 502,
+			LatencyMS: 250.75, BytesOut: 2048, CostUSD: 0.05,
+			Error: "extraction failed for all requested URLs", ErrorCode: "provider_error",
+			RateLimited: true, RetryAfterSeconds: 27, ProviderErrors: 3,
+			ProviderErrorDetails: "tavily=rate_limited(status=429,retry_after=27s); firecrawl=timeout",
+		},
+		{
+			Timestamp: base.Add(6 * time.Second), RequestID: "ok-health", Method: "GET", Path: "/v1/health",
+			Status: 200,
+		},
+		{
+			Timestamp: base.Add(7 * time.Second), RequestID: "not-found", Method: "GET", Path: "/v1/unknown",
+			Status: 404, Error: "not found", ErrorCode: "not_found",
+		},
+	}
+	if err := st.InsertRequestLogs(entries); err != nil {
+		t.Fatalf("InsertRequestLogs: %v", err)
+	}
+	ids := func(rows []store.RequestLogEntry) []string {
+		out := make([]string, len(rows))
+		for i, row := range rows {
+			out[i] = row.RequestID
+		}
+		return out
+	}
+	query := func(filter store.RequestLogFilter) []store.RequestLogEntry {
+		t.Helper()
+		if filter.Limit == 0 {
+			filter.Limit = 100
+		}
+		rows, err := st.RequestLogs(filter)
+		if err != nil {
+			t.Fatalf("RequestLogs(%+v): %v", filter, err)
+		}
+		if rows == nil {
+			t.Fatalf("RequestLogs(%+v) returned nil slice", filter)
+		}
+		return rows
+	}
+	assertIDs := func(name string, got []store.RequestLogEntry, want ...string) {
+		t.Helper()
+		gotIDs := ids(got)
+		if strings.Join(gotIDs, ",") != strings.Join(want, ",") {
+			t.Errorf("%s request IDs = %v, want %v", name, gotIDs, want)
+		}
+	}
+
+	assertIDs("FailedOnly", query(store.RequestLogFilter{FailedOnly: true}),
+		"not-found", "full-fields", "partial-provider", "error-code-only", "error-message-only", "status-500")
+	assertIDs("Since", query(store.RequestLogFilter{Since: base.Add(4 * time.Second)}),
+		"not-found", "ok-health", "full-fields", "partial-provider")
+	assertIDs("ErrorCode exact", query(store.RequestLogFilter{ErrorCode: "provider_error"}), "full-fields")
+	assertIDs("ErrorCode substring excluded", query(store.RequestLogFilter{ErrorCode: "provider"}), []string{}...)
+	assertIDs("Path exact", query(store.RequestLogFilter{Path: "/v1/search"}),
+		"partial-provider", "status-500", "ok-search")
+	assertIDs("Path substring excluded", query(store.RequestLogFilter{Path: "/v1/sea"}), []string{}...)
+	assertIDs("Tool exact", query(store.RequestLogFilter{Tool: "extract"}), "full-fields", "error-code-only")
+	assertIDs("Tool substring excluded", query(store.RequestLogFilter{Tool: "ext"}), []string{}...)
+	assertIDs("Provider substring matches blended", query(store.RequestLogFilter{Provider: "tavily"}),
+		"full-fields", "partial-provider", "status-500", "ok-search")
+	assertIDs("Provider substring firecrawl", query(store.RequestLogFilter{Provider: "firecrawl"}),
+		"full-fields", "ok-search")
+	assertIDs("status range", query(store.RequestLogFilter{MinStatus: 400, MaxStatus: 500}),
+		"not-found", "status-500")
+	assertIDs("max status", query(store.RequestLogFilter{MaxStatus: 300}),
+		"ok-health", "partial-provider", "error-code-only", "error-message-only", "ok-search")
+	assertIDs("min status", query(store.RequestLogFilter{MinStatus: 500}), "full-fields", "status-500")
+	assertIDs("no matches", query(store.RequestLogFilter{ErrorCode: "does_not_exist"}))
+
+	rows := query(store.RequestLogFilter{ErrorCode: "provider_error"})
+	if len(rows) != 1 {
+		t.Fatalf("full fields query len = %d, want 1", len(rows))
+	}
+	got := rows[0]
+	if got.ID <= 0 || !got.Timestamp.Equal(base.Add(5*time.Second)) || got.RequestID != "full-fields" ||
+		got.TokenID != 42 || got.Method != "PUT" || got.Path != "/v1/extract" || got.Tool != "extract" ||
+		got.ProviderUsed != "blended(tavily+firecrawl)" || got.Status != 502 ||
+		!costAlmostEqual(got.LatencyMS, 250.75) || got.BytesOut != 2048 ||
+		!costAlmostEqual(got.CostUSD, 0.05) || got.Error != "extraction failed for all requested URLs" ||
+		got.ErrorCode != "provider_error" || !got.RateLimited || got.RetryAfterSeconds != 27 ||
+		got.ProviderErrors != 3 ||
+		got.ProviderErrorDetails != "tavily=rate_limited(status=429,retry_after=27s); firecrawl=timeout" {
+		t.Errorf("round-trip full-fields = %+v", got)
+	}
+	empty := query(store.RequestLogFilter{ErrorCode: "does_not_exist"})
+	if empty == nil || len(empty) != 0 {
+		t.Errorf("no-match rows = %#v, want non-nil empty slice", empty)
 	}
 }
