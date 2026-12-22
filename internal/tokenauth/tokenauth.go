@@ -19,12 +19,14 @@ const (
 	tokenCacheTTL      = 60 * time.Second
 	negativeCacheTTL   = 5 * time.Second
 	tokenCacheCleanGap = 5 * time.Minute
+	touchInterval      = time.Minute
 )
 
 // AuthResult is the outcome of authorizing one HTTP request.
 type AuthResult struct {
 	Allowed    bool
 	TokenID    int64
+	Role       string
 	Status     int
 	Code       string
 	Message    string
@@ -53,11 +55,13 @@ type Guard struct {
 	requireAuth  bool
 	defaultRPM   int
 	defaultDaily int
+	now          func() time.Time
 
 	mu        sync.Mutex
 	cache     map[string]tokenCacheEntry
 	rates     map[int64]*rateWindow
 	daily     map[int64]*dailyWindow
+	touches   map[int64]time.Time
 	lastSweep time.Time
 }
 
@@ -76,10 +80,17 @@ func NewGuard(st *store.Store, requireAuth bool, defaultRPM, defaultDaily int) *
 		requireAuth:  requireAuth,
 		defaultRPM:   defaultRPM,
 		defaultDaily: defaultDaily,
+		now:          time.Now,
 		cache:        make(map[string]tokenCacheEntry),
 		rates:        make(map[int64]*rateWindow),
 		daily:        make(map[int64]*dailyWindow),
+		touches:      make(map[int64]time.Time),
 	}
+}
+
+// RequireAuth reports whether the Guard rejects requests without valid tokens.
+func (g *Guard) RequireAuth() bool {
+	return g != nil && g.requireAuth
 }
 
 // Authorize authenticates r and enforces the token's rate and daily limits.
@@ -98,7 +109,77 @@ func (g *Guard) Authorize(r *http.Request) AuthResult {
 	if !found || !record.Active {
 		return unauthorized("invalid API token")
 	}
-	return g.checkLimits(record, time.Now().UTC())
+	now := g.now().UTC()
+	res := g.checkLimits(record, now)
+	if res.Allowed {
+		g.touch(record.ID, now)
+	}
+	return res
+}
+
+// AuthorizeAdmin authenticates r and requires an active admin token. Admin
+// authorization is enforced even when requireAuth is false.
+func (g *Guard) AuthorizeAdmin(r *http.Request) AuthResult {
+	if g == nil {
+		return unauthorized("invalid API token")
+	}
+	token := extractToken(r)
+	if token == "" {
+		return unauthorized("missing API token")
+	}
+	record, found := g.lookup(token)
+	if !found || !record.Active {
+		return unauthorized("invalid API token")
+	}
+	if record.Role != store.TokenRoleAdmin {
+		return AuthResult{
+			Allowed: false,
+			TokenID: record.ID,
+			Role:    record.Role,
+			Status:  http.StatusForbidden,
+			Code:    "admin_required",
+			Message: "admin access required",
+		}
+	}
+	now := g.now().UTC()
+	res := g.checkLimits(record, now)
+	if res.Allowed {
+		g.touch(record.ID, now)
+	}
+	return res
+}
+
+// Identify reports the token identity on r without enforcing rate or daily
+// limits. A missing token is allowed anonymously.
+func (g *Guard) Identify(r *http.Request) AuthResult {
+	if g == nil {
+		return AuthResult{Allowed: true, Status: http.StatusOK}
+	}
+	token := extractToken(r)
+	if token == "" {
+		return AuthResult{Allowed: true, Status: http.StatusOK}
+	}
+	record, found := g.lookup(token)
+	if !found || !record.Active {
+		return unauthorized("invalid API token")
+	}
+	return AuthResult{
+		Allowed: true,
+		TokenID: record.ID,
+		Role:    record.Role,
+		Status:  http.StatusOK,
+	}
+}
+
+// InvalidateTokens clears cached token lookups so role or active state changes
+// take effect on the next request. Rate and daily windows are preserved.
+func (g *Guard) InvalidateTokens() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.cache = make(map[string]tokenCacheEntry)
+	g.mu.Unlock()
 }
 
 func (g *Guard) checkLimits(record store.TokenRecord, now time.Time) AuthResult {
@@ -127,6 +208,7 @@ func (g *Guard) checkLimits(record store.TokenRecord, now time.Time) AuthResult 
 			return AuthResult{
 				Allowed:    false,
 				TokenID:    record.ID,
+				Role:       record.Role,
 				Status:     http.StatusTooManyRequests,
 				Code:       "rate_limited",
 				Message:    fmt.Sprintf("rate limit exceeded; retry after %ds", retry),
@@ -149,6 +231,7 @@ func (g *Guard) checkLimits(record store.TokenRecord, now time.Time) AuthResult 
 			return AuthResult{
 				Allowed:    false,
 				TokenID:    record.ID,
+				Role:       record.Role,
 				Status:     http.StatusTooManyRequests,
 				Code:       "quota_exceeded",
 				Message:    "daily request quota exceeded; resets at UTC midnight",
@@ -163,7 +246,20 @@ func (g *Guard) checkLimits(record store.TokenRecord, now time.Time) AuthResult 
 	if dw != nil {
 		dw.count++
 	}
-	return AuthResult{Allowed: true, TokenID: record.ID, Status: http.StatusOK}
+	return AuthResult{Allowed: true, TokenID: record.ID, Role: record.Role, Status: http.StatusOK}
+}
+
+func (g *Guard) touch(id int64, now time.Time) {
+	g.mu.Lock()
+	if last, ok := g.touches[id]; ok && now.Sub(last) < touchInterval {
+		g.mu.Unlock()
+		return
+	}
+	g.touches[id] = now
+	g.mu.Unlock()
+	if g.store != nil {
+		_ = g.store.TouchToken(id, now)
+	}
 }
 
 func (g *Guard) lookup(token string) (store.TokenRecord, bool) {
@@ -200,6 +296,11 @@ func (g *Guard) cacheStore(token string, record store.TokenRecord, found bool, t
 		for key, entry := range g.cache {
 			if !now.Before(entry.expires) {
 				delete(g.cache, key)
+			}
+		}
+		for id, last := range g.touches {
+			if now.Sub(last) >= 10*time.Minute {
+				delete(g.touches, id)
 			}
 		}
 	}

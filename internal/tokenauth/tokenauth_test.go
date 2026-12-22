@@ -40,6 +40,15 @@ func mustCreateToken(t *testing.T, st *store.Store, name string, rpm, daily int)
 	return rec
 }
 
+func mustCreateAdminToken(t *testing.T, st *store.Store, name string) store.TokenRecord {
+	t.Helper()
+	rec, err := st.CreateTokenWithRole(name, store.TokenRoleAdmin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole(%q, admin) error = %v", name, err)
+	}
+	return rec
+}
+
 func requestWithAuth(value string) *http.Request {
 	r := httptest.NewRequest(http.MethodGet, "/v1/search", nil)
 	if value != "" {
@@ -424,5 +433,240 @@ func TestNilGuardRejects(t *testing.T) {
 	res := guard.Authorize(httptest.NewRequest(http.MethodGet, "/", nil))
 	if res.Allowed || res.Status != http.StatusUnauthorized || res.Code != "unauthorized" || res.TokenID != 0 {
 		t.Fatalf("nil Guard.Authorize() = %+v, want 401 unauthorized", res)
+	}
+}
+
+func TestAuthorizeAdminRequiresAdminEvenWhenAuthDisabled(t *testing.T) {
+	t.Parallel()
+	guard, st := newTestGuard(t, false, 0, 0)
+	admin := mustCreateAdminToken(t, st, "admin")
+	standard := mustCreateToken(t, st, "standard", 0, 0)
+	inactiveAdmin := mustCreateAdminToken(t, st, "inactive-admin")
+	mustCreateAdminToken(t, st, "spare-admin")
+	if _, err := st.SetTokenActive(inactiveAdmin.ID, false); err != nil {
+		t.Fatalf("SetTokenActive(inactive admin) error = %v", err)
+	}
+
+	res := guard.AuthorizeAdmin(requestWithAuth("Bearer " + admin.Token))
+	if !res.Allowed || res.TokenID != admin.ID || res.Role != store.TokenRoleAdmin || res.Status != http.StatusOK {
+		t.Fatalf("AuthorizeAdmin(admin) = %+v, want allowed admin token id %d", res, admin.ID)
+	}
+
+	res = guard.AuthorizeAdmin(requestWithAuth("Bearer " + standard.Token))
+	if res.Allowed || res.Status != http.StatusForbidden || res.Code != "admin_required" ||
+		res.Message != "admin access required" || res.TokenID != standard.ID || res.Role != store.TokenRoleStandard {
+		t.Fatalf("AuthorizeAdmin(standard) = %+v, want 403 admin_required token id %d", res, standard.ID)
+	}
+
+	unauthorizedTests := []struct {
+		name    string
+		request *http.Request
+	}{
+		{name: "no token", request: httptest.NewRequest(http.MethodGet, "/", nil)},
+		{name: "invalid token", request: requestWithAuth("Bearer tok-invalid")},
+		{name: "inactive admin", request: requestWithAuth("Bearer " + inactiveAdmin.Token)},
+	}
+	for _, tc := range unauthorizedTests {
+		t.Run(tc.name, func(t *testing.T) {
+			res := guard.AuthorizeAdmin(tc.request)
+			if res.Allowed || res.Status != http.StatusUnauthorized || res.Code != "unauthorized" ||
+				res.TokenID != 0 || res.Role != "" {
+				t.Fatalf("AuthorizeAdmin() = %+v, want 401 unauthorized with empty token id and role", res)
+			}
+		})
+	}
+}
+
+func TestAuthorizeAdminAppliesLimits(t *testing.T) {
+	t.Parallel()
+	guard, st := newTestGuard(t, true, 0, 0)
+	admin, err := st.CreateTokenWithRole("limited-admin", store.TokenRoleAdmin, 1, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole(limited-admin) error = %v", err)
+	}
+	req := requestWithAuth("Bearer " + admin.Token)
+
+	first := guard.AuthorizeAdmin(req)
+	if !first.Allowed || first.TokenID != admin.ID || first.Role != store.TokenRoleAdmin {
+		t.Fatalf("first AuthorizeAdmin() = %+v, want allowed admin token id %d", first, admin.ID)
+	}
+
+	second := guard.AuthorizeAdmin(req)
+	if second.Allowed || second.TokenID != admin.ID || second.Role != store.TokenRoleAdmin ||
+		second.Status != http.StatusTooManyRequests || second.Code != "rate_limited" || second.RetryAfter <= 0 {
+		t.Fatalf("second AuthorizeAdmin() = %+v, want 429 rate_limited admin token id %d with RetryAfter > 0", second, admin.ID)
+	}
+
+	regular := guard.Authorize(req)
+	if regular.TokenID != admin.ID || regular.Role != store.TokenRoleAdmin {
+		t.Fatalf("Authorize() after admin limit = %+v, want token id %d and role admin", regular, admin.ID)
+	}
+}
+
+func TestIdentify(t *testing.T) {
+	t.Parallel()
+	for _, requireAuth := range []bool{false, true} {
+		label := "false"
+		if requireAuth {
+			label = "true"
+		}
+		t.Run("requireAuth="+label, func(t *testing.T) {
+			guard, st := newTestGuard(t, requireAuth, 0, 0)
+			standard := mustCreateToken(t, st, "standard", 0, 0)
+			admin := mustCreateAdminToken(t, st, "admin")
+			inactive := mustCreateToken(t, st, "inactive", 0, 0)
+			if _, err := st.SetTokenActive(inactive.ID, false); err != nil {
+				t.Fatalf("SetTokenActive(false) error = %v", err)
+			}
+
+			res := guard.Identify(httptest.NewRequest(http.MethodGet, "/", nil))
+			if !res.Allowed || res.TokenID != 0 || res.Role != "" || res.Status != http.StatusOK {
+				t.Fatalf("Identify(no token) = %+v, want allowed anonymous status 200", res)
+			}
+
+			for _, tc := range []struct {
+				name string
+				rec  store.TokenRecord
+				role string
+			}{
+				{name: "standard", rec: standard, role: store.TokenRoleStandard},
+				{name: "admin", rec: admin, role: store.TokenRoleAdmin},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					res := guard.Identify(requestWithAuth("Bearer " + tc.rec.Token))
+					if !res.Allowed || res.TokenID != tc.rec.ID || res.Role != tc.role || res.Status != http.StatusOK {
+						t.Fatalf("Identify(%s) = %+v, want allowed token id %d role %q", tc.name, res, tc.rec.ID, tc.role)
+					}
+				})
+			}
+
+			unauthorizedTests := []struct {
+				name    string
+				request *http.Request
+			}{
+				{name: "invalid", request: requestWithAuth("Bearer tok-invalid")},
+				{name: "inactive", request: requestWithAuth("Bearer " + inactive.Token)},
+			}
+			for _, tc := range unauthorizedTests {
+				t.Run(tc.name, func(t *testing.T) {
+					res := guard.Identify(tc.request)
+					if res.Allowed || res.Status != http.StatusUnauthorized || res.Code != "unauthorized" ||
+						res.Message != "invalid API token" || res.TokenID != 0 || res.Role != "" {
+						t.Fatalf("Identify(%s) = %+v, want 401 unauthorized", tc.name, res)
+					}
+				})
+			}
+
+			limited := mustCreateToken(t, st, "identify-limited", 1, 1)
+			limitedReq := requestWithAuth("Bearer " + limited.Token)
+			for i := range 3 {
+				res := guard.Identify(limitedReq)
+				if !res.Allowed || res.TokenID != limited.ID || res.Role != store.TokenRoleStandard || res.Status != http.StatusOK {
+					t.Fatalf("Identify(limited call %d) = %+v, want allowed standard token id %d status 200", i, res, limited.ID)
+				}
+			}
+			guard.mu.Lock()
+			rateSeen := guard.rates[limited.ID] != nil
+			dailySeen := guard.daily[limited.ID] != nil
+			guard.mu.Unlock()
+			if rateSeen || dailySeen {
+				t.Fatalf("Identify incremented quota windows (rate=%v daily=%v), want none", rateSeen, dailySeen)
+			}
+			if requireAuth {
+				if res := guard.Authorize(limitedReq); !res.Allowed || res.TokenID != limited.ID {
+					t.Fatalf("Authorize(limited after Identify) = %+v, want allowed token id %d", res, limited.ID)
+				}
+			}
+		})
+	}
+}
+
+func TestInvalidateTokensImmediateRevocation(t *testing.T) {
+	t.Parallel()
+	guard, st := newTestGuard(t, true, 0, 0)
+	tok := mustCreateToken(t, st, "revoked", 0, 0)
+	req := requestWithAuth("Bearer " + tok.Token)
+
+	if res := guard.Authorize(req); !res.Allowed || res.TokenID != tok.ID {
+		t.Fatalf("Authorize() before deactivation = %+v, want allowed token id %d", res, tok.ID)
+	}
+	if _, err := st.SetTokenActive(tok.ID, false); err != nil {
+		t.Fatalf("SetTokenActive(false) error = %v", err)
+	}
+	if res := guard.Authorize(req); !res.Allowed {
+		t.Fatalf("Authorize() with cached active record = %+v, want allowed (60s cache)", res)
+	}
+
+	guard.InvalidateTokens()
+
+	res := guard.Authorize(req)
+	if res.Allowed || res.Status != http.StatusUnauthorized || res.Code != "unauthorized" ||
+		res.Message != "invalid API token" || res.TokenID != 0 {
+		t.Fatalf("Authorize() after InvalidateTokens() = %+v, want 401 unauthorized", res)
+	}
+}
+
+func TestSampledTouchToken(t *testing.T) {
+	t.Parallel()
+	guard, st := newTestGuard(t, true, 0, 0)
+	tok := mustCreateToken(t, st, "sampled", 0, 0)
+	current := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	guard.now = func() time.Time { return current }
+	req := requestWithAuth("Bearer " + tok.Token)
+
+	lastUsed := func() int64 {
+		t.Helper()
+		rec, err := st.TokenByValue(tok.Token)
+		if err != nil {
+			t.Fatalf("TokenByValue() error = %v", err)
+		}
+		return rec.LastUsedAt.UnixMilli()
+	}
+
+	if res := guard.Authorize(req); !res.Allowed {
+		t.Fatalf("Authorize(T0) = %+v, want allowed", res)
+	}
+	if got := lastUsed(); got != current.UnixMilli() {
+		t.Fatalf("last used after first Authorize = %d, want %d", got, current.UnixMilli())
+	}
+
+	sentinel := current.Add(-time.Hour)
+	if err := st.TouchToken(tok.ID, sentinel); err != nil {
+		t.Fatalf("TouchToken(sentinel) error = %v", err)
+	}
+	if got := lastUsed(); got != sentinel.UnixMilli() {
+		t.Fatalf("last used after sentinel = %d, want %d", got, sentinel.UnixMilli())
+	}
+
+	current = current.Add(30 * time.Second)
+	if res := guard.Authorize(req); !res.Allowed {
+		t.Fatalf("Authorize(T0+30s) = %+v, want allowed", res)
+	}
+	if got := lastUsed(); got != sentinel.UnixMilli() {
+		t.Fatalf("last used after T0+30s = %d, want untouched sentinel %d", got, sentinel.UnixMilli())
+	}
+
+	current = current.Add(31 * time.Second)
+	if res := guard.Authorize(req); !res.Allowed {
+		t.Fatalf("Authorize(T0+61s) = %+v, want allowed", res)
+	}
+	if got := lastUsed(); got != current.UnixMilli() {
+		t.Fatalf("last used after T0+61s = %d, want %d", got, current.UnixMilli())
+	}
+}
+
+func TestRequireAuthGetter(t *testing.T) {
+	t.Parallel()
+	required, _ := newTestGuard(t, true, 0, 0)
+	if !required.RequireAuth() {
+		t.Fatal("RequireAuth() on requireAuth=true guard = false, want true")
+	}
+	open, _ := newTestGuard(t, false, 0, 0)
+	if open.RequireAuth() {
+		t.Fatal("RequireAuth() on requireAuth=false guard = true, want false")
+	}
+	var nilGuard *Guard
+	if nilGuard.RequireAuth() {
+		t.Fatal("RequireAuth() on nil guard = true, want false")
 	}
 }
