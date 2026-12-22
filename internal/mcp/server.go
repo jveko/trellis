@@ -286,7 +286,7 @@ func NewServer(opts Options) *sdk.Server {
 			ForceFresh:        in.ForceFresh,
 		})
 		if err != nil {
-			return errorToolResult(&mapToolError{err: err}), extract.MapResponse{}, nil
+			return errorToolResult(&mapToolError{err: err}), extract.MapResponse{}, nil //nolint:nilerr // MCP tool errors are returned in the result payload.
 		}
 		if resp != nil && resp.Results == nil {
 			cp := *resp

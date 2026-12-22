@@ -1461,7 +1461,6 @@ func applyTotalCharsLimit(results []provider.ExtractResult, maxTotal int) {
 			jsonRunes := utf8.RuneCountInString(string(r.JSON))
 			if jsonRunes > remaining {
 				r.JSON = nil
-				hasJSON = false
 				r.Truncated = true
 				r.Warnings = mergeWarnings(r.Warnings, []string{"dropped JSON output: max_total_chars budget exceeded"})
 			} else {

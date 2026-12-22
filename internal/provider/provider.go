@@ -824,7 +824,7 @@ func DoWithKeysOpts[T any](
 				keys.Fail(idx)
 				lastErr = errorFor(effectiveStatus, true, 0)
 			case keyQuota:
-				cooldown := exhaustedCooldown
+				var cooldown time.Duration
 				if effectiveStatus == http.StatusTooManyRequests {
 					cooldown = rateLimitCooldown(opts, resp.Header, responseErr, effectiveStatus, body)
 				} else if opts.TerminalCooldown != nil {

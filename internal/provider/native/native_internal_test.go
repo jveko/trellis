@@ -28,8 +28,8 @@ func TestIsPublicIPRangesAndMalformedLengths(t *testing.T) {
 		net.ParseIP("2001:5::1"), // non-global remainder of 2001::/23
 		net.ParseIP("100:0:0:1::1"),
 		net.ParseIP("3fff::1"),
-		net.IP{1, 2, 3, 4, 5},
-		net.IP{},
+		{1, 2, 3, 4, 5},
+		{},
 		nil,
 	}
 	for _, ip := range blocked {
