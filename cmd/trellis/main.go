@@ -233,7 +233,7 @@ func usage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `Trellis aggregates web search and URL extraction providers for agents.
 
 Usage:
-  trellis serve [-addr :8080]     run the HTTP API and MCP endpoint
+  trellis serve [-addr :8080]     run the HTTP API, MCP endpoint, and web console
   trellis mcp-stdio               run MCP over stdin/stdout
   trellis providers               list provider health (no secrets)
   trellis keys list [provider]    list SQLite-stored keys (masked)

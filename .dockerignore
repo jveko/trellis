@@ -17,4 +17,5 @@ README.md
 *.test
 coverage*
 .DS_Store
+web/node_modules
 **/*_test.go

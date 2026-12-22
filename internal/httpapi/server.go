@@ -25,9 +25,12 @@ import (
 	"github.com/jveko/trellis/internal/search"
 	"github.com/jveko/trellis/internal/telemetry"
 	"github.com/jveko/trellis/internal/tokenauth"
+	"github.com/jveko/trellis/internal/webui"
 )
 
 const defaultMaxBodyBytes = 1 << 20
+
+var uiHandler = webui.Handler()
 
 var (
 	errBodyTooLarge = errors.New("request body too large")
@@ -98,6 +101,13 @@ func New(opts Options) *Server {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	path := r.URL.Path
+
+	// The console shell is public so it can prompt for a token; all API
+	// routes below remain behind Auth.
+	if webui.IsUIPath(path) {
+		uiHandler.ServeHTTP(w, r)
+		return
+	}
 
 	requestID := r.Header.Get("X-Request-ID")
 	if !validRequestID(requestID) {

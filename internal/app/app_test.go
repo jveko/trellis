@@ -3193,6 +3193,19 @@ func TestAppAuthTokenWiringAndRateLimit(t *testing.T) {
 			t.Fatalf("/healthz status = %d, want 200", rec.Code)
 		}
 
+		uiReq := httptest.NewRequest(http.MethodGet, "/", nil)
+		uiRec := httptest.NewRecorder()
+		handler.ServeHTTP(uiRec, uiReq)
+		if uiRec.Code != http.StatusOK {
+			t.Fatalf("unauthenticated console status = %d, want 200; body: %s", uiRec.Code, uiRec.Body.Bytes())
+		}
+		if got := uiRec.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
+			t.Errorf("console Content-Type = %q, want text/html", got)
+		}
+		if !strings.Contains(uiRec.Body.String(), `id="root"`) {
+			t.Errorf("console shell missing root mount: %.200s", uiRec.Body.String())
+		}
+
 		rec = doJSONRequestWithHeaders(t, handler, http.MethodPost, "/v1/search", map[string]any{"query": "golang"}, map[string]string{
 			"X-Request-ID": "app-auth-unauthorized",
 		})

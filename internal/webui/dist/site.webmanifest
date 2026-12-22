@@ -1,0 +1,17 @@
+{
+  "name": "Trellis Console",
+  "short_name": "Trellis",
+  "description": "Search, extract, research, map, and inspect routes across a Trellis instance.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f2efe6",
+  "theme_color": "#122019",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
