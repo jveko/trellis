@@ -500,7 +500,7 @@ export function SearchView() {
                 </div>
               ) : (
                 <span className="muted">
-                  None yet. Add a provider key and refresh the Providers page.
+                  None yet. Add a provider key in <a href="#/providers">Providers</a>.
                 </span>
               )}
             </div>
@@ -590,8 +590,8 @@ function SearchResults({
               <div className="callout__body">
                 <span className="callout__title">No results were returned</span>
                 <span className="callout__detail">
-                  Try a broader query, switch strategy to fast, or add a provider key on the
-                  Providers page.
+                  Try a broader query, switch strategy to fast, or add a provider key in{" "}
+                  <a href="#/providers">Providers</a>.
                 </span>
               </div>
             </div>

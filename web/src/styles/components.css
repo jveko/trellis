@@ -110,6 +110,29 @@
   width: 100%;
 }
 
+.link-btn {
+  display: inline;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 560;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.link-btn:hover:not([disabled]) {
+  color: var(--accent-hover);
+  text-decoration-thickness: 2px;
+}
+
+.link-btn:disabled {
+  color: var(--muted);
+  text-decoration: none;
+}
+
 .btn[disabled],
 .btn[aria-disabled="true"] {
   opacity: 0.55;
@@ -566,6 +589,28 @@
 .toggle input:focus-visible + .toggle__track {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+.toggle--button {
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+}
+
+.toggle--button[aria-checked="true"] .toggle__track {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.toggle--button[aria-checked="true"] .toggle__thumb {
+  transform: translateX(14px);
+  background: var(--on-accent);
+}
+
+.toggle--button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
 }
 
 .toggle__copy {

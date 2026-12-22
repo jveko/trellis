@@ -1,7 +1,11 @@
-import { AlertTriangle, CircleCheck, RefreshCw } from "lucide-react";
+import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { AlertTriangle, CircleCheck, Plus, RefreshCw } from "lucide-react";
+import { AdminUnlockDialog } from "../components/AdminUnlockDialog";
 import { healthStatusLabel, healthStatusTone, StatusPill } from "../components/Badges";
 import { ErrorNotice } from "../components/ErrorNotice";
-import { useHealth } from "../queries";
+import { ProviderKeysDialog } from "../components/ProviderKeysDialog";
+import { useHealth, useMe } from "../queries";
 import type { HealthStatus } from "../types";
 import {
   cx,
@@ -13,8 +17,22 @@ import {
 } from "../utils";
 
 export function ProvidersView() {
+  const queryClient = useQueryClient();
   const health = useHealth();
+  const me = useMe();
+  const canManage = Boolean(me.data?.can_manage);
+  const [unlockOpen, setUnlockOpen] = useState(false);
+  const [keysDialog, setKeysDialog] = useState<{ open: boolean; provider: string | null }>({
+    open: false,
+    provider: null,
+  });
   const { data, summary, error, isFetching, refetch } = health;
+
+  useEffect(() => {
+    if (!me.isLoading && !canManage && keysDialog.open) {
+      setKeysDialog({ open: false, provider: null });
+    }
+  }, [canManage, keysDialog.open, me.isLoading]);
 
   const totalRequests = summary.providers.reduce(
     (sum, provider) => sum + (provider.total_requests ?? 0),
@@ -38,6 +56,20 @@ export function ProvidersView() {
     await refetch();
   }
 
+  function openKeys(provider: string) {
+    setKeysDialog({ open: true, provider });
+  }
+
+  function closeKeysDialog() {
+    setKeysDialog({ open: false, provider: null });
+  }
+
+  function handleUnlocked() {
+    void queryClient.invalidateQueries({ queryKey: ["me"] });
+    void queryClient.invalidateQueries({ queryKey: ["keys"] });
+    void queryClient.invalidateQueries({ queryKey: ["health"] });
+  }
+
   return (
     <div className="view providers-view">
       <header className="page-head">
@@ -45,7 +77,7 @@ export function ProvidersView() {
           <h1>Provider health</h1>
           <p className="page-lead">
             Live key availability, circuit state, health scores, and recent errors for every
-            provider in the registry.
+            provider. Add and manage provider keys here.
           </p>
         </div>
         <div className="page-head-actions">
@@ -60,8 +92,36 @@ export function ProvidersView() {
             <RefreshCw className={isFetching ? "is-spinning" : undefined} aria-hidden="true" />
             {isFetching ? "Refreshing…" : "Refresh health"}
           </button>
+          {canManage ? (
+            <button
+              type="button"
+              className="btn btn--primary btn--sm"
+              onClick={() => setKeysDialog({ open: true, provider: null })}
+            >
+              <Plus aria-hidden="true" />
+              Add key
+            </button>
+          ) : null}
         </div>
       </header>
+
+      {!me.isLoading && !canManage ? (
+        <div className="callout callout--info providers-admin-callout">
+          <div className="callout__body">
+            <span className="callout__title">Admin access is needed to manage provider keys.</span>
+            <span className="callout__detail">
+              Create one with <code>trellis tokens add --admin console</code>, then unlock.
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn--secondary btn--sm"
+            onClick={() => setUnlockOpen(true)}
+          >
+            Unlock admin
+          </button>
+        </div>
+      ) : null}
 
       {health.isLoading ? <ProvidersSkeleton /> : null}
 
@@ -184,7 +244,13 @@ export function ProvidersView() {
                   </thead>
                   <tbody>
                     {summary.providers.map((provider) => (
-                      <ProviderRow provider={provider} key={provider.name} />
+                      <ProviderRow
+                        provider={provider}
+                        key={provider.name}
+                        canManage={canManage}
+                        onManageKeys={openKeys}
+                        onAddKey={openKeys}
+                      />
                     ))}
                   </tbody>
                 </table>
@@ -194,15 +260,37 @@ export function ProvidersView() {
 
           <p className="field-hint providers-footnote">
             Health scores and circuit states are persisted across restarts. Requests counts are
-            provider-level totals collected by the server.
+            provider-level totals collected by the server. Key changes made here apply
+            immediately. Keys set through environment variables are managed in the environment.
           </p>
         </>
       ) : null}
+
+      <ProviderKeysDialog
+        open={canManage && keysDialog.open}
+        provider={keysDialog.provider}
+        onClose={closeKeysDialog}
+      />
+      <AdminUnlockDialog
+        open={unlockOpen}
+        onClose={() => setUnlockOpen(false)}
+        onUnlocked={handleUnlocked}
+      />
     </div>
   );
 }
 
-function ProviderRow({ provider }: { provider: HealthStatus }) {
+function ProviderRow({
+  provider,
+  canManage,
+  onManageKeys,
+  onAddKey,
+}: {
+  provider: HealthStatus;
+  canManage: boolean;
+  onManageKeys: (provider: string) => void;
+  onAddKey: (provider: string) => void;
+}) {
   const statusTone = healthStatusTone(provider.status, provider.circuit_state);
   const circuit = provider.circuit_state || (provider.configured ? "closed" : "—");
   const circuitTone =
@@ -235,8 +323,39 @@ function ProviderRow({ provider }: { provider: HealthStatus }) {
       <td data-label="Status">
         <StatusPill tone={statusTone}>{healthStatusLabel(provider.status)}</StatusPill>
       </td>
-      <td data-label="Keys" className={cx("mono num", muted && "provider-optional")}>
-        {provider.configured ? provider.available_keys : "—"}
+      <td
+        data-label="Keys"
+        className={cx(
+          "num",
+          !canManage && "mono",
+          muted && !canManage && "provider-optional",
+        )}
+      >
+        {canManage ? (
+          provider.configured ? (
+            <button
+              type="button"
+              className="link-btn"
+              aria-label={`Manage keys for ${provider.name}`}
+              onClick={() => onManageKeys(provider.name)}
+            >
+              {provider.available_keys} ready
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              aria-label={`Add key for ${provider.name}`}
+              onClick={() => onAddKey(provider.name)}
+            >
+              Add key
+            </button>
+          )
+        ) : provider.configured ? (
+          provider.available_keys
+        ) : (
+          "—"
+        )}
       </td>
       <td data-label="Health" className={muted ? "provider-optional" : undefined}>
         <div className="health-cell">
