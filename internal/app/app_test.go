@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -21,6 +22,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/jveko/trellis/internal/admin"
 	"github.com/jveko/trellis/internal/config"
 	"github.com/jveko/trellis/internal/extract"
 	"github.com/jveko/trellis/internal/provider"
@@ -2460,8 +2462,8 @@ func TestAppStoreKeySeedingAndPreservation(t *testing.T) {
 			if _, err := st.SetActive(current[1].ID, false); err != nil {
 				t.Fatalf("SetActive(false): %v", err)
 			}
-			if err := st.UpdateKeyState("tavily", current[2].Key, 2, future); err != nil {
-				t.Fatalf("UpdateKeyState: %v", err)
+			if err := st.UpdateKeyStateByID(current[2].ID, 2, future); err != nil {
+				t.Fatalf("UpdateKeyStateByID: %v", err)
 			}
 		})
 
@@ -2738,11 +2740,12 @@ func TestAppKeySuccessClearsPersistedState(t *testing.T) {
 	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "trellis.db")
 	withStore(t, dbPath, func(st *store.Store) {
-		if _, err := st.AddKey("tavily", "tav-key-clear", ""); err != nil {
+		record, err := st.AddKey("tavily", "tav-key-clear", "")
+		if err != nil {
 			t.Fatalf("AddKey: %v", err)
 		}
-		if err := st.UpdateKeyState("tavily", "tav-key-clear", 1, time.Time{}); err != nil {
-			t.Fatalf("UpdateKeyState: %v", err)
+		if err := st.UpdateKeyStateByID(record.ID, 1, time.Time{}); err != nil {
+			t.Fatalf("UpdateKeyStateByID: %v", err)
 		}
 	})
 
@@ -3756,5 +3759,517 @@ func TestAppMCPLoggerWiring(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("app logs missing %q:\n%s", want, text)
 		}
+	}
+}
+
+type adminKeyEnvelope struct {
+	Key admin.KeyView `json:"key"`
+}
+
+type adminTokenEnvelope struct {
+	Token admin.TokenView `json:"token"`
+}
+
+func containsName(names []string, want string) bool {
+	for _, name := range names {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAppRuntimeKeyAddEnablesProvider(t *testing.T) {
+	t.Parallel()
+	mock := newMockUpstream(t, tavilyHandler("https://shared.example/article"))
+	cfg := loadTestConfig(t, map[string]string{
+		"TRELLIS_TAVILY_BASE_URL": mock.URL,
+	})
+	application := newTestApp(t, cfg, "test")
+	handler := application.Handler()
+	adminToken, err := application.store.CreateTokenWithRole("admin", store.TokenRoleAdmin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole: %v", err)
+	}
+	authHeaders := map[string]string{"Authorization": "Bearer " + adminToken.Token}
+
+	status := findHealthStatus(t, fetchHealth(t, handler).Providers, "tavily")
+	if status.Configured || status.Status != provider.HealthNotConfigured {
+		t.Fatalf("initial tavily health = %+v, want unconfigured not_configured", status)
+	}
+	if containsName(application.SearchProviderNames(), "tavily") {
+		t.Fatalf("SearchProviderNames = %v, want tavily excluded before key add", application.SearchProviderNames())
+	}
+	rec := doJSONRequest(t, handler, http.MethodPost, "/v1/search", map[string]any{"query": "golang"})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("auto search before key add status = %d, want 503; body: %s", rec.Code, rec.Body.Bytes())
+	}
+
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodPost, "/v1/keys", map[string]any{
+		"provider": "tavily",
+		"key":      "tvly-runtime-123456",
+		"label":    "runtime",
+	}, authHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("add key status = %d, want 201; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	if strings.Contains(rec.Body.String(), "tvly-runtime-123456") {
+		t.Fatalf("add key response leaked raw key: %s", rec.Body.Bytes())
+	}
+	var created adminKeyEnvelope
+	decodeJSON(t, rec.Body.Bytes(), &created)
+	keyView := created.Key
+	if keyView.ID <= 0 || keyView.Provider != "tavily" || keyView.Label != "runtime" ||
+		!keyView.Active || keyView.Source != "managed" || keyView.Masked == "" {
+		t.Fatalf("created key view = %+v, want active managed tavily key with mask", keyView)
+	}
+
+	status = findHealthStatus(t, fetchHealth(t, handler).Providers, "tavily")
+	if !status.Configured || status.Status != provider.HealthOK || status.AvailableKeys != 1 {
+		t.Fatalf("tavily health after key add = %+v, want configured ok available_keys=1", status)
+	}
+	if !containsName(application.SearchProviderNames(), "tavily") {
+		t.Fatalf("SearchProviderNames = %v, want tavily included after key add", application.SearchProviderNames())
+	}
+
+	rec = doJSONRequest(t, handler, http.MethodPost, "/v1/search", map[string]any{
+		"query":    "golang",
+		"provider": "tavily",
+		"strategy": "fast",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("search status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var searchResp search.Response
+	decodeJSON(t, rec.Body.Bytes(), &searchResp)
+	if searchResp.ProviderUsed != "tavily" || len(searchResp.Results) != 2 {
+		t.Fatalf("search response provider_used=%q results=%d, want tavily 2 results", searchResp.ProviderUsed, len(searchResp.Results))
+	}
+	calls := mock.recordedCalls()
+	if len(calls) != 1 {
+		t.Fatalf("upstream calls = %d, want 1", len(calls))
+	}
+	if got := calls[0].Header.Get("Authorization"); got != "Bearer tvly-runtime-123456" {
+		t.Errorf("upstream Authorization = %q, want runtime key", got)
+	}
+
+	keyPath := fmt.Sprintf("/v1/keys/%d", keyView.ID)
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodPatch, keyPath, map[string]any{"active": false}, authHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable key status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var patched adminKeyEnvelope
+	decodeJSON(t, rec.Body.Bytes(), &patched)
+	if patched.Key.Active {
+		t.Fatalf("disabled key view active = true, want false")
+	}
+
+	status = findHealthStatus(t, fetchHealth(t, handler).Providers, "tavily")
+	if !status.Configured || status.Status != provider.HealthNoHealthyKeys || status.AvailableKeys != 0 {
+		t.Fatalf("tavily health after disable = %+v, want configured no_healthy_keys available_keys=0", status)
+	}
+	rec = doJSONRequest(t, handler, http.MethodPost, "/v1/search", map[string]any{
+		"query":       "golang",
+		"provider":    "tavily",
+		"strategy":    "fast",
+		"force_fresh": true,
+	})
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("explicit disabled-key search status = %d, want 502; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var gotErr apiError
+	decodeJSON(t, rec.Body.Bytes(), &gotErr)
+	if gotErr.Error != "provider_error" || gotErr.Code != "provider_error" ||
+		len(gotErr.ProviderErrors) != 1 ||
+		gotErr.ProviderErrors[0].Provider != "tavily" ||
+		gotErr.ProviderErrors[0].Code != provider.ErrorCodeNotConfigured {
+		t.Fatalf("disabled-key search error = %+v, want provider_error with tavily not_configured", gotErr)
+	}
+	if mock.callCount() != 1 {
+		t.Errorf("upstream calls = %d, want 1 without calling upstream for disabled key", mock.callCount())
+	}
+
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodDelete, keyPath, nil, authHeaders)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete key status = %d, want 204; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	if rec.Body.Len() != 0 {
+		t.Errorf("delete key body length = %d, want empty", rec.Body.Len())
+	}
+	status = findHealthStatus(t, fetchHealth(t, handler).Providers, "tavily")
+	if status.Configured || status.Status != provider.HealthNotConfigured {
+		t.Fatalf("tavily health after delete = %+v, want unconfigured not_configured", status)
+	}
+	if containsName(application.SearchProviderNames(), "tavily") {
+		t.Fatalf("SearchProviderNames = %v, want tavily excluded after key delete", application.SearchProviderNames())
+	}
+	rec = doJSONRequest(t, handler, http.MethodPost, "/v1/search", map[string]any{"query": "golang"})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("auto search after key delete status = %d, want 503; body: %s", rec.Code, rec.Body.Bytes())
+	}
+}
+
+func TestAppRuntimeExtractKeyActivation(t *testing.T) {
+	t.Parallel()
+	mock := newMockUpstream(t, firecrawlHandler("https://shared.example/article", fallbackScrapeTitle, fallbackScrapeMarkdown))
+	cfg := loadTestConfig(t, map[string]string{
+		"TRELLIS_FIRECRAWL_BASE_URL": mock.URL,
+	})
+	application := newTestApp(t, cfg, "test")
+	handler := application.Handler()
+	adminToken, err := application.store.CreateTokenWithRole("admin", store.TokenRoleAdmin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole: %v", err)
+	}
+	authHeaders := map[string]string{"Authorization": "Bearer " + adminToken.Token}
+
+	if got := application.ExtractProviderNames(); !reflect.DeepEqual(got, []string{"native"}) {
+		t.Fatalf("ExtractProviderNames = %v, want [native] before key add", got)
+	}
+	status := findHealthStatus(t, fetchHealth(t, handler).Providers, "firecrawl")
+	if status.Configured || status.Status != provider.HealthNotConfigured {
+		t.Fatalf("initial firecrawl health = %+v, want unconfigured not_configured", status)
+	}
+
+	rec := doJSONRequestWithHeaders(t, handler, http.MethodPost, "/v1/keys", map[string]any{
+		"provider": "firecrawl",
+		"key":      "fc-runtime-key-123456",
+		"label":    "runtime",
+	}, authHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("add firecrawl key status = %d, want 201; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	status = findHealthStatus(t, fetchHealth(t, handler).Providers, "firecrawl")
+	if !status.Configured || status.Status != provider.HealthOK || status.AvailableKeys != 1 {
+		t.Fatalf("firecrawl health after key add = %+v, want configured ok available_keys=1", status)
+	}
+	if got := application.ExtractProviderNames(); !reflect.DeepEqual(got, []string{"firecrawl", "native"}) {
+		t.Fatalf("ExtractProviderNames = %v, want [firecrawl native] after key add", got)
+	}
+
+	rec = doJSONRequest(t, handler, http.MethodPost, "/v1/extract", map[string]any{
+		"urls":      []string{"https://example.com/article"},
+		"provider":  "firecrawl",
+		"max_chars": 1000,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("extract status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var got extract.Response
+	decodeJSON(t, rec.Body.Bytes(), &got)
+	if len(got.Errors) != 0 || len(got.Results) != 1 {
+		t.Fatalf("extract response = %+v, want one successful result", got)
+	}
+	res := got.Results[0]
+	if res.Provider != "firecrawl" || res.Title != fallbackScrapeTitle ||
+		!strings.Contains(res.Content, "fallback scraped content from Firecrawl") {
+		t.Errorf("extract result = %+v, want firecrawl scraped content", res)
+	}
+	if calls := callsForPath(mock.recordedCalls(), "/v2/scrape"); len(calls) != 1 {
+		t.Errorf("firecrawl /v2/scrape calls = %d, want 1", len(calls))
+	}
+}
+
+func TestAppEnvSourcedKeyDeleteBlockedDisablePersists(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "trellis.db")
+	mock := newMockUpstream(t, tavilyHandler("https://shared.example/article"))
+	cfg := loadTestConfig(t, map[string]string{
+		"TRELLIS_DB_PATH":         dbPath,
+		"TRELLIS_TAVILY_API_KEY":  "env-key-123456",
+		"TRELLIS_TAVILY_BASE_URL": mock.URL,
+	})
+	application, closeApp := openApp(t, cfg, "test")
+	handler := application.Handler()
+	adminToken, err := application.store.CreateTokenWithRole("admin", store.TokenRoleAdmin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole: %v", err)
+	}
+	authHeaders := map[string]string{"Authorization": "Bearer " + adminToken.Token}
+
+	rec := doJSONRequestWithHeaders(t, handler, http.MethodGet, "/v1/keys", nil, authHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list keys status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	if strings.Contains(rec.Body.String(), "env-key-123456") {
+		t.Fatalf("list keys leaked raw env key: %s", rec.Body.Bytes())
+	}
+	var list admin.KeyList
+	decodeJSON(t, rec.Body.Bytes(), &list)
+	if len(list.Keys) != 1 {
+		t.Fatalf("keys = %+v, want one env key", list.Keys)
+	}
+	keyView := list.Keys[0]
+	if keyView.Provider != "tavily" || keyView.Source != "env" || !keyView.Active || keyView.Masked == "" {
+		t.Fatalf("env key view = %+v, want active tavily env key", keyView)
+	}
+	wantProviders := []string{"epochal", "exa", "firecrawl", "parallel", "tavily", "you", "jina"}
+	gotProviders := make([]string, 0, len(list.Providers))
+	for _, opt := range list.Providers {
+		gotProviders = append(gotProviders, opt.Name)
+		if opt.Name == "tavily" {
+			wantVars := []string{"TRELLIS_TAVILY_API_KEY", "TRELLIS_TAVILY_API_KEYS"}
+			if !reflect.DeepEqual(opt.EnvVars, wantVars) {
+				t.Errorf("tavily env vars = %v, want %v", opt.EnvVars, wantVars)
+			}
+		}
+	}
+	if !reflect.DeepEqual(gotProviders, wantProviders) {
+		t.Errorf("provider metadata order = %v, want %v", gotProviders, wantProviders)
+	}
+
+	keyPath := fmt.Sprintf("/v1/keys/%d", keyView.ID)
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodDelete, keyPath, nil, authHeaders)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("delete env key status = %d, want 409; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var gotErr apiError
+	decodeJSON(t, rec.Body.Bytes(), &gotErr)
+	if gotErr.Error != "env_managed_key" || gotErr.Code != "env_managed_key" || gotErr.Status != http.StatusConflict {
+		t.Fatalf("delete env key error = %+v, want env_managed_key 409", gotErr)
+	}
+
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodPatch, keyPath, map[string]any{"active": false}, authHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable env key status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	closeApp()
+
+	reopened, closeReopened := openApp(t, cfg, "test")
+	status := findHealthStatus(t, reopened.Health(context.Background()), "tavily")
+	if !status.Configured || status.Status != provider.HealthNoHealthyKeys || status.AvailableKeys != 0 {
+		t.Fatalf("tavily health after reopen = %+v, want configured no_healthy_keys available_keys=0", status)
+	}
+	rec = doJSONRequestWithHeaders(t, reopened.Handler(), http.MethodGet, "/v1/keys", nil, authHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list keys after reopen status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var reopenedList admin.KeyList
+	decodeJSON(t, rec.Body.Bytes(), &reopenedList)
+	if len(reopenedList.Keys) != 1 {
+		t.Fatalf("reopened keys = %+v, want one key", reopenedList.Keys)
+	}
+	if reopenedList.Keys[0].Active || reopenedList.Keys[0].Source != "env" {
+		t.Fatalf("reopened key = %+v, want inactive env key preserved", reopenedList.Keys[0])
+	}
+	closeReopened()
+
+	cfgNoEnv := loadTestConfig(t, map[string]string{
+		"TRELLIS_DB_PATH":         dbPath,
+		"TRELLIS_TAVILY_BASE_URL": mock.URL,
+	})
+	withoutEnv := newTestApp(t, cfgNoEnv, "test")
+	rec = doJSONRequestWithHeaders(t, withoutEnv.Handler(), http.MethodGet, "/v1/keys", nil, authHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list keys without env status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var managedList admin.KeyList
+	decodeJSON(t, rec.Body.Bytes(), &managedList)
+	if len(managedList.Keys) != 1 || managedList.Keys[0].Source != "managed" || managedList.Keys[0].Active {
+		t.Fatalf("keys without env = %+v, want single inactive managed key", managedList.Keys)
+	}
+}
+
+func TestAppJinaKeylessDynamicKeyState(t *testing.T) {
+	t.Parallel()
+	cfg := loadTestConfig(t, map[string]string{"TRELLIS_JINA_KEYLESS": "true"})
+	application := newTestApp(t, cfg, "test")
+	handler := application.Handler()
+	adminToken, err := application.store.CreateTokenWithRole("admin", store.TokenRoleAdmin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole: %v", err)
+	}
+	authHeaders := map[string]string{"Authorization": "Bearer " + adminToken.Token}
+
+	status := findHealthStatus(t, fetchHealth(t, handler).Providers, "jina")
+	if !status.Configured || status.Status != provider.HealthOK || status.AvailableKeys != 0 {
+		t.Fatalf("initial jina health = %+v, want configured ok available_keys=0", status)
+	}
+
+	rec := doJSONRequestWithHeaders(t, handler, http.MethodPost, "/v1/keys", map[string]any{
+		"provider": "jina",
+		"key":      "jina-runtime-key-1234",
+		"label":    "runtime",
+	}, authHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("add jina key status = %d, want 201; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var created adminKeyEnvelope
+	decodeJSON(t, rec.Body.Bytes(), &created)
+	if created.Key.ID <= 0 {
+		t.Fatalf("created jina key view = %+v, want positive id", created.Key)
+	}
+	status = findHealthStatus(t, fetchHealth(t, handler).Providers, "jina")
+	if !status.Configured || status.Status != provider.HealthOK || status.AvailableKeys != 1 {
+		t.Fatalf("jina health after add = %+v, want configured ok available_keys=1", status)
+	}
+
+	keyPath := fmt.Sprintf("/v1/keys/%d", created.Key.ID)
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodPatch, keyPath, map[string]any{"active": false}, authHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable jina key status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	status = findHealthStatus(t, fetchHealth(t, handler).Providers, "jina")
+	if !status.Configured || status.Status != provider.HealthOK || status.AvailableKeys != 0 {
+		t.Fatalf("jina health after disable = %+v, want configured ok available_keys=0", status)
+	}
+
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodDelete, keyPath, nil, authHeaders)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete jina key status = %d, want 204; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	status = findHealthStatus(t, fetchHealth(t, handler).Providers, "jina")
+	if !status.Configured || status.Status != provider.HealthOK || status.AvailableKeys != 0 {
+		t.Fatalf("jina health after delete = %+v, want configured ok available_keys=0", status)
+	}
+}
+
+func TestAppAdminTokenRevocationAndRole(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "trellis.db")
+	var adminToken store.TokenRecord
+	withStore(t, dbPath, func(st *store.Store) {
+		var err error
+		adminToken, err = st.CreateTokenWithRole("bootstrap-admin", store.TokenRoleAdmin, 0, 0)
+		if err != nil {
+			t.Fatalf("CreateTokenWithRole: %v", err)
+		}
+	})
+	mock := newMockUpstream(t, tavilyHandler("https://shared.example/article"))
+	cfg := loadTestConfig(t, map[string]string{
+		"TRELLIS_DB_PATH":         dbPath,
+		"TRELLIS_REQUIRE_AUTH":    "true",
+		"TRELLIS_TAVILY_API_KEY":  "tav-key-1",
+		"TRELLIS_TAVILY_BASE_URL": mock.URL,
+	})
+	application := newTestApp(t, cfg, "test")
+	handler := application.Handler()
+	adminHeaders := map[string]string{"Authorization": "Bearer " + adminToken.Token}
+
+	rec := doJSONRequestWithHeaders(t, handler, http.MethodPost, "/v1/tokens", map[string]any{"name": "agent"}, adminHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create standard token status = %d, want 201; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var created admin.TokenCreateResult
+	decodeJSON(t, rec.Body.Bytes(), &created)
+	if created.Token == "" || created.TokenMeta.ID <= 0 || created.TokenMeta.Role != store.TokenRoleStandard || !created.TokenMeta.Active {
+		t.Fatalf("created token = %+v, want active standard token", created)
+	}
+	stdHeaders := map[string]string{"Authorization": "Bearer " + created.Token}
+
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodPost, "/v1/search", map[string]any{
+		"query":    "golang",
+		"provider": "tavily",
+		"strategy": "fast",
+	}, stdHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("standard token search status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodGet, "/v1/tokens", nil, stdHeaders)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("standard token list tokens status = %d, want 403; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var forbidden apiError
+	decodeJSON(t, rec.Body.Bytes(), &forbidden)
+	if forbidden.Error != "admin_required" || forbidden.Code != "admin_required" {
+		t.Fatalf("standard token admin error = %+v, want admin_required", forbidden)
+	}
+
+	stdTokenPath := fmt.Sprintf("/v1/tokens/%d", created.TokenMeta.ID)
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodPatch, stdTokenPath, map[string]any{"active": false}, adminHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable standard token status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var disabled adminTokenEnvelope
+	decodeJSON(t, rec.Body.Bytes(), &disabled)
+	if disabled.Token.Active {
+		t.Fatalf("disabled token active = true, want false")
+	}
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodPost, "/v1/search", map[string]any{
+		"query":    "golang",
+		"provider": "tavily",
+		"strategy": "fast",
+	}, stdHeaders)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled token search status = %d, want 401; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var revoked apiError
+	decodeJSON(t, rec.Body.Bytes(), &revoked)
+	if revoked.Error != "unauthorized" || revoked.Code != "unauthorized" {
+		t.Fatalf("revoked token error = %+v, want unauthorized", revoked)
+	}
+
+	adminPath := fmt.Sprintf("/v1/tokens/%d", adminToken.ID)
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodDelete, adminPath, nil, adminHeaders)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("delete current admin status = %d, want 409; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var currentErr apiError
+	decodeJSON(t, rec.Body.Bytes(), &currentErr)
+	if currentErr.Error != "cannot_modify_current_token" || currentErr.Code != "cannot_modify_current_token" {
+		t.Fatalf("delete current admin error = %+v, want cannot_modify_current_token", currentErr)
+	}
+
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodPost, "/v1/tokens", map[string]any{
+		"name": "second-admin",
+		"role": "admin",
+	}, adminHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create second admin status = %d, want 201; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var secondAdmin admin.TokenCreateResult
+	decodeJSON(t, rec.Body.Bytes(), &secondAdmin)
+	if secondAdmin.Token == "" || secondAdmin.TokenMeta.Role != store.TokenRoleAdmin || !secondAdmin.TokenMeta.Active {
+		t.Fatalf("second admin = %+v, want active admin token", secondAdmin)
+	}
+	secondHeaders := map[string]string{"Authorization": "Bearer " + secondAdmin.Token}
+
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodGet, "/v1/tokens", nil, secondHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second admin list tokens status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var tokenList admin.TokenList
+	decodeJSON(t, rec.Body.Bytes(), &tokenList)
+	if tokenList.Defaults.RPMLimit != cfg.TokenRPMLimit || tokenList.Defaults.DailyLimit != cfg.TokenDailyLimit {
+		t.Errorf("token defaults = %+v, want rpm=%d daily=%d", tokenList.Defaults, cfg.TokenRPMLimit, cfg.TokenDailyLimit)
+	}
+	foundCurrent := false
+	for _, view := range tokenList.Tokens {
+		if view.ID == secondAdmin.TokenMeta.ID {
+			foundCurrent = view.IsCurrent && view.Role == store.TokenRoleAdmin && view.Active
+		}
+		if view.ID == created.TokenMeta.ID && view.Active {
+			t.Errorf("standard token view = %+v, want inactive after disable", view)
+		}
+	}
+	if !foundCurrent {
+		t.Errorf("second admin token missing or not current in list: %+v", tokenList.Tokens)
+	}
+
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodDelete, adminPath, nil, secondHeaders)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("second admin delete first admin status = %d, want 204; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodGet, "/v1/tokens", nil, adminHeaders)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("deleted admin token status = %d, want 401; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	secondPath := fmt.Sprintf("/v1/tokens/%d", secondAdmin.TokenMeta.ID)
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodPatch, secondPath, map[string]any{"active": false}, secondHeaders)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("self-disable last admin status = %d, want 409; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	var selfErr apiError
+	decodeJSON(t, rec.Body.Bytes(), &selfErr)
+	if selfErr.Error != "cannot_modify_current_token" || selfErr.Code != "cannot_modify_current_token" {
+		t.Fatalf("self-disable last admin error = %+v, want cannot_modify_current_token", selfErr)
+	}
+	rec = doJSONRequestWithHeaders(t, handler, http.MethodPost, "/v1/search", map[string]any{
+		"query":    "golang",
+		"provider": "tavily",
+		"strategy": "fast",
+	}, secondHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second admin search status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
 	}
 }

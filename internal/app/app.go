@@ -17,6 +17,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/jveko/trellis/internal/admin"
 	"github.com/jveko/trellis/internal/config"
 	"github.com/jveko/trellis/internal/extract"
 	"github.com/jveko/trellis/internal/health"
@@ -41,12 +42,10 @@ import (
 )
 
 type providerEntry struct {
-	name       string
-	search     bool
-	extract    bool
-	configured bool
-	keysNeeded bool
-	status     provider.StatusProvider
+	name    string
+	search  bool
+	extract bool
+	status  provider.StatusProvider
 }
 
 // App holds the wired Trellis service.
@@ -54,8 +53,9 @@ type App struct {
 	handler      http.Handler
 	mcpServer    *sdk.Server
 	healthFn     func(context.Context) []provider.HealthStatus
-	searchNames  []string
-	extractNames []string
+	searchOrder  []string
+	extractOrder []string
+	configured   func(string) bool
 	store        *store.Store
 	telemetry    *telemetry.Logger
 	tracker      *health.Tracker
@@ -142,11 +142,9 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	entries := make([]providerEntry, 0, len(registryInfos))
 	for _, info := range registryInfos {
 		entries = append(entries, providerEntry{
-			name:       info.Name,
-			search:     info.Search,
-			extract:    info.Extract,
-			configured: info.Name == "native",
-			keysNeeded: !info.Keyless,
+			name:    info.Name,
+			search:  info.Search,
+			extract: info.Extract,
 		})
 	}
 	entry := func(name string) *providerEntry {
@@ -158,16 +156,15 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		return nil
 	}
 
-	preparePool := func(name string, envKeys []string) (*keypool.Pool, bool, error) {
+	var manager *admin.Manager
+	pools := make(map[string]*keypool.Pool, len(provider.KeyedProviders()))
+	preparePool := func(name string, envKeys []string) (*keypool.Pool, error) {
 		if _, err := st.ImportKeys(name, envKeys); err != nil {
-			return nil, false, fmt.Errorf("import %s keys: %w", name, err)
+			return nil, fmt.Errorf("import %s keys: %w", name, err)
 		}
 		records, err := st.ListKeys(name)
 		if err != nil {
-			return nil, false, fmt.Errorf("load %s keys: %w", name, err)
-		}
-		if len(records) == 0 {
-			return nil, false, nil
+			return nil, fmt.Errorf("load %s keys: %w", name, err)
 		}
 		active := make([]keypool.Key, 0, len(records))
 		for _, record := range records {
@@ -179,6 +176,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 				fails = 0
 			}
 			active = append(active, keypool.Key{
+				ID:            record.ID,
 				Value:         record.Key,
 				Fails:         uint32(fails),
 				CooldownUntil: record.CooldownUntil,
@@ -186,131 +184,114 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		}
 		pool := keypool.NewWithOptions(active, keypool.Options{
 			ReenableAfter: cfg.KeyReenableAfter,
-			OnChange: func(key string, fails uint32, cooldownUntil time.Time) {
-				if err := st.UpdateKeyState(name, key, int(fails), cooldownUntil); err != nil {
-					logger.Warn("persist key state failed", "provider", name, "error", err)
+			OnChange: func(handle int, keyID int64, _ string, fails uint32, cooldownUntil time.Time) {
+				if manager != nil {
+					manager.PersistKeyState(name, handle, keyID, fails, cooldownUntil)
 				}
 			},
 		})
-		return pool, true, nil
+		pools[name] = pool
+		return pool, nil
 	}
 
 	searchProviders := make([]provider.SearchProvider, 0, len(provider.SearchPriority()))
 	var tavilyExtract, firecrawlExtract, exaExtract, epochalExtract, parallelExtract, youExtract, jinaExtract provider.ExtractProvider
 
-	pool, configured, err := preparePool("tavily", cfg.Tavily.APIKeys)
+	tavilyPool, err := preparePool("tavily", cfg.Tavily.APIKeys)
 	if err != nil {
 		return nil, err
 	}
-	if configured {
-		p := tavily.New(tavily.Config{
-			BaseURL:       cfg.Tavily.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("tavily"),
-			Logger:        logger,
-		})
-		searchProviders = append(searchProviders, p)
-		tavilyExtract = p
-		e := entry("tavily")
-		e.configured, e.status = true, p
-	}
+	tavilyProvider := tavily.New(tavily.Config{
+		BaseURL:       cfg.Tavily.BaseURL,
+		Client:        client,
+		ReenableAfter: cfg.KeyReenableAfter,
+		Keys:          tavilyPool,
+		Breaker:       breakerFor("tavily"),
+		Logger:        logger,
+	})
+	searchProviders = append(searchProviders, tavilyProvider)
+	tavilyExtract = tavilyProvider
+	entry("tavily").status = tavilyProvider
 
-	pool, configured, err = preparePool("firecrawl", cfg.Firecrawl.APIKeys)
+	firecrawlPool, err := preparePool("firecrawl", cfg.Firecrawl.APIKeys)
 	if err != nil {
 		return nil, err
 	}
-	if configured {
-		p := firecrawl.New(firecrawl.Config{
-			BaseURL:       cfg.Firecrawl.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("firecrawl"),
-			Logger:        logger,
-		})
-		searchProviders = append(searchProviders, p)
-		firecrawlExtract = p
-		e := entry("firecrawl")
-		e.configured, e.status = true, p
-	}
+	firecrawlProvider := firecrawl.New(firecrawl.Config{
+		BaseURL:       cfg.Firecrawl.BaseURL,
+		Client:        client,
+		ReenableAfter: cfg.KeyReenableAfter,
+		Keys:          firecrawlPool,
+		Breaker:       breakerFor("firecrawl"),
+		Logger:        logger,
+	})
+	searchProviders = append(searchProviders, firecrawlProvider)
+	firecrawlExtract = firecrawlProvider
+	entry("firecrawl").status = firecrawlProvider
 
-	pool, configured, err = preparePool("exa", cfg.Exa.APIKeys)
+	exaPool, err := preparePool("exa", cfg.Exa.APIKeys)
 	if err != nil {
 		return nil, err
 	}
-	if configured {
-		p := exa.New(exa.Config{
-			BaseURL:       cfg.Exa.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("exa"),
-			Logger:        logger,
-		})
-		searchProviders = append(searchProviders, p)
-		exaExtract = p
-		e := entry("exa")
-		e.configured, e.status = true, p
-	}
+	exaProvider := exa.New(exa.Config{
+		BaseURL:       cfg.Exa.BaseURL,
+		Client:        client,
+		ReenableAfter: cfg.KeyReenableAfter,
+		Keys:          exaPool,
+		Breaker:       breakerFor("exa"),
+		Logger:        logger,
+	})
+	searchProviders = append(searchProviders, exaProvider)
+	exaExtract = exaProvider
+	entry("exa").status = exaProvider
 
-	pool, configured, err = preparePool("epochal", cfg.Epochal.APIKeys)
+	epochalPool, err := preparePool("epochal", cfg.Epochal.APIKeys)
 	if err != nil {
 		return nil, err
 	}
-	if configured {
-		p := epochal.New(epochal.Config{
-			BaseURL:       cfg.Epochal.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("epochal"),
-			Logger:        logger,
-		})
-		searchProviders = append(searchProviders, p)
-		epochalExtract = p
-		e := entry("epochal")
-		e.configured, e.status = true, p
-	}
+	epochalProvider := epochal.New(epochal.Config{
+		BaseURL:       cfg.Epochal.BaseURL,
+		Client:        client,
+		ReenableAfter: cfg.KeyReenableAfter,
+		Keys:          epochalPool,
+		Breaker:       breakerFor("epochal"),
+		Logger:        logger,
+	})
+	searchProviders = append(searchProviders, epochalProvider)
+	epochalExtract = epochalProvider
+	entry("epochal").status = epochalProvider
 
-	pool, configured, err = preparePool("parallel", cfg.Parallel.APIKeys)
+	parallelPool, err := preparePool("parallel", cfg.Parallel.APIKeys)
 	if err != nil {
 		return nil, err
 	}
-	if configured {
-		p := parallel.New(parallel.Config{
-			BaseURL:       cfg.Parallel.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("parallel"),
-			Logger:        logger,
-		})
-		searchProviders = append(searchProviders, p)
-		parallelExtract = p
-		e := entry("parallel")
-		e.configured, e.status = true, p
-	}
+	parallelProvider := parallel.New(parallel.Config{
+		BaseURL:       cfg.Parallel.BaseURL,
+		Client:        client,
+		ReenableAfter: cfg.KeyReenableAfter,
+		Keys:          parallelPool,
+		Breaker:       breakerFor("parallel"),
+		Logger:        logger,
+	})
+	searchProviders = append(searchProviders, parallelProvider)
+	parallelExtract = parallelProvider
+	entry("parallel").status = parallelProvider
 
-	pool, configured, err = preparePool("you", cfg.You.APIKeys)
+	youPool, err := preparePool("you", cfg.You.APIKeys)
 	if err != nil {
 		return nil, err
 	}
-	if configured {
-		p := you.New(you.Config{
-			BaseURL:       cfg.You.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("you"),
-			Logger:        logger,
-		})
-		searchProviders = append(searchProviders, p)
-		youExtract = p
-		e := entry("you")
-		e.configured, e.status = true, p
-	}
+	youProvider := you.New(you.Config{
+		BaseURL:       cfg.You.BaseURL,
+		Client:        client,
+		ReenableAfter: cfg.KeyReenableAfter,
+		Keys:          youPool,
+		Breaker:       breakerFor("you"),
+		Logger:        logger,
+	})
+	searchProviders = append(searchProviders, youProvider)
+	youExtract = youProvider
+	entry("you").status = youProvider
 
 	if cfg.ArxivEnabled {
 		p := arxiv.New(arxiv.Config{
@@ -319,43 +300,104 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			Breaker: breakerFor("arxiv"),
 		})
 		searchProviders = append(searchProviders, p)
-		e := entry("arxiv")
-		e.configured, e.status = true, p
+		entry("arxiv").status = p
 	}
 
-	pool, jinaKeyed, err := preparePool("jina", cfg.Jina.APIKeys)
+	jinaPool, err := preparePool("jina", cfg.Jina.APIKeys)
 	if err != nil {
 		return nil, err
 	}
-	if jinaKeyed || cfg.JinaKeyless {
-		p := jina.New(jina.Config{
-			BaseURL:       cfg.Jina.BaseURL,
-			Client:        client,
-			ReenableAfter: cfg.KeyReenableAfter,
-			Keys:          pool,
-			Breaker:       breakerFor("jina"),
-			Logger:        logger,
-			Keyless:       cfg.JinaKeyless,
-		})
-		jinaExtract = p
-		e := entry("jina")
-		e.configured, e.status = true, p
-		e.keysNeeded = !cfg.JinaKeyless || (pool != nil && pool.Len() > 0)
-	}
+	jinaProvider := jina.New(jina.Config{
+		BaseURL:       cfg.Jina.BaseURL,
+		Client:        client,
+		ReenableAfter: cfg.KeyReenableAfter,
+		Keys:          jinaPool,
+		Breaker:       breakerFor("jina"),
+		Logger:        logger,
+		Keyless:       cfg.JinaKeyless,
+	})
+	jinaExtract = jinaProvider
+	entry("jina").status = jinaProvider
 
 	nativeProvider := native.New(native.Config{
 		AllowPrivateIPs: cfg.AllowPrivateIPs,
 		AllowedDomains:  cfg.NativeAllowedDomains,
 		Breaker:         breakerFor("native"),
 	})
+	entry("native").status = nativeProvider
+
+	authGuard := tokenauth.NewGuard(st, cfg.RequireAuth, cfg.TokenRPMLimit, cfg.TokenDailyLimit)
+
+	keyed := provider.KeyedProviders()
+	envVars := make(map[string][]string, len(keyed))
+	for _, name := range keyed {
+		info, ok := provider.ProviderInfoByName(name)
+		if !ok {
+			continue
+		}
+		env := strings.ToUpper(strings.TrimSpace(info.Env))
+		if env == "" {
+			envVars[name] = []string{}
+			continue
+		}
+		envVars[name] = []string{
+			"TRELLIS_" + env + "_API_KEY",
+			"TRELLIS_" + env + "_API_KEYS",
+		}
+	}
+	envKeys := map[string][]string{
+		"tavily":    cfg.Tavily.APIKeys,
+		"firecrawl": cfg.Firecrawl.APIKeys,
+		"exa":       cfg.Exa.APIKeys,
+		"epochal":   cfg.Epochal.APIKeys,
+		"parallel":  cfg.Parallel.APIKeys,
+		"you":       cfg.You.APIKeys,
+		"jina":      cfg.Jina.APIKeys,
+	}
+	manager, err = admin.New(admin.Options{
+		Store:          st,
+		Guard:          authGuard,
+		Logger:         logger,
+		KeyedProviders: keyed,
+		EnvVars:        envVars,
+		EnvKeys:        envKeys,
+		Pools:          pools,
+		DefaultRPM:     cfg.TokenRPMLimit,
+		DefaultDaily:   cfg.TokenDailyLimit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("admin manager: %w", err)
+	}
+
+	configured := func(name string) bool {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "native":
+			return true
+		case "arxiv":
+			return cfg.ArxivEnabled
+		case "jina":
+			return cfg.JinaKeyless || manager.HasKeys("jina")
+		default:
+			return manager.HasKeys(name)
+		}
+	}
+	keysNeeded := func(name string) bool {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "native", "arxiv":
+			return false
+		case "jina":
+			return !cfg.JinaKeyless || pools["jina"].Len() > 0
+		default:
+			return true
+		}
+	}
+
 	allExtractors := []provider.ExtractProvider{
 		firecrawlExtract, parallelExtract, youExtract, exaExtract, epochalExtract, tavilyExtract, jinaExtract,
 	}
 	extractByName := make(map[string]provider.ExtractProvider, len(allExtractors)+1)
 	for _, p := range allExtractors {
-		if p != nil {
-			extractByName[strings.ToLower(p.Name())] = p
-		}
+		extractByName[strings.ToLower(p.Name())] = p
 	}
 	effectiveExtractPriority := cfg.ExtractPriority
 	if len(effectiveExtractPriority) == 0 {
@@ -376,20 +418,23 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		}
 	}
 	for _, p := range allExtractors {
-		if p == nil {
+		name := strings.ToLower(p.Name())
+		if _, used := extractSeen[name]; used || !configured(name) {
 			continue
 		}
-		name := strings.ToLower(p.Name())
-		if _, used := extractSeen[name]; !used {
-			logger.Warn("TRELLIS_EXTRACT_PRIORITY omits configured extractor; it will not be used", "provider", name)
-		}
+		logger.Warn("TRELLIS_EXTRACT_PRIORITY omits configured extractor; it will not be used", "provider", name)
 	}
 	// Native is a keyless last-resort fallback after configured paid
 	// extractors; it never preempts a configured extractor.
 	extractProviders = append(extractProviders, nativeProvider)
-	entry("native").status = nativeProvider
 
-	if len(searchProviders) == 0 {
+	configuredSearch := 0
+	for _, p := range searchProviders {
+		if configured(p.Name()) {
+			configuredSearch++
+		}
+	}
+	if configuredSearch == 0 {
 		logger.Warn("no search providers configured; set a provider API key (TRELLIS_<NAME>_API_KEY) or enable the keyless provider (TRELLIS_ARXIV_ENABLED) to enable search")
 	}
 
@@ -397,21 +442,23 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		statuses := make([]provider.HealthStatus, 0, len(entries))
 		for i := range entries {
 			e := &entries[i]
+			isConfigured := configured(e.name)
 			status := provider.HealthStatus{
 				Name:       e.name,
-				Configured: e.configured,
+				Configured: isConfigured,
 				Search:     e.search,
 				Extract:    e.extract,
 			}
-			if !e.configured {
+			if !isConfigured {
 				status.Status = provider.HealthNotConfigured
 				statuses = append(statuses, status)
 				continue
 			}
+			needsKeys := keysNeeded(e.name)
 			status.HealthScore = tracker.Score(e.name)
 			if e.status != nil {
 				status.CircuitState = e.status.CircuitState()
-				if e.keysNeeded {
+				if needsKeys {
 					status.AvailableKeys = e.status.AvailableKeys()
 				}
 			}
@@ -435,7 +482,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 				status.QuotaExhaustedAt = &t
 			}
 			status.Status = provider.HealthOK
-			if e.keysNeeded && status.AvailableKeys == 0 {
+			if needsKeys && status.AvailableKeys == 0 {
 				status.Status = provider.HealthNoHealthyKeys
 			}
 			statuses = append(statuses, status)
@@ -447,6 +494,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	extractAgg.SetHealthTracker(tracker)
 	extractAgg.SetLogger(logger)
 	extractAgg.SetRetryBudget(cfg.RateLimitRetryBudget)
+	extractAgg.SetConfigured(configured)
 	// Map discovery is independent of the extract priority allowlist: every
 	// configured map-capable extractor remains available to /v1/map and
 	// trellis_map.
@@ -464,6 +512,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	mapAgg.SetHealthTracker(tracker)
 	mapAgg.SetLogger(logger)
 	mapAgg.SetRetryBudget(cfg.RateLimitRetryBudget)
+	mapAgg.SetConfigured(configured)
 	effectivePriority := cfg.ProviderPriority
 	if len(effectivePriority) == 0 {
 		effectivePriority = provider.SearchPriority()
@@ -480,6 +529,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Priority:      effectivePriority,
 		Logger:        logger,
 	})
+	searchAgg.SetConfigured(configured)
 
 	cursorSecret := cfg.CursorSecret
 	if cursorSecret == "" {
@@ -517,13 +567,12 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		},
 	))
 
-	authGuard := tokenauth.NewGuard(st, cfg.RequireAuth, cfg.TokenRPMLimit, cfg.TokenDailyLimit)
-
 	handler := httpapi.New(httpapi.Options{
 		Searcher:       searchAgg,
 		Extractor:      extractAgg,
 		Researcher:     researchAgg,
 		Mapper:         mapAgg,
+		Admin:          manager,
 		MCPHandler:     mcpHandler,
 		Health:         healthFn,
 		Auth:           authGuard,
@@ -538,8 +587,9 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		handler:      handler,
 		mcpServer:    mcpServer,
 		healthFn:     healthFn,
-		searchNames:  orderedProviderNames(searchProviders, effectivePriority),
-		extractNames: providerNames(extractProviders),
+		searchOrder:  orderedProviderNames(searchProviders, effectivePriority),
+		extractOrder: providerNames(extractProviders),
+		configured:   configured,
 		store:        st,
 		telemetry:    tel,
 		tracker:      tracker,
@@ -659,10 +709,20 @@ func (a *App) Health(ctx context.Context) []provider.HealthStatus {
 }
 
 // SearchProviderNames lists configured search providers in query order.
-func (a *App) SearchProviderNames() []string { return a.searchNames }
+func (a *App) SearchProviderNames() []string { return a.configuredNames(a.searchOrder) }
 
 // ExtractProviderNames lists configured extract providers in fallback order.
-func (a *App) ExtractProviderNames() []string { return a.extractNames }
+func (a *App) ExtractProviderNames() []string { return a.configuredNames(a.extractOrder) }
+
+func (a *App) configuredNames(order []string) []string {
+	names := make([]string, 0, len(order))
+	for _, name := range order {
+		if a.configured == nil || a.configured(name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
 
 func providerNames[T interface{ Name() string }](items []T) []string {
 	names := make([]string, len(items))
