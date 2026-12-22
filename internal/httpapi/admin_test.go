@@ -475,6 +475,25 @@ func TestAdminKeysEndpoints(t *testing.T) {
 		}
 	})
 
+	t.Run("get_with_cross_origin_headers_passes", func(t *testing.T) {
+		stub := &stubAdmin{listKeysFn: func() (admin.KeyList, error) { return keyList, nil }}
+		srv := New(Options{Auth: guard, Admin: stub})
+		rec := serveWithHeaders(t, srv, http.MethodGet, "/v1/keys", nil, authHeaders("", map[string]string{
+			"Origin":         "http://evil.example",
+			"Sec-Fetch-Site": "cross-site",
+		}))
+		assertJSONResponse(t, rec, http.StatusOK)
+		assertNoStore(t, rec)
+		var got admin.KeyList
+		decodeBody(t, rec.Body.Bytes(), &got)
+		if !reflect.DeepEqual(got, keyList) {
+			t.Errorf("GET /v1/keys = %+v, want %+v", got, keyList)
+		}
+		if stub.listKeysCalls != 1 {
+			t.Errorf("ListKeys calls = %d, want 1", stub.listKeysCalls)
+		}
+	})
+
 	t.Run("post_key", func(t *testing.T) {
 		stub := &stubAdmin{addKeyFn: func(context.Context, int64, string, string, string) (admin.KeyView, error) {
 			return activeView, nil
@@ -734,6 +753,65 @@ func TestAdminKeysEndpoints(t *testing.T) {
 					t.Errorf("admin called for cross-origin request: %+v", stub)
 				}
 			})
+		}
+	})
+
+	t.Run("cross_origin_wrapper_only_wraps_mutations", func(t *testing.T) {
+		stub := &stubAdmin{}
+		srv := New(Options{Auth: guard, Admin: stub})
+		var wrapped []string
+		inner := srv.adminHandler
+		srv.adminHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			wrapped = append(wrapped, r.Method)
+			inner.ServeHTTP(w, r)
+		})
+
+		rec := serveWithHeaders(t, srv, http.MethodGet, "/v1/keys", nil, authHeaders("", map[string]string{
+			"Origin":         "http://evil.example",
+			"Sec-Fetch-Site": "cross-site",
+		}))
+		assertJSONResponse(t, rec, http.StatusOK)
+		assertNoStore(t, rec)
+		if len(wrapped) != 0 {
+			t.Errorf("GET passed through admin wrapper: %v", wrapped)
+		}
+		if stub.listKeysCalls != 1 {
+			t.Errorf("ListKeys calls = %d, want 1", stub.listKeysCalls)
+		}
+
+		cases := []struct {
+			method string
+			target string
+			body   string
+		}{
+			{http.MethodPost, "/v1/keys", `{"provider":"tavily","key":"tvly-secret"}`},
+			{http.MethodPatch, "/v1/keys/12", `{"active":false}`},
+			{http.MethodDelete, "/v1/keys/12", ""},
+		}
+		for _, tc := range cases {
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			headers := authHeaders("", map[string]string{
+				"Origin":         "http://evil.example",
+				"Sec-Fetch-Site": "cross-site",
+			})
+			if tc.body != "" {
+				headers["Content-Type"] = "application/json"
+			}
+			rec := serveWithHeaders(t, srv, tc.method, tc.target, body, headers)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s status = %d, want 403; body: %s", tc.method, rec.Code, rec.Body.String())
+			}
+			assertNoStore(t, rec)
+		}
+		wantWrapped := []string{http.MethodPost, http.MethodPatch, http.MethodDelete}
+		if !reflect.DeepEqual(wrapped, wantWrapped) {
+			t.Errorf("wrapped methods = %v, want %v", wrapped, wantWrapped)
+		}
+		if len(stub.addKeyCalls) != 0 || len(stub.setKeyActiveCalls) != 0 || len(stub.deleteKeyCalls) != 0 {
+			t.Errorf("admin called for cross-origin mutation: %+v", stub)
 		}
 	})
 

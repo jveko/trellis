@@ -106,6 +106,18 @@ func isAdminPath(path string) bool {
 		path == "/v1/tokens" || strings.HasPrefix(path, "/v1/tokens/")
 }
 
+// isAdminMutation reports whether method mutates admin resources and therefore
+// goes through cross-origin protection. Reads dispatch directly so the wrapper
+// only covers mutations.
+func isAdminMutation(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
 // ServeHTTP routes REST and MCP traffic without a framework or per-request
 // middleware chain.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -175,7 +187,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		r = r.WithContext(tokenauth.WithTokenID(r.Context(), res.TokenID))
-		s.adminHandler.ServeHTTP(cw, r)
+		if isAdminMutation(r.Method) {
+			s.adminHandler.ServeHTTP(cw, r)
+		} else {
+			s.serveAdmin(cw, r)
+		}
 		return
 	}
 
