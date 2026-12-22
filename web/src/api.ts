@@ -1,15 +1,23 @@
 import type {
+  AddKeyRequest,
+  CreateTokenRequest,
+  CreateTokenResponse,
   ErrorPayload,
   ExtractRequest,
   ExtractResponse,
   HealthResponse,
+  KeyView,
+  KeysResponse,
   MapRequest,
   MapResponse,
+  MeResponse,
   ResearchRequest,
   ResearchResponse,
   RouteExplanation,
   SearchRequest,
   SearchResponse,
+  TokenView,
+  TokensResponse,
 } from "./types";
 
 export const TOKEN_STORAGE_KEY = "trellis.token";
@@ -72,7 +80,7 @@ export function asApiError(error: unknown): ApiError {
 }
 
 type RequestOptions = {
-  method?: "GET" | "POST";
+  method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: unknown;
   signal?: AbortSignal;
   tokenOverride?: string;
@@ -130,6 +138,8 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     throw new ApiError(response.status, errorPayload, fallback);
   }
 
+  if (response.status === 204 || text === "") return undefined as T;
+
   return payload as T;
 }
 
@@ -137,6 +147,58 @@ export const api = {
   health: (
     opts: { signal?: AbortSignal; tokenOverride?: string; silentUnauthorized?: boolean } = {},
   ) => request<HealthResponse>("/v1/health", { ...opts }),
+
+  me: (
+    opts: { signal?: AbortSignal; tokenOverride?: string; silentUnauthorized?: boolean } = {},
+  ) =>
+    request<MeResponse>("/v1/me", {
+      ...opts,
+      silentUnauthorized: opts.silentUnauthorized ?? true,
+    }),
+
+  keys: {
+    list: (signal?: AbortSignal) =>
+      request<KeysResponse>("/v1/keys", { silentUnauthorized: true, signal }),
+
+    add: (req: AddKeyRequest) =>
+      request<{ key: KeyView }>("/v1/keys", {
+        method: "POST",
+        body: req,
+        silentUnauthorized: true,
+      }),
+
+    setActive: (id: number, active: boolean) =>
+      request<{ key: KeyView }>(`/v1/keys/${id}`, {
+        method: "PATCH",
+        body: { active },
+        silentUnauthorized: true,
+      }),
+
+    remove: (id: number) =>
+      request<void>(`/v1/keys/${id}`, { method: "DELETE", silentUnauthorized: true }),
+  },
+
+  tokens: {
+    list: (signal?: AbortSignal) =>
+      request<TokensResponse>("/v1/tokens", { silentUnauthorized: true, signal }),
+
+    create: (req: CreateTokenRequest) =>
+      request<CreateTokenResponse>("/v1/tokens", {
+        method: "POST",
+        body: req,
+        silentUnauthorized: true,
+      }),
+
+    setActive: (id: number, active: boolean) =>
+      request<{ token: TokenView }>(`/v1/tokens/${id}`, {
+        method: "PATCH",
+        body: { active },
+        silentUnauthorized: true,
+      }),
+
+    remove: (id: number) =>
+      request<void>(`/v1/tokens/${id}`, { method: "DELETE", silentUnauthorized: true }),
+  },
 
   search: (req: SearchRequest, signal?: AbortSignal) =>
     request<SearchResponse>("/v1/search", { method: "POST", body: req, signal }),

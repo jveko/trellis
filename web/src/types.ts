@@ -284,3 +284,52 @@ export type RouteExplanation = {
   fallback_chain?: string[];
   providers: ProviderExplanation[];
 };
+
+export type UserRole = "" | "admin" | "standard";
+export type MeResponse = {
+  authenticated: boolean;
+  role: UserRole;
+  can_manage: boolean;
+  auth_required: boolean;
+};
+export type KeySource = "env" | "managed";
+export type KeyView = {
+  id: number;
+  provider: string;
+  label: string;
+  masked: string;
+  active: boolean;
+  available: boolean;
+  source: KeySource;
+  failure_count: number;
+  cooldown_until: string | null;
+  created_at: string;
+  updated_at: string;
+};
+export type KeyedProvider = { name: string; env_vars: string[] };
+export type KeysResponse = { keys: KeyView[]; providers: KeyedProvider[] };
+export type AddKeyRequest = { provider: string; key: string; label?: string };
+export type TokenRole = "standard" | "admin";
+export type TokenView = {
+  id: number;
+  name: string;
+  role: TokenRole;
+  active: boolean;
+  rpm_limit: number;
+  daily_limit: number;
+  effective_rpm_limit: number;
+  effective_daily_limit: number;
+  created_at: string;
+  updated_at: string;
+  last_used_at: string | null;
+  is_current: boolean;
+};
+export type TokenDefaults = { rpm_limit: number; daily_limit: number };
+export type TokensResponse = { tokens: TokenView[]; defaults: TokenDefaults };
+export type CreateTokenRequest = {
+  name: string;
+  role?: TokenRole;
+  rpm_limit?: number;
+  daily_limit?: number;
+};
+export type CreateTokenResponse = { token: string; token_meta: TokenView };
