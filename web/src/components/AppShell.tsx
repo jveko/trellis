@@ -20,6 +20,7 @@ import { AuthProvider } from "../auth";
 import {
   healthQueryOptions,
   isUnauthorizedError,
+  meQueryOptions,
   summarizeHealth,
   type HealthSummary,
 } from "../queries";
@@ -79,6 +80,7 @@ export function AppShell() {
   const queryClient = useQueryClient();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const [token, setToken] = useState(getStoredToken);
+  const [authEpoch, setAuthEpoch] = useState(0);
   const [forcedAuth, setForcedAuth] = useState(false);
   const [authRequired, setAuthRequired] = useState(readAuthFlag);
   const [connectOpen, setConnectOpen] = useState(false);
@@ -89,9 +91,11 @@ export function AppShell() {
   });
   const mobileNavRef = useRef<HTMLDialogElement>(null);
 
-  const healthQuery = useQuery(healthQueryOptions(token));
+  const healthQuery = useQuery(healthQueryOptions(authEpoch));
+  const meQuery = useQuery(meQueryOptions(authEpoch));
   const summary = summarizeHealth(healthQuery.data);
   const unauthorized = forcedAuth || isUnauthorizedError(healthQuery.error);
+  const meAuthRequired = meQuery.data?.auth_required;
 
   useEffect(() => {
     const onUnauthorized = () => {
@@ -109,6 +113,22 @@ export function AppShell() {
       writeAuthFlag(true);
     }
   }, [unauthorized]);
+
+  useEffect(() => {
+    if (meQuery.isSuccess && meAuthRequired !== undefined) {
+      setAuthRequired(meAuthRequired);
+      writeAuthFlag(meAuthRequired);
+    }
+  }, [meQuery.isSuccess, meAuthRequired]);
+
+  useEffect(() => {
+    if (token && !authRequired && isUnauthorizedError(meQuery.error)) {
+      storeToken("");
+      setToken("");
+      setAuthEpoch((epoch) => epoch + 1);
+      queryClient.removeQueries();
+    }
+  }, [token, authRequired, meQuery.error, queryClient]);
 
   useEffect(() => {
     if (healthQuery.isSuccess && !token) {
@@ -173,7 +193,20 @@ export function AppShell() {
       setForcedAuth(false);
       setAuthRequired(true);
       writeAuthFlag(true);
+      setAuthEpoch((epoch) => epoch + 1);
       void queryClient.invalidateQueries();
+      queryClient.removeQueries();
+    },
+    [queryClient],
+  );
+
+  const handleReplaceToken = useCallback(
+    (nextToken: string) => {
+      storeToken(nextToken);
+      setToken(nextToken);
+      setForcedAuth(false);
+      setAuthEpoch((epoch) => epoch + 1);
+      queryClient.removeQueries();
     },
     [queryClient],
   );
@@ -183,6 +216,7 @@ export function AppShell() {
     setToken("");
     setForcedAuth(false);
     setConnectOpen(false);
+    setAuthEpoch((epoch) => epoch + 1);
     queryClient.removeQueries();
     if (authRequired) writeAuthFlag(true);
   }, [authRequired, queryClient]);
@@ -213,10 +247,21 @@ export function AppShell() {
   const healthError = healthQuery.error instanceof Error ? healthQuery.error.message : "";
   const sidebarStatus = statusCopy(summary, healthQuery.isError, healthError);
 
+  const tokenLabel =
+    meQuery.data?.role === "admin"
+      ? "Admin token"
+      : token
+        ? "Token set"
+        : authRequired
+          ? "Token needed"
+          : "Open access";
+
   const authValue = {
     token,
     authRequired,
+    authEpoch,
     setToken: handleUnlock,
+    replaceToken: handleReplaceToken,
     forgetToken: handleForgetToken,
   };
 
@@ -260,7 +305,7 @@ export function AppShell() {
               title="Token and connection settings"
             >
               <KeyRound aria-hidden="true" />
-              <span>{token ? "Token set" : authRequired ? "Token needed" : "Open access"}</span>
+              <span>{tokenLabel}</span>
             </button>
           </div>
         </aside>
@@ -347,7 +392,7 @@ export function AppShell() {
                 }}
               >
                 <KeyRound aria-hidden="true" />
-                <span>{token ? "Token set" : authRequired ? "Token needed" : "Open access"}</span>
+                <span>{tokenLabel}</span>
               </button>
             </div>
           </div>

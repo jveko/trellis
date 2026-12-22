@@ -1,13 +1,43 @@
 import { queryOptions, useQuery } from "@tanstack/react-query";
 import { api, asApiError, type ApiError } from "./api";
 import { useAuth } from "./auth";
-import type { HealthResponse, HealthStatus } from "./types";
+import type { HealthResponse, HealthStatus, MeResponse } from "./types";
 
-export function healthQueryOptions(token: string) {
+export function healthQueryOptions(epoch: number) {
   return queryOptions({
-    queryKey: ["health", token] as const,
+    queryKey: ["health", epoch] as const,
     queryFn: () => api.health(),
     staleTime: 15_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export function meQueryOptions(epoch: number) {
+  return queryOptions({
+    queryKey: ["me", epoch] as const,
+    queryFn: () => api.me(),
+    staleTime: 15_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export function keysQueryOptions(epoch: number) {
+  return queryOptions({
+    queryKey: ["keys", epoch] as const,
+    queryFn: () => api.keys.list(),
+    staleTime: 10_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export function tokensQueryOptions(epoch: number) {
+  return queryOptions({
+    queryKey: ["tokens", epoch] as const,
+    queryFn: () => api.tokens.list(),
+    staleTime: 10_000,
     retry: false,
     refetchOnWindowFocus: false,
   });
@@ -69,8 +99,36 @@ export function summarizeHealth(data: HealthResponse | undefined): HealthSummary
 }
 
 export function useHealthQuery() {
-  const { token } = useAuth();
-  return useQuery(healthQueryOptions(token));
+  const { authEpoch } = useAuth();
+  return useQuery(healthQueryOptions(authEpoch));
+}
+
+export function useMe(): {
+  data: MeResponse | undefined;
+  error: ApiError | null;
+  isLoading: boolean;
+  isFetching: boolean;
+  refetch: () => Promise<unknown>;
+} {
+  const { authEpoch } = useAuth();
+  const query = useQuery(meQueryOptions(authEpoch));
+  return {
+    data: query.data,
+    error: query.error ? asApiError(query.error) : null,
+    isLoading: query.isPending,
+    isFetching: query.isFetching,
+    refetch: () => query.refetch(),
+  };
+}
+
+export function useKeysQuery(enabled: boolean) {
+  const { authEpoch } = useAuth();
+  return useQuery({ ...keysQueryOptions(authEpoch), enabled });
+}
+
+export function useTokensQuery(enabled: boolean) {
+  const { authEpoch } = useAuth();
+  return useQuery({ ...tokensQueryOptions(authEpoch), enabled });
 }
 
 export function useHealth(): {
@@ -96,4 +154,10 @@ export function useHealth(): {
 
 export function isUnauthorizedError(error: unknown): boolean {
   return error instanceof Error && "status" in error && Number(error.status) === 401;
+}
+
+export function isForbiddenError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { status?: unknown; code?: unknown };
+  return Number(candidate.status) === 403 || candidate.code === "admin_required";
 }

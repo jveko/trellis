@@ -3,7 +3,9 @@ import { createContext, useContext, type ReactNode } from "react";
 export type AuthContextValue = {
   token: string;
   authRequired: boolean;
+  authEpoch: number;
   setToken: (token: string) => void;
+  replaceToken: (token: string) => void;
   forgetToken: () => void;
 };
 
