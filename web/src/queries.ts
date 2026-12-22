@@ -1,4 +1,5 @@
-import { queryOptions, useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
+import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, asApiError, type ApiError } from "./api";
 import { useAuth } from "./auth";
 import type { HealthResponse, HealthStatus, MeResponse } from "./types";
@@ -112,9 +113,10 @@ export function useMe(): {
 } {
   const { authEpoch } = useAuth();
   const query = useQuery(meQueryOptions(authEpoch));
+  const error = query.error ? asApiError(query.error) : null;
   return {
-    data: query.data,
-    error: query.error ? asApiError(query.error) : null,
+    data: error && isCapabilityError(error) ? undefined : query.data,
+    error,
     isLoading: query.isPending,
     isFetching: query.isFetching,
     refetch: () => query.refetch(),
@@ -160,4 +162,17 @@ export function isForbiddenError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const candidate = error as { status?: unknown; code?: unknown };
   return Number(candidate.status) === 403 || candidate.code === "admin_required";
+}
+
+export function isCapabilityError(error: unknown): boolean {
+  return isUnauthorizedError(error) || isForbiddenError(error);
+}
+
+export function useCapabilityRecovery(errors: unknown[]): boolean {
+  const queryClient = useQueryClient();
+  const recoveryNeeded = errors.some(isCapabilityError);
+  useEffect(() => {
+    if (recoveryNeeded) void queryClient.invalidateQueries({ queryKey: ["me"] });
+  }, [recoveryNeeded, queryClient]);
+  return recoveryNeeded;
 }

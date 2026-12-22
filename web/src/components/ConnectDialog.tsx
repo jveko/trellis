@@ -288,15 +288,54 @@ export function ConnectDialog({
                     <span className="callout__title">Authentication is off</span>
                     <span className="callout__detail">
                       This instance accepts API requests without a token. Enable{" "}
-                      <code>TRELLIS_REQUIRE_AUTH=true</code> to require tokens.
+                      <code>TRELLIS_REQUIRE_AUTH=true</code> to require tokens for API and console
+                      requests.
                     </span>
+                    {hasToken ? (
+                      <span className="callout__detail">
+                        This browser holds an API token and sends it with console requests.
+                      </span>
+                    ) : null}
+                    {hasToken && role ? (
+                      <div className="connect-access-role">
+                        {role === "admin" ? (
+                          <span className="chip chip--accent">Admin token</span>
+                        ) : (
+                          <span className="chip">Standard token</span>
+                        )}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
                 <p className="modal__help">
-                  Key and token management still needs an admin token: create one with{" "}
-                  <code>trellis tokens add --admin console</code>, then unlock it on the Providers
-                  or API tokens page.
+                  {role === "admin" ? (
+                    <>
+                      The console stores the token in localStorage under <code>trellis.token</code>.
+                      This admin token can manage provider keys and API tokens from the Providers
+                      and API tokens pages.
+                    </>
+                  ) : (
+                    <>
+                      {role === "standard"
+                        ? "The stored standard token can call the API but not manage keys or tokens. "
+                        : ""}
+                      Key and token management still needs an admin token: create one with{" "}
+                      <code>trellis tokens add --admin console</code>, then unlock it on the
+                      Providers or API tokens page.
+                    </>
+                  )}
                 </p>
+                {hasToken ? (
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn--danger btn--sm"
+                      onClick={onForgetToken}
+                    >
+                      Forget token in this browser
+                    </button>
+                  </div>
+                ) : null}
               </>
             )}
           </div>

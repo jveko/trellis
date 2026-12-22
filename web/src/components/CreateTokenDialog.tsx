@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type SyntheticEvent } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { CircleCheck, X } from "lucide-react";
 import { api, asApiError } from "../api";
 import type { TokenDefaults, TokenRole } from "../types";
@@ -22,6 +23,7 @@ function parseLimit(raw: string): number | null {
 }
 
 export function CreateTokenDialog({ open, defaults, onClose, onCreated }: CreateTokenDialogProps) {
+  const queryClient = useQueryClient();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -150,7 +152,10 @@ export function CreateTokenDialog({ open, defaults, onClose, onCreated }: Create
         else if (/daily/i.test(message)) setDailyError(message);
         else setFormError(message);
       } else if (apiError.status === 401 || apiError.status === 403) {
-        setFormError(apiError.message || "Admin access is required to create tokens.");
+        void queryClient.invalidateQueries({ queryKey: ["me"] });
+        resetForm();
+        onCloseRef.current();
+        return;
       } else {
         setFormError(
           apiError.message || "Could not create the token. Check that the server is reachable.",

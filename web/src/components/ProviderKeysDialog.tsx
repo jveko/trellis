@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type SyntheticEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ChevronDown, X } from "lucide-react";
 import { api, asApiError } from "../api";
-import { useKeysQuery } from "../queries";
+import { useCapabilityRecovery, useKeysQuery, useMe } from "../queries";
 import type { KeyView } from "../types";
 import { formatTimestamp, relativeTime } from "../utils";
 import { ProviderChip, StatusPill } from "./Badges";
@@ -25,6 +25,8 @@ function capitalize(value: string): string {
 export function ProviderKeysDialog({ open, provider, onClose }: ProviderKeysDialogProps) {
   const queryClient = useQueryClient();
   const keysQuery = useKeysQuery(open);
+  const me = useMe();
+  const capabilityLost = useCapabilityRecovery([keysQuery.error, me.error]);
   const providers = keysQuery.data?.providers ?? [];
   const keys = keysQuery.data?.keys ?? [];
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -128,10 +130,14 @@ export function ProviderKeysDialog({ open, provider, onClose }: ProviderKeysDial
     ]);
   }
 
+  async function retryKeys() {
+    await Promise.all([keysQuery.refetch(), me.refetch()]);
+  }
+
   async function handleAdd(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting || busyRef.current) return;
-    if (!selectedProvider) {
+    if (!selectedProvider || !providers.some((item) => item.name === selectedProvider)) {
       setFormError("Choose a provider.");
       providerSelectRef.current?.focus();
       return;
@@ -327,6 +333,13 @@ export function ProviderKeysDialog({ open, provider, onClose }: ProviderKeysDial
   }, [open, provider, selectedProvider, providers]);
 
   useEffect(() => {
+    if (!open || keysQuery.isPending || providers.length === 0) return;
+    if (selectedProvider && !providers.some((item) => item.name === selectedProvider)) {
+      setSelectedProvider("");
+    }
+  }, [open, keysQuery.isPending, providers, selectedProvider]);
+
+  useEffect(() => {
     if (!open || provider !== null || providers.length === 0) return;
     if (!focusPendingRef.current) return;
     focusPendingRef.current = false;
@@ -432,7 +445,16 @@ export function ProviderKeysDialog({ open, provider, onClose }: ProviderKeysDial
           ) : null}
 
           <section className="key-dialog__section" aria-label={`${providerLabel} keys`}>
-            {keysQuery.isPending ? (
+            {capabilityLost ? (
+              <div className="callout callout--info" role="status">
+                <div className="callout__body">
+                  <span className="callout__title">Admin access is required</span>
+                  <span className="callout__detail">
+                    Unlock an admin token on the Providers page to manage provider keys.
+                  </span>
+                </div>
+              </div>
+            ) : keysQuery.isPending ? (
               <div className="key-list" aria-busy="true" aria-live="polite">
                 <span className="sr-only">Loading provider keys…</span>
                 {[0, 1].map((item) => (
@@ -443,7 +465,7 @@ export function ProviderKeysDialog({ open, provider, onClose }: ProviderKeysDial
               <ErrorNotice
                 error={keysError}
                 title="Provider keys could not be loaded"
-                onRetry={() => void keysQuery.refetch()}
+                onRetry={() => void retryKeys()}
                 retryLabel="Retry keys"
               />
             ) : (
@@ -586,77 +608,79 @@ export function ProviderKeysDialog({ open, provider, onClose }: ProviderKeysDial
             )}
           </section>
 
-          <form
-            className="key-form"
-            onSubmit={handleAdd}
-            noValidate
-            aria-label={`Add ${providerLabel} key`}
-          >
-            <SecretInput
-              id={`${baseId}-secret`}
-              label="API key"
-              value={secret}
-              onChange={(next) => {
-                setSecret(next);
-                if (keyError) setKeyError("");
-                if (formError) setFormError("");
-                if (status) setStatus("");
-              }}
-              hint="Stored in this Trellis instance. Never shown again after saving."
-              error={keyError || undefined}
-              placeholder="Paste a provider API key"
-              disabled={submitting}
-              inputRef={secretInputRef}
-            />
-
-            <div className="field">
-              <label className="field-label" htmlFor={labelId}>
-                Label (optional)
-              </label>
-              <input
-                ref={labelInputRef}
-                id={labelId}
-                className="input"
-                type="text"
-                value={label}
-                onChange={(event) => {
-                  setLabel(event.target.value);
-                  if (labelError) setLabelError("");
+          {capabilityLost ? null : (
+            <form
+              className="key-form"
+              onSubmit={handleAdd}
+              noValidate
+              aria-label={`Add ${providerLabel} key`}
+            >
+              <SecretInput
+                id={`${baseId}-secret`}
+                label="API key"
+                value={secret}
+                onChange={(next) => {
+                  setSecret(next);
+                  if (keyError) setKeyError("");
                   if (formError) setFormError("");
+                  if (status) setStatus("");
                 }}
-                placeholder="Work key"
-                maxLength={64}
-                autoComplete="off"
-                spellCheck={false}
+                hint="Stored in this Trellis instance. Never shown again after saving."
+                error={keyError || undefined}
+                placeholder="Paste a provider API key"
                 disabled={submitting}
-                aria-invalid={labelError ? true : undefined}
-                aria-describedby={labelError ? labelErrorId : undefined}
+                inputRef={secretInputRef}
               />
-              {labelError ? (
-                <p className="field-error" id={labelErrorId} role="alert">
-                  {labelError}
-                </p>
-              ) : null}
-            </div>
 
-            {formError ? (
-              <div className="callout callout--error" role="alert">
-                {formError}
+              <div className="field">
+                <label className="field-label" htmlFor={labelId}>
+                  Label (optional)
+                </label>
+                <input
+                  ref={labelInputRef}
+                  id={labelId}
+                  className="input"
+                  type="text"
+                  value={label}
+                  onChange={(event) => {
+                    setLabel(event.target.value);
+                    if (labelError) setLabelError("");
+                    if (formError) setFormError("");
+                  }}
+                  placeholder="Work key"
+                  maxLength={64}
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={submitting}
+                  aria-invalid={labelError ? true : undefined}
+                  aria-describedby={labelError ? labelErrorId : undefined}
+                />
+                {labelError ? (
+                  <p className="field-error" id={labelErrorId} role="alert">
+                    {labelError}
+                  </p>
+                ) : null}
               </div>
-            ) : null}
 
-            <div className="key-form__actions">
-              <button
-                type="submit"
-                className="btn btn--primary"
-                disabled={submitting}
-                aria-busy={submitting || undefined}
-              >
-                {submitting ? <span className="btn__spinner" aria-hidden="true" /> : null}
-                Add key
-              </button>
-            </div>
-          </form>
+              {formError ? (
+                <div className="callout callout--error" role="alert">
+                  {formError}
+                </div>
+              ) : null}
+
+              <div className="key-form__actions">
+                <button
+                  type="submit"
+                  className="btn btn--primary"
+                  disabled={submitting}
+                  aria-busy={submitting || undefined}
+                >
+                  {submitting ? <span className="btn__spinner" aria-hidden="true" /> : null}
+                  Add key
+                </button>
+              </div>
+            </form>
+          )}
 
           <p className="key-status" role="status" aria-live="polite">
             {status}

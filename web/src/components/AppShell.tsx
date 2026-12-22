@@ -20,6 +20,7 @@ import { getStoredToken, storeToken, UNAUTHORIZED_EVENT } from "../api";
 import { AuthProvider } from "../auth";
 import {
   healthQueryOptions,
+  isCapabilityError,
   isUnauthorizedError,
   meQueryOptions,
   summarizeHealth,
@@ -97,8 +98,13 @@ export function AppShell() {
   const healthQuery = useQuery(healthQueryOptions(authEpoch));
   const meQuery = useQuery(meQueryOptions(authEpoch));
   const summary = summarizeHealth(healthQuery.data);
-  const unauthorized = forcedAuth || isUnauthorizedError(healthQuery.error);
-  const meAuthRequired = meQuery.data?.auth_required;
+  const meCapabilityLost = isCapabilityError(meQuery.error);
+  const meRole = meCapabilityLost ? "" : (meQuery.data?.role ?? "");
+  const unauthorized =
+    forcedAuth ||
+    isUnauthorizedError(healthQuery.error) ||
+    (authRequired && Boolean(token) && isUnauthorizedError(meQuery.error));
+  const meAuthRequired = meCapabilityLost ? undefined : meQuery.data?.auth_required;
 
   useEffect(() => {
     const onUnauthorized = () => {
@@ -251,7 +257,7 @@ export function AppShell() {
   const sidebarStatus = statusCopy(summary, healthQuery.isError, healthError);
 
   const tokenLabel =
-    meQuery.data?.role === "admin"
+    meRole === "admin"
       ? "Admin token"
       : token
         ? "Token set"
@@ -259,9 +265,7 @@ export function AppShell() {
           ? "Token needed"
           : "Open access";
   const tokenTitle =
-    meQuery.data?.role === "admin"
-      ? "Token and connection settings · admin"
-      : "Token and connection settings";
+    meRole === "admin" ? "Token and connection settings · admin" : "Token and connection settings";
 
   const authValue = {
     token,
@@ -437,7 +441,7 @@ export function AppShell() {
         onClose={() => setConnectOpen(false)}
         authRequired={authRequired}
         hasToken={Boolean(token)}
-        role={meQuery.data?.role ?? ""}
+        role={meRole}
         onForgetToken={handleForgetToken}
       />
     </AuthProvider>

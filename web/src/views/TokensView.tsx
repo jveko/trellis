@@ -8,7 +8,13 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyButton } from "../components/CopyButton";
 import { CreateTokenDialog } from "../components/CreateTokenDialog";
 import { ErrorNotice } from "../components/ErrorNotice";
-import { isForbiddenError, useMe, useTokensQuery } from "../queries";
+import {
+  isCapabilityError,
+  isForbiddenError,
+  useCapabilityRecovery,
+  useMe,
+  useTokensQuery,
+} from "../queries";
 import type { TokenView } from "../types";
 import { formatInteger, formatTimestamp, pluralize, relativeTime } from "../utils";
 
@@ -19,8 +25,10 @@ type PendingAction = "toggle" | "remove";
 export function TokensView() {
   const queryClient = useQueryClient();
   const me = useMe();
-  const canManage = Boolean(me.data?.can_manage);
-  const tokensQuery = useTokensQuery(canManage);
+  const meCanManage = Boolean(me.data?.can_manage);
+  const tokensQuery = useTokensQuery(meCanManage);
+  const capabilityLost = useCapabilityRecovery([me.error, tokensQuery.error]);
+  const canManage = meCanManage && !capabilityLost;
   const [createOpen, setCreateOpen] = useState(false);
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [rowPending, setRowPending] = useState<{ id: number; action: PendingAction } | null>(null);
@@ -41,7 +49,7 @@ export function TokensView() {
   const tokens = tokensQuery.data?.tokens ?? [];
   const defaults = tokensQuery.data?.defaults ?? { rpm_limit: 0, daily_limit: 0 };
   const tokensError = tokensQuery.error ? asApiError(tokensQuery.error) : null;
-  const meFailure = me.error && me.error.status !== 401 ? me.error : null;
+  const meFailure = me.error && !isCapabilityError(me.error) ? me.error : null;
   const forbidden = isForbiddenError(tokensQuery.error) || isForbiddenError(me.error);
   const showAccess = !me.isLoading && (!canManage || forbidden) && !(meFailure && !me.data);
   const showAdmin = !me.isLoading && canManage && !forbidden;

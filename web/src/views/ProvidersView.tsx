@@ -5,7 +5,7 @@ import { AdminUnlockDialog } from "../components/AdminUnlockDialog";
 import { healthStatusLabel, healthStatusTone, StatusPill } from "../components/Badges";
 import { ErrorNotice } from "../components/ErrorNotice";
 import { ProviderKeysDialog } from "../components/ProviderKeysDialog";
-import { useHealth, useMe } from "../queries";
+import { useCapabilityRecovery, useHealth, useKeysQuery, useMe } from "../queries";
 import type { HealthStatus } from "../types";
 import {
   cx,
@@ -20,7 +20,13 @@ export function ProvidersView() {
   const queryClient = useQueryClient();
   const health = useHealth();
   const me = useMe();
-  const canManage = Boolean(me.data?.can_manage);
+  const meCanManage = Boolean(me.data?.can_manage);
+  const keysQuery = useKeysQuery(meCanManage);
+  const capabilityLost = useCapabilityRecovery([me.error, keysQuery.error]);
+  const canManage = meCanManage && !capabilityLost;
+  const keyedProviders = new Set(
+    (keysQuery.data?.providers ?? []).map((provider) => provider.name),
+  );
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [keysDialog, setKeysDialog] = useState<{ open: boolean; provider: string | null }>({
     open: false,
@@ -57,6 +63,7 @@ export function ProvidersView() {
   }
 
   function openKeys(provider: string) {
+    if (!canManage || !keyedProviders.has(provider)) return;
     setKeysDialog({ open: true, provider });
   }
 
@@ -248,6 +255,7 @@ export function ProvidersView() {
                         provider={provider}
                         key={provider.name}
                         canManage={canManage}
+                        keyed={keyedProviders.has(provider.name)}
                         onManageKeys={openKeys}
                         onAddKey={openKeys}
                       />
@@ -283,11 +291,13 @@ export function ProvidersView() {
 function ProviderRow({
   provider,
   canManage,
+  keyed,
   onManageKeys,
   onAddKey,
 }: {
   provider: HealthStatus;
   canManage: boolean;
+  keyed: boolean;
   onManageKeys: (provider: string) => void;
   onAddKey: (provider: string) => void;
 }) {
@@ -305,6 +315,7 @@ function ProviderRow({
   const requests = provider.total_requests ?? 0;
   const errors = provider.error_count ?? 0;
   const muted = !provider.configured;
+  const actionable = canManage && keyed;
 
   return (
     <tr className={muted ? "is-unconfigured" : undefined}>
@@ -325,9 +336,9 @@ function ProviderRow({
       </td>
       <td
         data-label="Keys"
-        className={cx("num", !canManage && "mono", muted && !canManage && "provider-optional")}
+        className={cx("num", !actionable && "mono", muted && !actionable && "provider-optional")}
       >
-        {canManage ? (
+        {actionable ? (
           provider.configured ? (
             <button
               type="button"
