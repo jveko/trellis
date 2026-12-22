@@ -75,6 +75,7 @@ type Options struct {
 	Researcher     Researcher
 	RouteExplainer RouteExplainer
 	Mapper         Mapper
+	Admin          Admin
 	MCPHandler     http.Handler
 	Health         func(context.Context) []provider.HealthStatus
 	Auth           *tokenauth.Guard
@@ -86,7 +87,8 @@ type Options struct {
 
 // Server is the root HTTP handler for Trellis.
 type Server struct {
-	opts Options
+	opts         Options
+	adminHandler http.Handler
 }
 
 // New builds the root HTTP handler.
@@ -94,7 +96,14 @@ func New(opts Options) *Server {
 	if opts.MaxBodyBytes <= 0 {
 		opts.MaxBodyBytes = defaultMaxBodyBytes
 	}
-	return &Server{opts: opts}
+	s := &Server{opts: opts}
+	s.adminHandler = http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.serveAdmin))
+	return s
+}
+
+func isAdminPath(path string) bool {
+	return path == "/v1/keys" || strings.HasPrefix(path, "/v1/keys/") ||
+		path == "/v1/tokens" || strings.HasPrefix(path, "/v1/tokens/")
 }
 
 // ServeHTTP routes REST and MCP traffic without a framework or per-request
@@ -144,7 +153,35 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.finishTelemetry(cw, ev, start, panicked, panicStack)
 	}()
 
-	if s.opts.Auth != nil && path != "/healthz" && path != "/live" {
+	if isAdminPath(path) {
+		cw.Header().Set("Cache-Control", "no-store")
+		if s.opts.Admin == nil || s.opts.Auth == nil {
+			writeError(r.Context(), cw, http.StatusNotFound, "not_found", "not found")
+			return
+		}
+		res := s.opts.Auth.AuthorizeAdmin(r)
+		ev.TokenID = res.TokenID
+		if !res.Allowed {
+			if res.Status == http.StatusUnauthorized {
+				cw.Header().Set("WWW-Authenticate", "Bearer")
+			}
+			writeAPIError(r.Context(), cw, res.Status, apiErrorEnvelope{
+				Code:              res.Code,
+				Message:           res.Message,
+				Status:            res.Status,
+				Retryable:         res.Status == http.StatusTooManyRequests || res.Status == http.StatusServiceUnavailable || res.Status == http.StatusGatewayTimeout,
+				RetryAfterSeconds: res.RetryAfter,
+			})
+			return
+		}
+		r = r.WithContext(tokenauth.WithTokenID(r.Context(), res.TokenID))
+		s.adminHandler.ServeHTTP(cw, r)
+		return
+	}
+
+	if path == "/v1/me" {
+		cw.Header().Set("Cache-Control", "no-store")
+	} else if s.opts.Auth != nil && path != "/healthz" && path != "/live" {
 		res := s.opts.Auth.Authorize(r)
 		ev.TokenID = res.TokenID
 		if !res.Allowed {
@@ -164,6 +201,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch path {
+	case "/v1/me":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(r.Context(), cw, "GET")
+			return
+		}
+		s.handleMe(cw, r)
 	case "/mcp":
 		if s.opts.MCPHandler == nil {
 			writeError(r.Context(), cw, http.StatusNotFound, "not_found", "not found")
