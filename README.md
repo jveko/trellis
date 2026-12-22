@@ -16,9 +16,9 @@ Pinned to **Go 1.27.5** with [mise](https://mise.jdx.dev/) (verified against go.
 - **Extraction** — configured paid extractors first in the `TRELLIS_EXTRACT_PRIORITY` allowlist order (default `firecrawl,parallel,you,exa,epochal,tavily,jina`), then keyless `native` fetch + HTML text extraction as a last-resort fallback; providers include Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, and Jina Reader (keyed or opt-in keyless). Capability negotiation hard-gates `schema`/`prompt`/`json` to capable providers (Firecrawl for schema/prompt) and reports soft capability gaps as warnings instead of silently ignoring them. Content quality gate rejects anti-bot, captcha, empty, and too-short pages; `formats`, `only_main_content`, `force_fresh`, provider filter, batch up to 20 URLs with 8 workers; aggregate `max_total_chars` bounds both content and JSON, `concise` mode, injection-pattern `warnings`, native domain allowlist, and invisible/control character stripping. Map discovery uses registry map order (`firecrawl`, `tavily`) with host-scope filtering and fallback on empty results. Native cannot execute JavaScript; JS-heavy pages should use a JS-capable provider.
 - **Research** — web search (including provider answer and citations when returned) plus top-N page scraping with a 60s budget, deduplicated citations, providers-consulted evidence with partial markers, per-page provider/truncation/warning metadata, provider error lists, and HMAC-signed cursor pagination with total counts; MCP progress notifications when the transport supports a session. Research synthesis is not configured: `synthesize=true` returns `503 synthesis_unavailable` before any provider call.
 - **Health and resilience** — rolling 100-sample health scoring, per-provider circuit breaker (5 provider faults → open, 10s half-open probe), proactive per-provider token-bucket pacing and concurrency semaphores, exponential backoff with jitter on 5xx/transport failures without striking keys, team-wide cooldown for team-rate-limited providers (Firecrawl, Exa, Epochal, Tavily, You.com), persisted/restored health snapshots with last-error/rate-limit/quota fields, ready checks that treat open circuits and exhausted quotas as unhealthy, `/v1/health`, and the `trellis_health` MCP tool.
-- **API keys and tokens** — provider keys persist with rotation state; optional extra keys form a pool with round-robin rotation, 60s rate-limit/exhaustion cooldowns (Retry-After aware), 3 auth-failure strikes disabled for the re-enable window (default 24h), and automatic recovery on success. Client API tokens carry per-token RPM and daily quotas, with optional required auth (`TRELLIS_REQUIRE_AUTH=true`).
+- **API keys and tokens** — provider keys persist with rotation state; optional extra keys form a pool with round-robin rotation, 60s rate-limit/exhaustion cooldowns (Retry-After aware), 3 auth-failure strikes disabled for the re-enable window (default 24h), and automatic recovery on success. Client API tokens carry per-token RPM and daily quotas, roles (`standard`/`admin`), and optional required auth (`TRELLIS_REQUIRE_AUTH=true`); admin tokens can manage keys and tokens via `/v1/keys` and `/v1/tokens` even when required auth is off.
 - **Telemetry and stats** — every HTTP request and MCP tool call is recorded asynchronously in SQLite (`request_log`) with request/token IDs, route, provider, status, latency, bytes, informational cost, error message, typed error code, rate-limit flag, retry-after seconds, provider error count, and compact provider failure details; failed/degraded requests also emit one structured `slog` line, with provider retry/cooldown/circuit events and per-attempt logs available at debug level; prune by retention and max rows; inspect with `trellis stats [-breakdown]` and `trellis errors`.
-- **SQLite storage** — schema v4 stores `api_keys`, `api_tokens`, `provider_state`, and `request_log` (with error message, error_code, rate_limited, retry_after_seconds, provider_errors, provider_error_details) in a local pure-Go database (`modernc.org/sqlite`, WAL, mode 0600, default `trellis.db`).
+- **SQLite storage** — schema v5 stores `api_keys`, `api_tokens` (with `standard`/`admin` role), `provider_state`, and `request_log` (with error message, error_code, rate_limited, retry_after_seconds, provider_errors, provider_error_details) in a local pure-Go database (`modernc.org/sqlite`, WAL, mode 0600, default `trellis.db`).
 - **Evaluation harness** — `cmd/trellis-eval` runs a fixed JSONL query set against each configured provider, the routed policy, and a per-query oracle, writes raw observations for replay, and reports NDCG@10, MRR, recall, answer accuracy, duplicate rate, latency percentiles, cost, and oracle regret.
 - **MCP** — tools `search`, `extract_url`, `trellis_map`, `research`, `trellis_health` with real enums in input schemas, Markdown `content` wrapped with untrusted-content framing, typed `structuredContent`, typed actionable tool errors (`code`/`message`/`hint`/`retryable`/`retry_after_seconds`/`provider_errors`/`request_id`/`upstream_code`/`param`/`docs_url`; see [docs/errors.md](docs/errors.md)), progress notifications (stdio/session-capable transports), and tool-call telemetry, over stateless JSON Streamable HTTP (`/mcp`) and stdio (`trellis mcp-stdio`).
 - **Performance** — pooled hand-written JSON encoders (zero allocations per search response), sharded TTL cache + singleflight, shared tuned HTTP transport, SSRF-safe native dialer, PGO workflow.
@@ -57,6 +57,7 @@ Tokens and required auth:
 
 ```bash
 TRELLIS_DB_PATH=trellis.db ./bin/trellis tokens add -rpm 60 -daily 1000 agent-one
+TRELLIS_DB_PATH=trellis.db ./bin/trellis tokens add --admin console
 TRELLIS_REQUIRE_AUTH=true TRELLIS_DB_PATH=trellis.db ./bin/trellis serve
 curl -H 'Authorization: Bearer tok-...' http://localhost:8080/v1/health
 ./bin/trellis stats -since 24h
@@ -67,7 +68,7 @@ curl -H 'Authorization: Bearer tok-...' http://localhost:8080/v1/health
 The browser console at `/` is a Vite+ (VoidZero) and React + TypeScript app in `web/`, built with TanStack Router, TanStack Query, and TanStack Form. Its production bundle is embedded into the Go binary from `internal/webui/dist` and served without a separate web server.
 
 - **Views:** Search (strategy, mode, provider, filters, answer, citations, corroboration, provider coverage, cURL export, route handoff), Extract (multi-URL, fallback chain, reader/raw/JSON views, warnings, per-URL attempts), Research (cited brief, scraped pages, signed-cursor pagination, evidence), Map (URL inventory with client filter and Extract handoff), Route (eligibility, health, circuit, weight, cost, and Search handoff), Providers (health summary, key availability, circuit state, requests, errors).
-- **Auth:** `/`, `/assets/*`, `/favicon.svg`, `/site.webmanifest`, and `/robots.txt` are public so the console shell can load. When `TRELLIS_REQUIRE_AUTH=true`, the console prompts for an API token, verifies it against `GET /v1/health`, and keeps it in browser `localStorage`; every `/v1/*` and `/mcp` request remains behind `tokenauth.Guard`.
+- **Auth:** `/`, `/assets/*`, `/favicon.svg`, `/site.webmanifest`, and `/robots.txt` are public so the console shell can load. When `TRELLIS_REQUIRE_AUTH=true`, the console prompts for an API token, verifies it against `GET /v1/health`, and keeps it in browser `localStorage`; every regular `/v1/*` and `/mcp` request remains behind `tokenauth.Guard` (`/v1/me` identifies an optional token without enforcing quotas, and `/v1/keys`/`/v1/tokens` always require an active admin token).
 - **Connect panel:** the sidebar Connect dialog shows the current base URL, MCP Streamable HTTP + stdio client config, REST cURL examples, and token controls.
 - **Security:** embedded assets are served with a self-only Content-Security-Policy, immutable cache headers for hashed assets, `nosniff`, `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY`. Remote images inside extracted markdown are not rendered; markdown is sanitized and rendered without raw HTML.
 
@@ -133,7 +134,7 @@ The image is based on `gcr.io/distroless/static-debian12:nonroot` (uid/gid `6553
 | `TRELLIS_KEY_REENABLE_AFTER` | `24h` | Disable window after 3 consecutive key failures |
 | `TRELLIS_JINA_KEYLESS` | `false` | Enable keyless Jina Reader extraction (20 RPM shared keyless limit) |
 | `TRELLIS_ARXIV_ENABLED` | `false` | Enable keyless arXiv Atom search (3s request pacing) |
-| `TRELLIS_REQUIRE_AUTH` | `false` | Require a valid stored API token on all paths except `/healthz` and `/live` |
+| `TRELLIS_REQUIRE_AUTH` | `false` | Require a valid stored API token on all paths except `/healthz`, `/live`, and `/v1/me`; `/v1/keys` and `/v1/tokens` always require an active admin token |
 | `TRELLIS_TOKEN_RPM` | `60` | Default per-token per-minute request limit |
 | `TRELLIS_TOKEN_DAILY_LIMIT` | `0` | Default per-token daily request limit (`0` unlimited) |
 | `TRELLIS_RESEARCH_PAGE_SIZE` | `5` | Default research scraped-pages page size (1–10) |
@@ -170,18 +171,19 @@ Errors are sanitized and never contain key or token values; upstream bodies are 
 
 ### SQLite storage
 
-Trellis stores keys, tokens, provider snapshots, and request telemetry in SQLite (`TRELLIS_DB_PATH`, default `trellis.db`). The database is opened with WAL mode, `busy_timeout=5000`, `synchronous=NORMAL`, one connection, and file permissions `0600` where the OS supports them. Schema migrations run automatically on open (v1 creates `api_keys`; v2 adds `api_tokens`, `provider_state`, `request_log` and indexes; v3 adds error-observability columns to `request_log`; v4 adds `provider_error_details`).
+Trellis stores keys, tokens, provider snapshots, and request telemetry in SQLite (`TRELLIS_DB_PATH`, default `trellis.db`). The database is opened with WAL mode, `busy_timeout=5000`, `synchronous=NORMAL`, one connection, and file permissions `0600` where the OS supports them. Schema migrations run automatically on open (v1 creates `api_keys`; v2 adds `api_tokens`, `provider_state`, `request_log` and indexes; v3 adds error-observability columns to `request_log`; v4 adds `provider_error_details`; v5 adds `api_tokens.role` defaulting to `standard`).
 
-- **`api_keys`** — provider API keys and rotation state (`provider`, `key`, `label`, `active`, `failure_count`, `cooldown_until`). Env keys seed with insert-only semantics; active rows load into the key pool with persisted state; transitions write through. A provider with any stored row is configured even if all keys are disabled (`no_healthy_keys`). Manage with `trellis keys list|add|enable|disable|remove` (CLI changes apply on next `serve`/`mcp-stdio` start; deleting an env-sourced key re-imports it on restart). `trellis keys` accepts the registry-driven keyed provider names: `epochal`, `exa`, `firecrawl`, `parallel`, `tavily`, `you`, `jina`.
-- **`api_tokens`** — client API tokens (`tok-` prefix + 32 random bytes base64url), human name, active flag, per-token `rpm_limit`/`daily_limit` (0 falls back to server defaults), timestamps. Plaintext with the same local personal-use threat model; `trellis tokens` masks values in listings. Manage with `trellis tokens list|add|enable|disable|remove` (restart applies changes immediately; a running server refreshes cached token records within 60s; `add` prints the token once).
+- **`api_keys`** — provider API keys and rotation state (`provider`, `key`, `label`, `active`, `failure_count`, `cooldown_until`). Env keys seed with insert-only semantics; active rows load into the key pool with persisted state; transitions write through. A provider with any stored row is configured even if all keys are disabled (`no_healthy_keys`). Keys matching env-provided values are reported as `source:"env"` by the admin API and cannot be deleted there (`409 env_managed_key`) — disable them or remove the env var. Admin API key mutations reconcile live provider pools immediately; manage with `trellis keys list|add|enable|disable|remove` (CLI changes apply on next `serve`/`mcp-stdio` start; deleting an env-sourced key re-imports it on restart). `trellis keys` accepts the registry-driven keyed provider names: `epochal`, `exa`, `firecrawl`, `parallel`, `tavily`, `you`, `jina`.
+- **`api_tokens`** — client API tokens (`tok-` prefix + 32 random bytes base64url), human name, active flag, role (`standard` or `admin`; default `standard`), per-token `rpm_limit`/`daily_limit` (0 falls back to server defaults), timestamps, and sampled `last_used_at` (best-effort at most once per token per minute). Plaintext with the same local personal-use threat model; `trellis tokens` masks values in listings. Admin tokens may also manage keys/tokens via `/v1/keys` and `/v1/tokens`; an active admin token must remain (CLI and API refuse to disable/delete the last one). Manage with `trellis tokens list|add [--admin]|enable|disable|remove` (`list` shows `role=...`; `add` prints the token once with its role; CLI changes apply on restart or after cached entries expire within 60s, while newly added tokens work on first use; admin API mutations apply live by reconciling pools and invalidating the token cache).
 - **`provider_state`** — per-provider JSON snapshots of the health tracker entry and circuit breaker, flushed periodically and on shutdown, restored on startup.
 - **`request_log`** — asynchronous request/tool-call events (`id`, `ts` (Unix ms timestamp), `request_id`, `token_id`, `method`, `path`, `tool`, `provider_used`, `status`, `latency_ms`, `bytes_out`, `cost_usd`, `error` (sanitized message), `error_code`, `rate_limited`, `retry_after_seconds`, `provider_errors`, `provider_error_details`) with indexes on `ts`, `tool`, and `provider_used`. Schema v4 adds `provider_error_details` by migration. Pruned at startup and hourly by `TRELLIS_REQUEST_LOG_RETENTION` and `TRELLIS_REQUEST_LOG_MAX_ROWS`; `trellis stats -breakdown` reports error-code, rate-limit, and provider-error totals, and `trellis errors` lists recent failed/degraded requests with messages and provider details.
 
 ```bash
 ./bin/trellis keys list [provider]          # masked provider keys + rotation state
 ./bin/trellis keys add tavily - primary     # reads key from stdin when key is "-"
-./bin/trellis tokens list                   # masked API tokens + effective limits
+./bin/trellis tokens list                   # masked API tokens + role/effective limits
 ./bin/trellis tokens add -rpm 60 -daily 1000 agent-one
+./bin/trellis tokens add --admin console    # admin token for /v1/keys and /v1/tokens
 ./bin/trellis tokens enable 2
 ./bin/trellis tokens disable 2
 ./bin/trellis tokens remove 2
@@ -195,7 +197,7 @@ Trellis stores keys, tokens, provider snapshots, and request telemetry in SQLite
 
 ### Authentication, limits, and request IDs
 
-When `TRELLIS_REQUIRE_AUTH=true`, every HTTP and MCP HTTP request except `GET /healthz` and `GET /live` requires a stored active token supplied as `Authorization: Bearer <token>`, `X-API-Key: <token>`, or `X-MCP-Token: <token>` (stdio MCP does not require a token). Token authorization uses a 60s in-memory lookup cache (5s negative cache) and enforces fixed-minute RPM and UTC-day request quotas atomically; rejected requests do not consume quota. Token enable/disable/remove changes take effect immediately on restart or after cached entries expire (up to 60s).
+When `TRELLIS_REQUIRE_AUTH=true`, every HTTP and MCP HTTP request except `GET /healthz`, `GET /live`, and `GET /v1/me` requires a stored active token supplied as `Authorization: Bearer <token>`, `X-API-Key: <token>`, or `X-MCP-Token: <token>` (stdio MCP does not require a token). `GET /v1/me` identifies an optional presented token (`authenticated`, `role`, `can_manage`, `auth_required`) without enforcing quotas. Admin routes (`/v1/keys`, `/v1/tokens`) always require an active admin token even when required auth is off (standard token → `403 admin_required`; missing/invalid → `401 unauthorized`). Token authorization uses a 60s in-memory lookup cache (5s negative cache) and enforces fixed-minute RPM and UTC-day request quotas atomically; rejected requests do not consume quota. Allowed token authentications sample `last_used_at` best-effort at most once per token per minute. Admin API key/token mutations apply live (key pools reconciled, auth cache invalidated); CLI key changes apply on the next `serve` start and CLI token enable/disable/remove changes after restart or cached-entry expiry (up to 60s; newly added tokens work on first use).
 
 - Missing/invalid/disabled token → `401` `{"error":"unauthorized","message":"..."}` with `WWW-Authenticate: Bearer`.
 - RPM exceeded → `429` `{"error":"rate_limited","message":"..."}`; daily quota exceeded → `429` `{"error":"quota_exceeded","message":"..."}`; both include `Retry-After` in seconds (minimum 1).
@@ -221,7 +223,14 @@ All responses are JSON. Errors use `{"error":"<code>","message":"<text>"}` and r
 | `POST /v1/extract` | JSON extract request |
 | `GET /v1/research?query=...` | Research with query params; includes `cursor`, `page_size`, `synthesize` |
 | `POST /v1/research` | JSON research request |
+| `GET /v1/me` | Identify optional token → `{"authenticated","role","can_manage","auth_required"}` (no quota) |
+| `GET /v1/keys`, `POST /v1/keys` | Admin: list masked provider keys + provider metadata, or add a key (`{"provider","key","label"}`) |
+| `PATCH /v1/keys/{id}`, `DELETE /v1/keys/{id}` | Admin: enable/disable (`{"active":bool}`) or delete a stored key (env-sourced → `409 env_managed_key`) |
+| `GET /v1/tokens`, `POST /v1/tokens` | Admin: list token metadata/defaults, or create a token (`role` defaults `standard`; plaintext returned once) |
+| `PATCH /v1/tokens/{id}`, `DELETE /v1/tokens/{id}` | Admin: enable/disable or delete a token (last active admin/current token → `409`) |
 | `POST /mcp` | MCP Streamable HTTP endpoint (stateless, JSON responses) |
+
+Admin routes (`/v1/keys*`, `/v1/tokens*`) always require an active `admin` token even when `TRELLIS_REQUIRE_AUTH=false`; POST/PATCH require `Content-Type: application/json`, mutations are cross-origin protected, and error codes are listed in [docs/errors.md](docs/errors.md).
 
 ### Search
 
@@ -442,6 +451,7 @@ See [docs/evaluation.md](docs/evaluation.md) for the case/observation/extract sc
 │   │   └── default.pgo     # PGO profile generated by `mise run pgo:collect`
 │   └── trellis-eval/       # offline provider bake-off evaluation CLI
 ├── internal/
+│   ├── admin/              # key/token management service: validation, live sync, auth cache invalidation
 │   ├── app/                # store + key pools + engines + auth/telemetry + state flusher wiring
 │   ├── cache/              # sharded TTL cache
 │   ├── config/             # env config loader
@@ -449,7 +459,7 @@ See [docs/evaluation.md](docs/evaluation.md) for the case/observation/extract sc
 │   ├── eval/               # evaluation data model, metrics, report, markdown
 │   ├── extract/            # extraction aggregator, quality gate, injection scanner
 │   ├── health/             # rolling health tracker + circuit breaker + snapshots
-│   ├── httpapi/            # REST + MCP HTTP handler, auth/telemetry, encoders
+│   ├── httpapi/            # REST + MCP HTTP handler, admin API, auth/telemetry, encoders
 │   ├── keypool/            # key rotation, cooldowns, failure strikes
 │   ├── mcp/                # MCP tools, enums schemas, untrusted framing, progress, telemetry
 │   ├── provider/           # contracts, registry, key-pooled HTTP helper, URL/text helpers
@@ -465,9 +475,9 @@ See [docs/evaluation.md](docs/evaluation.md) for the case/observation/extract sc
 │   ├── reqid/              # request ID generation/context
 │   ├── research/           # web search + scrape + pagination
 │   ├── search/             # routing, strategies (incl. max), Explain, RRF/fuzzy, cache
-│   ├── store/              # SQLite v4: api_keys, api_tokens, provider_state, request_log
+│   ├── store/              # SQLite v5: api_keys, api_tokens, provider_state, request_log
 │   ├── telemetry/          # async request log + informational cost estimation
-│   ├── tokenauth/          # token auth + RPM/daily quota guard
+│   ├── tokenauth/          # token auth + admin-role guard + sampled last-used + RPM/daily quotas
 │   └── webui/              # embedded console handler + built dist (go:embed)
 ├── web/                    # Vite+ / React / TypeScript console source (TanStack Router, Query, Form)
 ├── scripts/
@@ -494,14 +504,14 @@ Ported from `../mysearch` (left untouched as reference) or added on top of the s
 - Extract quality gate, provider fallback semantics (max 2 keys, 408 fails over), 50k limit, title fallback; aggregate caps, concise mode, injection scanner, native allowlist and invisible-character stripping (new).
 - Research flow (web search + scrape, budgets, citations, evidence; lean defaults 5/1); cursor pagination and progress notifications (new).
 - Key exhaustion status table, failure strikes + re-enable window, key status/health reporting, circuit breaker (5 failures / 10s half-open probe), provider health scoring, provider retry/rate-limit behavior; state snapshot persistence (new).
-- API token storage/CRUD, per-token RPM/daily limits, required auth, request IDs, request_log accounting, usage stats (SQLite equivalents of D1/DO/admin pieces).
+- API token storage/CRUD with `standard`/`admin` roles, per-token RPM/daily limits, required and admin auth, request IDs, request_log accounting, usage stats (SQLite equivalents of D1/DO/admin pieces).
 - Agent tool set and markdown + structured output style (`search`, `extract_url`, `research`, `trellis_health`), now with enums, untrusted-content framing, warnings, progress, and actionable errors.
 - Offline provider bake-off evaluation harness (Trellis addition).
 
 Deliberately **not** ported (Cloudflare-specific or not needed):
 
 - Durable Objects (`KeyPoolDO`, `McpSessionDO`), Cloudflare D1/KV, stateful MCP sessions/SSE transport (MCP HTTP remains stateless JSON; progress only when the transport exposes a session/progress token).
-- Admin dashboard, PBKDF2/admin auth, Analytics Engine, credit/usage sync cron.
+- Admin dashboard UI (management is via the admin-token-authorized JSON API and CLI; the console has no admin screens), PBKDF2/password admin auth, Analytics Engine, credit/usage sync cron.
 - CONNECT outbound proxy nodes (Cloudflare egress workaround; Go's transport handles proxies normally).
 - Search cursor pagination (the search cursor path is effectively unreachable in mysearch; research has signed scraped-page pagination).
 - Social/X provider search and research synthesis (both were removed in the lineup slim-down; research synthesis requests return `503 synthesis_unavailable`).
