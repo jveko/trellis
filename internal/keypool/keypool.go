@@ -207,6 +207,22 @@ func (p *Pool) IsActiveHandle(handle int) bool {
 	return handle >= 0 && handle < len(p.slots) && p.slots[handle].active
 }
 
+// State reports the current record ID, failure count and cooldown of the
+// active slot at handle. ok is false for inactive or out-of-range handles. It
+// reads the live slot under RLock and never invokes OnChange.
+func (p *Pool) State(handle int) (id int64, fails uint32, cooldownUntil time.Time, ok bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if handle < 0 || handle >= len(p.slots) || !p.slots[handle].active {
+		return 0, 0, time.Time{}, false
+	}
+	s := p.slots[handle]
+	if until := s.cooldownUntil.Load(); until > 0 {
+		cooldownUntil = time.Unix(0, until).UTC()
+	}
+	return s.id, s.failures.Load(), cooldownUntil, true
+}
+
 // Len reports the number of active keys in the pool.
 func (p *Pool) Len() int {
 	p.mu.RLock()

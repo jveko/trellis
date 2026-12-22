@@ -46,9 +46,9 @@ func setupManager(t *testing.T, mutate func(*admin.Options)) (*admin.Manager, *s
 	for _, name := range testProviders {
 		provider := name
 		pools[provider] = keypool.NewWithOptions(nil, keypool.Options{
-			OnChange: func(handle int, keyID int64, key string, fails uint32, cooldownUntil time.Time) {
+			OnChange: func(handle int, _ int64, _ string, _ uint32, _ time.Time) {
 				if mgr != nil {
-					mgr.PersistKeyState(provider, handle, keyID, fails, cooldownUntil)
+					mgr.PersistKeyState(provider, handle)
 				}
 			},
 		})
@@ -628,14 +628,20 @@ func TestPersistKeyStateAndStaleHandle(t *testing.T) {
 		t.Fatalf("fresh key view = %+v, want nil cooldown, available, zero failures", fresh)
 	}
 
-	future := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
-	mgr.PersistKeyState("tavily", handle, view.ID, 2, future)
+	// Drive the live pool state: a 1h cooldown plus two failure strikes.
+	before := time.Now().UTC()
+	pool.Cool(handle, time.Hour)
+	pool.Fail(handle)
+	pool.Fail(handle)
+	after := time.Now().UTC()
+
+	mgr.PersistKeyState("tavily", handle)
 	rec, err := st.KeyByID(view.ID)
 	if err != nil {
 		t.Fatalf("KeyByID() error = %v", err)
 	}
-	if rec.FailureCount != 2 || !rec.CooldownUntil.Equal(future) {
-		t.Fatalf("persisted state = failures %d cooldown %v, want 2 and %v", rec.FailureCount, rec.CooldownUntil, future)
+	if rec.FailureCount != 2 || rec.CooldownUntil.Before(before.Add(time.Hour-time.Second)) || rec.CooldownUntil.After(after.Add(time.Hour+time.Second)) {
+		t.Fatalf("persisted state = failures %d cooldown %v, want 2 and cooldown near %v", rec.FailureCount, rec.CooldownUntil, before.Add(time.Hour))
 	}
 	list, err = mgr.ListKeys()
 	if err != nil {
@@ -645,8 +651,8 @@ func TestPersistKeyStateAndStaleHandle(t *testing.T) {
 	if cooling.CooldownUntil == nil || cooling.Available || cooling.FailureCount != 2 {
 		t.Fatalf("cooling key view = %+v, want non-nil cooldown, unavailable, 2 failures", cooling)
 	}
-	if parsed := parseTimestamp(t, *cooling.CooldownUntil); !parsed.Equal(future) {
-		t.Fatalf("CooldownUntil = %v, want %v", parsed, future)
+	if parsed := parseTimestamp(t, *cooling.CooldownUntil); parsed.Before(before.Add(time.Hour-time.Second)) || parsed.After(after.Add(time.Hour+time.Second)) {
+		t.Fatalf("CooldownUntil = %v, want near %v", parsed, before.Add(time.Hour))
 	}
 
 	if err := mgr.DeleteKey(ctx, 1, view.ID); err != nil {
@@ -655,7 +661,7 @@ func TestPersistKeyStateAndStaleHandle(t *testing.T) {
 	if _, err := st.KeyByID(view.ID); !errors.Is(err, store.ErrKeyNotFound) {
 		t.Fatalf("KeyByID() after delete error = %v, want store.ErrKeyNotFound", err)
 	}
-	mgr.PersistKeyState("tavily", handle, view.ID, 3, future)
+	mgr.PersistKeyState("tavily", handle)
 	if _, err := st.KeyByID(view.ID); !errors.Is(err, store.ErrKeyNotFound) {
 		t.Fatalf("stale PersistKeyState error = %v, want row to stay deleted", err)
 	}
@@ -671,8 +677,7 @@ func TestPersistKeyStateAndStaleHandle(t *testing.T) {
 		t.Fatalf("re-added key reused id %d", readded.ID)
 	}
 	pool.Fail(handle)
-	mgr.PersistKeyState("tavily", handle, readded.ID, 4, future)
-	mgr.PersistKeyState("tavily", handle, view.ID, 4, future)
+	mgr.PersistKeyState("tavily", handle)
 	rec, err = st.KeyByID(readded.ID)
 	if err != nil {
 		t.Fatalf("KeyByID(re-added) error = %v", err)
@@ -699,13 +704,14 @@ func TestPersistKeyStateAndStaleHandle(t *testing.T) {
 	if rec.FailureCount != 1 || rec.CooldownUntil.IsZero() {
 		t.Fatalf("callback state = failures %d cooldown %v, want 1 and non-zero cooldown", rec.FailureCount, rec.CooldownUntil)
 	}
-	mgr.PersistKeyState("tavily", newHandle, readded.ID, 3, future)
+	pool.Fail(newHandle)
+	mgr.PersistKeyState("tavily", newHandle)
 	rec, err = st.KeyByID(readded.ID)
 	if err != nil {
 		t.Fatalf("KeyByID(re-added) error = %v", err)
 	}
-	if rec.FailureCount != 3 || !rec.CooldownUntil.Equal(future) {
-		t.Fatalf("direct persisted state = failures %d cooldown %v, want 3 and %v", rec.FailureCount, rec.CooldownUntil, future)
+	if rec.FailureCount != 2 || rec.CooldownUntil.IsZero() {
+		t.Fatalf("direct persisted state = failures %d cooldown %v, want 2 and non-zero cooldown", rec.FailureCount, rec.CooldownUntil)
 	}
 	pool.Success(newHandle)
 	rec, err = st.KeyByID(readded.ID)
@@ -716,7 +722,8 @@ func TestPersistKeyStateAndStaleHandle(t *testing.T) {
 		t.Fatalf("success state = failures %d cooldown %v, want 0 and zero", rec.FailureCount, rec.CooldownUntil)
 	}
 
-	mgr.PersistKeyState("unknown", 0, 1, 1, future)
+	mgr.PersistKeyState("unknown", 0)
+	mgr.PersistKeyState("tavily", 9999)
 }
 
 func TestReenablingActiveKeyResetsPoolState(t *testing.T) {
@@ -795,6 +802,74 @@ func TestReenablingActiveKeyResetsPoolState(t *testing.T) {
 	rec, err = st.KeyByID(added.ID)
 	if err != nil || rec.FailureCount != 1 {
 		t.Fatalf("store state after re-enable + Fail = (%+v, %v), want failure_count 1", rec, err)
+	}
+}
+
+func TestPersistKeyStateAfterReEnableDoesNotResurrectState(t *testing.T) {
+	mgr, st, _, pools := setupManager(t, nil)
+	ctx := context.Background()
+	const key = "tvly-reenable-race-1234"
+
+	added, err := mgr.AddKey(ctx, 1, "tavily", key, "primary")
+	if err != nil {
+		t.Fatalf("AddKey() error = %v", err)
+	}
+	pool := pools["tavily"]
+	handle, value, ok := pool.Acquire()
+	if !ok || value != key {
+		t.Fatalf("Acquire() = (%d, %q, %v), want key %q", handle, value, ok, key)
+	}
+
+	// Put the slot and its row into failure/cooling state.
+	pool.Cool(handle, time.Hour)
+	pool.Fail(handle)
+	rec, err := st.KeyByID(added.ID)
+	if err != nil {
+		t.Fatalf("KeyByID() error = %v", err)
+	}
+	_, prevFails, prevCooldown, ok := pool.State(handle)
+	if !ok || prevFails != 1 || prevCooldown.IsZero() {
+		t.Fatalf("State(handle) = (_, %d, %v, %v), want failures 1 and non-zero cooldown", prevFails, prevCooldown, ok)
+	}
+	if rec.FailureCount != 1 || rec.CooldownUntil.IsZero() {
+		t.Fatalf("store state before re-enable = failures %d cooldown %v, want 1 and non-zero", rec.FailureCount, rec.CooldownUntil)
+	}
+
+	// Re-enabling the key resets both the DB row and the live slot.
+	view, err := mgr.SetKeyActive(ctx, 1, added.ID, true)
+	if err != nil {
+		t.Fatalf("SetKeyActive(true) error = %v", err)
+	}
+	if !view.Available || view.FailureCount != 0 || view.CooldownUntil != nil {
+		t.Fatalf("SetKeyActive(true) view = %+v, want available with zero failures and nil cooldown", view)
+	}
+
+	// A late callback must not resurrect the pre-reset state; PersistKeyState
+	// reads the live slot rather than any snapshot the callback carried.
+	mgr.PersistKeyState("tavily", handle)
+
+	rec, err = st.KeyByID(added.ID)
+	if err != nil {
+		t.Fatalf("KeyByID() after late callback error = %v", err)
+	}
+	if rec.FailureCount != 0 || !rec.CooldownUntil.IsZero() {
+		t.Fatalf("store state after late callback = failures %d cooldown %v, want 0 and zero", rec.FailureCount, rec.CooldownUntil)
+	}
+	if got := pool.Failures(handle); got != 0 {
+		t.Fatalf("pool.Failures(handle) after late callback = %d, want 0", got)
+	}
+	if got := pool.Available(); got != 1 {
+		t.Fatalf("pool.Available() after late callback = %d, want 1", got)
+	}
+	if _, fails, cooldown, ok := pool.State(handle); !ok || fails != 0 || !cooldown.IsZero() {
+		t.Fatalf("pool.State(handle) after late callback = (_, %d, %v, %v), want 0 failures and zero cooldown", fails, cooldown, ok)
+	}
+	list, err := mgr.ListKeys()
+	if err != nil {
+		t.Fatalf("ListKeys() error = %v", err)
+	}
+	if got := findKeyView(t, list, added.ID); !got.Available || got.FailureCount != 0 || got.CooldownUntil != nil {
+		t.Fatalf("view after late callback = %+v, want available, 0 failures, nil cooldown", got)
 	}
 }
 

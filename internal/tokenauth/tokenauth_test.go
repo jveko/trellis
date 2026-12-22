@@ -480,6 +480,8 @@ func TestAuthorizeAdminRequiresAdminEvenWhenAuthDisabled(t *testing.T) {
 func TestAuthorizeAdminAppliesLimits(t *testing.T) {
 	t.Parallel()
 	guard, st := newTestGuard(t, true, 0, 0)
+	fixed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	guard.now = func() time.Time { return fixed }
 	admin, err := st.CreateTokenWithRole("limited-admin", store.TokenRoleAdmin, 1, 0)
 	if err != nil {
 		t.Fatalf("CreateTokenWithRole(limited-admin) error = %v", err)

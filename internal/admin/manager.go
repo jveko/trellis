@@ -152,15 +152,21 @@ func (m *Manager) HasKeys(provider string) bool {
 	return m.hasKeys[name] > 0
 }
 
-// PersistKeyState persists rotation state for the key identified by an active
-// pool handle. Stale or unknown handles are ignored so late callbacks cannot
-// write to a deleted or re-added record.
-func (m *Manager) PersistKeyState(provider string, handle int, keyID int64, fails uint32, cooldownUntil time.Time) {
+// PersistKeyState persists the live rotation state of the key identified by an
+// active pool handle. The state is read from the pool under its lock instead of
+// trusting a callback snapshot, so a late callback after a concurrent reset
+// cannot resurrect stale state. Inactive, unknown, and record-less (ID 0)
+// handles are ignored.
+func (m *Manager) PersistKeyState(provider string, handle int) {
 	provider = normalizeName(provider)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	pool := m.pools[provider]
-	if pool == nil || !pool.IsActiveHandle(handle) {
+	if pool == nil {
+		return
+	}
+	keyID, fails, cooldownUntil, ok := pool.State(handle)
+	if !ok || keyID == 0 {
 		return
 	}
 	if err := m.store.UpdateKeyStateByID(keyID, int(fails), cooldownUntil); err != nil && m.logger != nil {

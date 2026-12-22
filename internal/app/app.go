@@ -184,9 +184,9 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		}
 		pool := keypool.NewWithOptions(active, keypool.Options{
 			ReenableAfter: cfg.KeyReenableAfter,
-			OnChange: func(handle int, keyID int64, _ string, fails uint32, cooldownUntil time.Time) {
+			OnChange: func(handle int, _ int64, _ string, _ uint32, _ time.Time) {
 				if manager != nil {
-					manager.PersistKeyState(name, handle, keyID, fails, cooldownUntil)
+					manager.PersistKeyState(name, handle)
 				}
 			},
 		})

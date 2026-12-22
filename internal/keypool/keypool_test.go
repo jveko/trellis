@@ -921,6 +921,51 @@ func TestPoolOnChangeCarriesHandleAndRecordID(t *testing.T) {
 	}
 }
 
+func TestPoolStateReportsLiveSlot(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(50_000, 0)
+	p := NewWithOptions([]Key{
+		{Value: "a", ID: 11},
+		{Value: "b", ID: 22},
+	}, Options{ReenableAfter: time.Hour})
+	p.now = func() time.Time { return now }
+
+	id, fails, cooldown, ok := p.State(0)
+	if !ok || id != 11 || fails != 0 || !cooldown.IsZero() {
+		t.Fatalf("State(0) = (%d, %d, %v, %v), want (11, 0, zero, true)", id, fails, cooldown, ok)
+	}
+
+	p.Fail(1)
+	wantCooldown := now.Add(2 * time.Second).UTC()
+	id, fails, cooldown, ok = p.State(1)
+	if !ok || id != 22 || fails != 1 || !cooldown.Equal(wantCooldown) || cooldown.Location() != time.UTC {
+		t.Fatalf("State(1) after Fail = (%d, %d, %v, %v), want (22, 1, %v UTC, true)", id, fails, cooldown, ok, wantCooldown)
+	}
+
+	p.Cool(1, 15*time.Second)
+	_, fails, cooldown, ok = p.State(1)
+	wantCooldown = now.Add(15 * time.Second).UTC()
+	if !ok || fails != 1 || !cooldown.Equal(wantCooldown) {
+		t.Fatalf("State(1) after Cool = (_, %d, %v, %v), want (1, %v, true)", fails, cooldown, ok, wantCooldown)
+	}
+
+	p.Success(1)
+	id, fails, cooldown, ok = p.State(1)
+	if !ok || id != 22 || fails != 0 || !cooldown.IsZero() {
+		t.Fatalf("State(1) after Success = (%d, %d, %v, %v), want (22, 0, zero, true)", id, fails, cooldown, ok)
+	}
+
+	p.Sync([]Key{{Value: "a", ID: 11}})
+	if _, _, _, ok := p.State(1); ok {
+		t.Fatalf("State(1) for removed handle ok = true, want false")
+	}
+	for _, handle := range []int{-1, 2, 99} {
+		if _, _, _, ok := p.State(handle); ok {
+			t.Fatalf("State(%d) ok = true, want false", handle)
+		}
+	}
+}
+
 func TestPoolConcurrentSyncAndAcquire(t *testing.T) {
 	t.Parallel()
 	keySets := [][]Key{

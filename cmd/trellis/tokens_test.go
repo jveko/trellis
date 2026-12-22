@@ -1,33 +1,10 @@
 package main
 
 import (
-	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
-
-func captureTokensOutput(t *testing.T, fn func() error) (string, error) {
-	t.Helper()
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe() error = %v", err)
-	}
-	old := os.Stdout
-	os.Stdout = w
-	defer func() { os.Stdout = old }()
-	runErr := fn()
-	if err := w.Close(); err != nil {
-		t.Fatalf("close stdout pipe: %v", err)
-	}
-	data, err := io.ReadAll(r)
-	_ = r.Close()
-	if err != nil {
-		t.Fatalf("read stdout pipe: %v", err)
-	}
-	return string(data), runErr
-}
 
 func tokenLine(t *testing.T, output string) string {
 	t.Helper()
@@ -47,7 +24,7 @@ func tokenLine(t *testing.T, output string) string {
 func TestRunTokensAdminRoleAndLastAdminGuard(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "trellis.db")
 	run := func(args ...string) (string, error) {
-		return captureTokensOutput(t, func() error {
+		return captureStdout(t, func() error {
 			return runTokens(path, 60, 0, args)
 		})
 	}

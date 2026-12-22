@@ -167,7 +167,7 @@ Use the same volume, env file, and published port as the main run command. `--st
     ghcr.io/jveko/trellis:latest keys add tavily - primary < /path/to/tavily.key
   ```
 
-  Env-provided keys seed SQLite on startup (insert-only); keys matching env values are reported as `source:"env"` by the admin API and cannot be deleted there (`409 env_managed_key`) — disable them or remove the env var. CLI key changes apply on the next `serve` start; admin API (console) key mutations reconcile live provider pools immediately. To pass a key without exposing it in `ps`, use stdin (`-`) as shown.
+  Env-provided keys seed SQLite on startup (insert-only); keys matching env values are reported as `source:"env"` by the admin API and cannot be deleted there (`409 env_managed_key`) — disable them or remove the env var. CLI key changes apply on the next `serve` start; admin API key mutations reconcile live provider pools immediately. To pass a key without exposing it in `ps`, use stdin (`-`) as shown.
 
 - **Client API tokens and admin bootstrap:** create and manage tokens with `tokens` against the same volume:
 

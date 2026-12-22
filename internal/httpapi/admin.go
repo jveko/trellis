@@ -59,8 +59,9 @@ type meEnvelope struct {
 	AuthRequired  bool   `json:"auth_required"`
 }
 
-// serveAdmin dispatches management endpoints. Auth and cross-origin protection
-// wrap this handler in ServeHTTP/New.
+// serveAdmin dispatches management endpoints. Auth wraps this handler in
+// ServeHTTP; cross-origin protection wraps admin mutations (POST/PATCH/DELETE)
+// only, while GET bypasses it.
 func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
