@@ -32,11 +32,11 @@ func main() {
 	}
 }
 
-func run(args []string) error {
+func run(args []string) (retErr error) {
 	command := "serve"
 	if len(args) > 0 {
 		switch args[0] {
-		case "serve", "mcp-stdio", "providers", "keys", "tokens", "stats", "version", "healthcheck", "help", "-h", "--help":
+		case "serve", "mcp-stdio", "providers", "keys", "tokens", "stats", "errors", "version", "healthcheck", "help", "-h", "--help":
 			command = args[0]
 			args = args[1:]
 		default:
@@ -66,13 +66,22 @@ func run(args []string) error {
 		return runTokens(cfg.DBPath, cfg.TokenRPMLimit, cfg.TokenDailyLimit, args)
 	case "stats":
 		return runStats(cfg.DBPath, args)
+	case "errors":
+		return runErrors(cfg.DBPath, args)
 	}
 	logger := newLogger(cfg)
 	application, err := app.New(cfg, version, logger)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = application.Close() }()
+	defer func() {
+		if err := application.Close(); err != nil {
+			logger.Error("close application failed", "error", err)
+			if retErr == nil {
+				retErr = fmt.Errorf("close application: %w", err)
+			}
+		}
+	}()
 
 	switch command {
 	case "providers":
@@ -145,7 +154,9 @@ func serve(cfg config.Config, application *app.App, logger *slog.Logger, args []
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			logger.Error("graceful shutdown failed", "error", err)
-			_ = server.Close()
+			if closeErr := server.Close(); closeErr != nil {
+				logger.Error("server close failed", "error", closeErr)
+			}
 			return err
 		}
 		logger.Info("shutdown complete")
@@ -245,6 +256,8 @@ Usage:
   trellis tokens add [-rpm N] [-daily N] <name>
   trellis tokens enable|disable|remove <id>
   trellis stats [-since 24h] [-json]  request/latency/cost stats from SQLite
+  trellis errors [-since 24h] [-limit 20] [-status 5xx] [-code CODE] [-path PATH]
+                [-tool TOOL] [-provider NAME] [-json]  recent failed requests
   trellis healthcheck [-url URL] [-timeout 3s]  probe the HTTP health endpoint
   trellis version                 print the build version
   trellis help                    show this help

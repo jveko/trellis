@@ -200,8 +200,10 @@ func TestRunVersionPrintsVersionInfo(t *testing.T) {
 func TestUsageMentionsHealthcheck(t *testing.T) {
 	var buf bytes.Buffer
 	usage(&buf)
-	if !strings.Contains(buf.String(), "healthcheck") {
-		t.Fatalf("usage output = %q, want healthcheck command documented", buf.String())
+	for _, want := range []string{"healthcheck", "trellis errors"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("usage output = %q, want %q documented", buf.String(), want)
+		}
 	}
 }
 
