@@ -107,7 +107,7 @@ Notes:
 - `--read-only` with `/tmp` tmpfs and the `/data` volume is the supported hardened layout. Set `TRELLIS_DB_PATH=:memory:` only for intentional ephemeral runs; it loses keys, tokens, stats, and health state on restart.
 - Publish only to a local/private interface when a host reverse proxy terminates TLS, for example `-p 127.0.0.1:8080:8080`. The container speaks plain HTTP; TLS termination and public ingress are the host's responsibility, not another container in this deployment.
 - To change environment variables, recreate the container (`docker rm -f trellis`, then `docker run ...`). `docker restart` does not reload `--env-file` contents.
-- Set `TRELLIS_LOG_FORMAT=json` in `.env` for structured JSON logs on stderr; view with `docker logs -f trellis`. Adjust verbosity with `TRELLIS_LOG_LEVEL`.
+- Set `TRELLIS_LOG_FORMAT=json` in `.env` for structured JSON logs on stderr; view with `docker logs -f trellis`. Adjust verbosity with `TRELLIS_LOG_LEVEL`. Failed or degraded HTTP requests and MCP tool calls emit one structured `slog` line with `request_id`, status, latency, error code/message, provider attribution, and provider failure details (panics include a stack trace); provider retry/cooldown/circuit events and fallback attempts log at debug/warn. Use `TRELLIS_LOG_LEVEL=debug` for per-attempt diagnostics, and `trellis errors --since 24h` against the SQLite volume for historical failed/degraded requests with stored messages and provider details.
 
 ### Health and readiness
 
@@ -292,7 +292,7 @@ Schema migrations run automatically when the database is opened. Rolling back to
 - Inspect `docker logs trellis` and `docker inspect --format '{{json .State.Health}}' trellis`. Docker logs include healthcheck failure output.
 - Verify `TRELLIS_ADDR` matches the healthcheck target. The default healthcheck probes `http://127.0.0.1:8080/healthz`; set `TRELLIS_HEALTHCHECK_URL` when changing the port.
 - Allow the 10s start period before treating initial `starting` as a failure.
-- The image has no shell; use the CLI via `docker run --rm ... /usr/local/bin/trellis ...` (Entrypoint is already `trellis`; pass `version`, `healthcheck -url ...`, `providers`, or `stats` as arguments) rather than `docker exec ... sh`.
+- The image has no shell; use the CLI via `docker run --rm ... /usr/local/bin/trellis ...` (Entrypoint is already `trellis`; pass `version`, `healthcheck -url ...`, `providers`, `stats`, or `errors` as arguments) rather than `docker exec ... sh`.
 
 ### Provider requests fail or hang
 
@@ -305,6 +305,7 @@ Schema migrations run automatically when the database is opened. Rolling back to
 
 - Run exactly one container per SQLite volume. Do not mount the same volume into multiple running containers; horizontal scaling requires independent instances and volumes.
 - Ensure the volume has free disk space; `request_log` retention is controlled by `TRELLIS_REQUEST_LOG_RETENTION` and `TRELLIS_REQUEST_LOG_MAX_ROWS`.
+- Inspect recent failures with `trellis errors --since 24h` (mounted against the SQLite volume) or `docker logs trellis` for live structured failure lines; use `-status 5xx`, `-code provider_error`, `-tool search`, or `-provider tavily` to narrow.
 - Stop the container before backup or container replacement to avoid stale WAL/SHM files.
 
 ### Smoke test locally
