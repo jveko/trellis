@@ -12,6 +12,7 @@ on:
       - go.sum
       - cmd/**
       - internal/**
+      - web/**
       - scripts/docker-smoke.sh
   workflow_dispatch:
 
@@ -58,7 +59,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
           labels: |
             org.opencontainers.image.title=trellis
-            org.opencontainers.image.description=Trellis search aggregation server
+            org.opencontainers.image.description=Trellis search aggregation server and web console
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.version.outputs.version }}

@@ -32,6 +32,15 @@ jobs:
       - name: Install syft
         uses: anchore/sbom-action/download-syft@v0
 
+      - name: Verify embedded web console is current
+        run: |
+          mise run ui:build
+          if [ -n "$(git status --porcelain -- internal/webui/dist)" ]; then
+            git status --short -- internal/webui/dist
+            echo "::error::internal/webui/dist is out of date; run mise run ui:build and commit the result before tagging."
+            exit 1
+          fi
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:

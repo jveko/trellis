@@ -36,6 +36,14 @@ jobs:
       - name: Run CI checks with coverage
         run: mise run ci
 
+      - name: Verify embedded console bundle is current
+        run: |
+          if [ -n "$(git status --porcelain -- internal/webui/dist)" ]; then
+            git status --short -- internal/webui/dist
+            echo "::error::internal/webui/dist is out of date; run mise run ui:build and commit the result."
+            exit 1
+          fi
+
       - name: Report coverage summary
         if: always() && hashFiles('coverage.out') != ''
         run: |
