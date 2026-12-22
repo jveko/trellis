@@ -606,6 +606,33 @@ func TestInvalidateTokensImmediateRevocation(t *testing.T) {
 	}
 }
 
+func TestInvalidateTokensDuringLookupDoesNotRestoreRevokedToken(t *testing.T) {
+	t.Parallel()
+	guard, st := newTestGuard(t, true, 0, 0)
+	tok := mustCreateToken(t, st, "raced-revoked", 0, 0)
+	req := requestWithAuth("Bearer " + tok.Token)
+
+	// Simulate deactivation and cache invalidation after an in-flight lookup
+	// has read the active record from the store but before it caches it.
+	guard.afterStoreRead = func() {
+		if _, err := st.SetTokenActive(tok.ID, false); err != nil {
+			t.Fatalf("SetTokenActive(false) error = %v", err)
+		}
+		guard.InvalidateTokens()
+	}
+	first := guard.Authorize(req)
+	guard.afterStoreRead = nil
+	if !first.Allowed || first.TokenID != tok.ID {
+		t.Fatalf("in-flight Authorize() = %+v, want allowed token id %d", first, tok.ID)
+	}
+
+	res := guard.Authorize(req)
+	if res.Allowed || res.Status != http.StatusUnauthorized || res.Code != "unauthorized" ||
+		res.Message != "invalid API token" || res.TokenID != 0 {
+		t.Fatalf("Authorize() after concurrent invalidation = %+v, want 401 unauthorized", res)
+	}
+}
+
 func TestSampledTouchToken(t *testing.T) {
 	t.Parallel()
 	guard, st := newTestGuard(t, true, 0, 0)

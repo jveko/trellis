@@ -57,7 +57,12 @@ type Guard struct {
 	defaultDaily int
 	now          func() time.Time
 
+	// afterStoreRead is an unexported test seam invoked after a store lookup
+	// and before the result is cached.
+	afterStoreRead func()
+
 	mu        sync.Mutex
+	epoch     uint64
 	cache     map[string]tokenCacheEntry
 	rates     map[int64]*rateWindow
 	daily     map[int64]*dailyWindow
@@ -178,6 +183,7 @@ func (g *Guard) InvalidateTokens() {
 		return
 	}
 	g.mu.Lock()
+	g.epoch++
 	g.cache = make(map[string]tokenCacheEntry)
 	g.mu.Unlock()
 }
@@ -265,6 +271,7 @@ func (g *Guard) touch(id int64, now time.Time) {
 func (g *Guard) lookup(token string) (store.TokenRecord, bool) {
 	now := time.Now()
 	g.mu.Lock()
+	epoch := g.epoch
 	if entry, ok := g.cache[token]; ok && now.Before(entry.expires) {
 		g.mu.Unlock()
 		return entry.record, entry.found
@@ -272,24 +279,30 @@ func (g *Guard) lookup(token string) (store.TokenRecord, bool) {
 	g.mu.Unlock()
 
 	if g.store == nil {
-		g.cacheStore(token, store.TokenRecord{}, false, negativeCacheTTL, now)
+		g.cacheStore(token, store.TokenRecord{}, false, negativeCacheTTL, now, epoch)
 		return store.TokenRecord{}, false
 	}
 
 	record, err := g.store.TokenByValue(token)
+	if g.afterStoreRead != nil {
+		g.afterStoreRead()
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrTokenNotFound) {
-			g.cacheStore(token, store.TokenRecord{}, false, negativeCacheTTL, now)
+			g.cacheStore(token, store.TokenRecord{}, false, negativeCacheTTL, now, epoch)
 		}
 		return store.TokenRecord{}, false
 	}
-	g.cacheStore(token, record, true, tokenCacheTTL, now)
+	g.cacheStore(token, record, true, tokenCacheTTL, now, epoch)
 	return record, true
 }
 
-func (g *Guard) cacheStore(token string, record store.TokenRecord, found bool, ttl time.Duration, now time.Time) {
+func (g *Guard) cacheStore(token string, record store.TokenRecord, found bool, ttl time.Duration, now time.Time, epoch uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.epoch != epoch {
+		return
+	}
 	g.cache[token] = tokenCacheEntry{record: record, found: found, expires: now.Add(ttl)}
 	if now.Sub(g.lastSweep) >= tokenCacheCleanGap {
 		g.lastSweep = now
