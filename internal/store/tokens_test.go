@@ -1,8 +1,10 @@
 package store_test
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -241,6 +243,232 @@ func TestListTokensOrder(t *testing.T) {
 	}
 	if tokens[2].ID != replacement.ID {
 		t.Fatalf("last token ID = %d, want new id %d", tokens[2].ID, replacement.ID)
+	}
+}
+
+func TestMigrationV4AddsTokenRoleDefaultStandard(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "v4.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open() error = %v", err)
+	}
+	ddl := []string{
+		`CREATE TABLE schema_migrations (
+			version INTEGER PRIMARY KEY,
+			applied_at INTEGER NOT NULL
+		)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, 1)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (3, 1)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (4, 1)`,
+		`CREATE TABLE api_tokens (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			token TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL,
+			active INTEGER NOT NULL DEFAULT 1,
+			rpm_limit INTEGER NOT NULL DEFAULT 0,
+			daily_limit INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			last_used_at INTEGER NOT NULL DEFAULT 0
+		)`,
+		`INSERT INTO api_tokens (token, name, active, rpm_limit, daily_limit, created_at, updated_at, last_used_at)
+			VALUES ('tok-legacy', 'legacy', 1, 0, 0, 1800000000000, 1800000000001, 0)`,
+	}
+	for _, stmt := range ddl {
+		if _, err := db.Exec(stmt); err != nil {
+			_ = db.Close()
+			t.Fatalf("setup v4 schema: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close() error = %v", err)
+	}
+
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("Open(v4 db) error = %v", err)
+	}
+	tokens, err := st.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens() after migration error = %v", err)
+	}
+	if len(tokens) != 1 || tokens[0].Name != "legacy" {
+		t.Fatalf("ListTokens() after migration = %+v, want legacy token", tokens)
+	}
+	if tokens[0].Role != store.TokenRoleStandard {
+		t.Fatalf("migrated legacy token Role = %q, want %q", tokens[0].Role, store.TokenRoleStandard)
+	}
+	admin, err := st.CreateTokenWithRole("admin-console", store.TokenRoleAdmin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole(admin) error = %v", err)
+	}
+	if admin.Role != "admin" {
+		t.Fatalf("CreateTokenWithRole(admin) Role = %q, want admin", admin.Role)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("reopen Open(%q) error = %v", path, err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	}()
+	tokens, err = reopened.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens() after reopen error = %v", err)
+	}
+	if len(tokens) != 2 {
+		t.Fatalf("ListTokens() after reopen = %+v, want 2 tokens", tokens)
+	}
+	roles := make(map[string]string, len(tokens))
+	for _, tok := range tokens {
+		roles[tok.Name] = tok.Role
+	}
+	if roles["legacy"] != store.TokenRoleStandard || roles["admin-console"] != store.TokenRoleAdmin {
+		t.Fatalf("reopened token roles = %v, want legacy=%q admin-console=%q",
+			roles, store.TokenRoleStandard, store.TokenRoleAdmin)
+	}
+}
+
+func TestCreateTokenWithRole(t *testing.T) {
+	t.Parallel()
+	st := openMemory(t)
+	for _, role := range []string{store.TokenRoleStandard, store.TokenRoleAdmin} {
+		rec, err := st.CreateTokenWithRole("role-"+role, role, 10, 20)
+		if err != nil {
+			t.Fatalf("CreateTokenWithRole(%q) error = %v", role, err)
+		}
+		if rec.Role != role || rec.Name != "role-"+role || !rec.Active ||
+			rec.RPMLimit != 10 || rec.DailyLimit != 20 {
+			t.Fatalf("CreateTokenWithRole(%q) = %+v", role, rec)
+		}
+		got, err := st.TokenByValue(rec.Token)
+		if err != nil {
+			t.Fatalf("TokenByValue(%q) error = %v", role, err)
+		}
+		if got.Role != role {
+			t.Fatalf("TokenByValue(%q) Role = %q, want %q", role, got.Role, role)
+		}
+	}
+
+	standard, err := st.CreateToken("default-role", 0, 0)
+	if err != nil {
+		t.Fatalf("CreateToken() error = %v", err)
+	}
+	if standard.Role != store.TokenRoleStandard {
+		t.Fatalf("CreateToken() Role = %q, want %q", standard.Role, store.TokenRoleStandard)
+	}
+
+	if _, err := st.CreateTokenWithRole("x", "owner", 0, 0); !errors.Is(err, store.ErrInvalidTokenRole) {
+		t.Fatalf("CreateTokenWithRole(invalid role) error = %v, want ErrInvalidTokenRole", err)
+	}
+	for _, name := range []string{"", "   "} {
+		if _, err := st.CreateTokenWithRole(name, store.TokenRoleAdmin, 0, 0); err == nil {
+			t.Fatalf("CreateTokenWithRole(name=%q) error = nil, want error", name)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		rpm   int
+		daily int
+	}{
+		{name: "negative rpm", rpm: -1},
+		{name: "negative daily", daily: -1},
+		{name: "both negative", rpm: -1, daily: -1},
+	} {
+		if _, err := st.CreateTokenWithRole("valid", store.TokenRoleAdmin, tc.rpm, tc.daily); err == nil {
+			t.Fatalf("CreateTokenWithRole(%s) error = nil, want error", tc.name)
+		}
+	}
+
+	tokens, err := st.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens() error = %v", err)
+	}
+	if len(tokens) != 3 {
+		t.Fatalf("ListTokens() = %+v, want 3 tokens after rejected creations", tokens)
+	}
+}
+
+func TestLastActiveAdminTokenProtected(t *testing.T) {
+	t.Parallel()
+	st := openMemory(t)
+
+	a1, err := st.CreateTokenWithRole("a1", store.TokenRoleAdmin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole(a1) error = %v", err)
+	}
+	if _, err := st.SetTokenActive(a1.ID, false); !errors.Is(err, store.ErrLastAdminToken) {
+		t.Fatalf("SetTokenActive(a1, false) error = %v, want ErrLastAdminToken", err)
+	}
+	if err := st.DeleteToken(a1.ID); !errors.Is(err, store.ErrLastAdminToken) {
+		t.Fatalf("DeleteToken(a1) error = %v, want ErrLastAdminToken", err)
+	}
+	if got, err := st.TokenByValue(a1.Token); err != nil || !got.Active {
+		t.Fatalf("TokenByValue(a1) after rejected calls = (%+v, %v), want active", got, err)
+	}
+
+	if _, err := st.CreateToken("standard", 0, 0); err != nil {
+		t.Fatalf("CreateToken(standard) error = %v", err)
+	}
+	if _, err := st.SetTokenActive(a1.ID, false); !errors.Is(err, store.ErrLastAdminToken) {
+		t.Fatalf("SetTokenActive(a1, false) with standard token error = %v, want ErrLastAdminToken", err)
+	}
+	if err := st.DeleteToken(a1.ID); !errors.Is(err, store.ErrLastAdminToken) {
+		t.Fatalf("DeleteToken(a1) with standard token error = %v, want ErrLastAdminToken", err)
+	}
+	if got, err := st.TokenByValue(a1.Token); err != nil || !got.Active {
+		t.Fatalf("TokenByValue(a1) after standard token = (%+v, %v), want active", got, err)
+	}
+
+	a2, err := st.CreateTokenWithRole("a2", store.TokenRoleAdmin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole(a2) error = %v", err)
+	}
+	if disabled, err := st.SetTokenActive(a1.ID, false); err != nil || disabled.Active {
+		t.Fatalf("SetTokenActive(a1, false) with a2 active = (%+v, %v), want disabled", disabled, err)
+	}
+	if err := st.DeleteToken(a1.ID); err != nil {
+		t.Fatalf("DeleteToken(a1) with a2 active error = %v", err)
+	}
+	if _, err := st.SetTokenActive(a2.ID, false); !errors.Is(err, store.ErrLastAdminToken) {
+		t.Fatalf("SetTokenActive(a2, false) error = %v, want ErrLastAdminToken", err)
+	}
+	if err := st.DeleteToken(a2.ID); !errors.Is(err, store.ErrLastAdminToken) {
+		t.Fatalf("DeleteToken(a2) error = %v, want ErrLastAdminToken", err)
+	}
+	if got, err := st.TokenByValue(a2.Token); err != nil || !got.Active {
+		t.Fatalf("TokenByValue(a2) after rejected calls = (%+v, %v), want active", got, err)
+	}
+
+	a3, err := st.CreateTokenWithRole("a3", store.TokenRoleAdmin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole(a3) error = %v", err)
+	}
+	if disabled, err := st.SetTokenActive(a3.ID, false); err != nil || disabled.Active {
+		t.Fatalf("SetTokenActive(a3, false) = (%+v, %v), want disabled while a2 active", disabled, err)
+	}
+	if _, err := st.SetTokenActive(a2.ID, false); !errors.Is(err, store.ErrLastAdminToken) {
+		t.Fatalf("SetTokenActive(a2, false) with inactive a3 error = %v, want ErrLastAdminToken", err)
+	}
+	if err := st.DeleteToken(a2.ID); !errors.Is(err, store.ErrLastAdminToken) {
+		t.Fatalf("DeleteToken(a2) with inactive a3 error = %v, want ErrLastAdminToken", err)
+	}
+	if got, err := st.TokenByValue(a2.Token); err != nil || !got.Active {
+		t.Fatalf("TokenByValue(a2) with inactive a3 = (%+v, %v), want active", got, err)
+	}
+	if err := st.DeleteToken(a3.ID); err != nil {
+		t.Fatalf("DeleteToken(inactive a3) error = %v, want nil", err)
+	}
+	if err := st.DeleteToken(a2.ID); !errors.Is(err, store.ErrLastAdminToken) {
+		t.Fatalf("DeleteToken(a2) after removing inactive a3 error = %v, want ErrLastAdminToken", err)
 	}
 }
 

@@ -92,8 +92,8 @@ func TestOpenTempFilePermissionsAndReopen(t *testing.T) {
 		t.Fatalf("AddKey() error = %v", err)
 	}
 	cooldown := time.Unix(1_900_000_000, 123_000_000).UTC()
-	if err := st.UpdateKeyState("tavily", "k1", 2, cooldown); err != nil {
-		t.Fatalf("UpdateKeyState() error = %v", err)
+	if err := st.UpdateKeyStateByID(rec.ID, 2, cooldown); err != nil {
+		t.Fatalf("UpdateKeyStateByID() error = %v", err)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
@@ -117,8 +117,8 @@ func TestOpenTempFilePermissionsAndReopen(t *testing.T) {
 		t.Fatalf("reopened record = %+v, want persisted state for %+v", got, rec)
 	}
 
-	if err := st2.UpdateKeyState("tavily", "k1", 0, time.Time{}); err != nil {
-		t.Fatalf("UpdateKeyState(zero) error = %v", err)
+	if err := st2.UpdateKeyStateByID(rec.ID, 0, time.Time{}); err != nil {
+		t.Fatalf("UpdateKeyStateByID(zero) error = %v", err)
 	}
 	if err := st2.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
@@ -167,8 +167,8 @@ func TestImportKeysIdempotenceDedupeTrimAndPreserveState(t *testing.T) {
 	}
 
 	cooldown := time.Unix(1_800_000_000, 250_000_000).UTC()
-	if err := st.UpdateKeyState("tavily", "k1", 2, cooldown); err != nil {
-		t.Fatalf("UpdateKeyState() error = %v", err)
+	if err := st.UpdateKeyStateByID(records[0].ID, 2, cooldown); err != nil {
+		t.Fatalf("UpdateKeyStateByID() error = %v", err)
 	}
 	if _, err := st.SetActive(records[1].ID, false); err != nil {
 		t.Fatalf("SetActive(false) error = %v", err)
@@ -403,8 +403,8 @@ func TestSetActiveEnableResetsStateAndDisable(t *testing.T) {
 		t.Fatalf("AddKey() error = %v", err)
 	}
 	cooldown := time.Unix(1_900_000_000, 0).UTC()
-	if err := st.UpdateKeyState("tavily", "k1", 2, cooldown); err != nil {
-		t.Fatalf("UpdateKeyState() error = %v", err)
+	if err := st.UpdateKeyStateByID(rec.ID, 2, cooldown); err != nil {
+		t.Fatalf("UpdateKeyStateByID() error = %v", err)
 	}
 
 	disabled, err := st.SetActive(rec.ID, false)
@@ -432,6 +432,26 @@ func TestSetActiveEnableResetsStateAndDisable(t *testing.T) {
 
 	if _, err := st.SetActive(999_999, true); !errors.Is(err, store.ErrKeyNotFound) {
 		t.Fatalf("SetActive(missing) error = %v, want ErrKeyNotFound", err)
+	}
+}
+
+func TestKeyByID(t *testing.T) {
+	t.Parallel()
+	st := openMemory(t)
+	rec, err := st.AddKey("tavily", "k1", "primary")
+	if err != nil {
+		t.Fatalf("AddKey() error = %v", err)
+	}
+	got, err := st.KeyByID(rec.ID)
+	if err != nil {
+		t.Fatalf("KeyByID() error = %v", err)
+	}
+	if got.ID != rec.ID || got.Provider != rec.Provider || got.Key != rec.Key ||
+		got.Label != rec.Label || got.Active != rec.Active {
+		t.Fatalf("KeyByID() = %+v, want %+v", got, rec)
+	}
+	if _, err := st.KeyByID(999_999); !errors.Is(err, store.ErrKeyNotFound) {
+		t.Fatalf("KeyByID(missing) error = %v, want ErrKeyNotFound", err)
 	}
 }
 
@@ -463,15 +483,16 @@ func TestDeleteKey(t *testing.T) {
 	}
 }
 
-func TestUpdateKeyStatePersistenceAndMissingRow(t *testing.T) {
+func TestUpdateKeyStateByID(t *testing.T) {
 	t.Parallel()
 	st := openMemory(t)
-	if _, err := st.AddKey("tavily", "k1", ""); err != nil {
+	rec, err := st.AddKey("tavily", "k1", "")
+	if err != nil {
 		t.Fatalf("AddKey() error = %v", err)
 	}
 	cooldown := time.Unix(1_800_000_000, 456_000_000).UTC()
-	if err := st.UpdateKeyState(" TAVILY ", "k1", 2, cooldown); err != nil {
-		t.Fatalf("UpdateKeyState() error = %v", err)
+	if err := st.UpdateKeyStateByID(rec.ID, 2, cooldown); err != nil {
+		t.Fatalf("UpdateKeyStateByID() error = %v", err)
 	}
 	records, err := st.ListKeys("tavily")
 	if err != nil {
@@ -479,22 +500,22 @@ func TestUpdateKeyStatePersistenceAndMissingRow(t *testing.T) {
 	}
 	if len(records) != 1 || records[0].FailureCount != 2 ||
 		!records[0].CooldownUntil.Equal(cooldown) || records[0].CooldownUntil.Location() != time.UTC {
-		t.Fatalf("record after UpdateKeyState = %+v, want failures 2 cooldown %v UTC", records, cooldown)
+		t.Fatalf("record after UpdateKeyStateByID = %+v, want failures 2 cooldown %v UTC", records, cooldown)
 	}
 
-	if err := st.UpdateKeyState("tavily", "k1", 0, time.Time{}); err != nil {
-		t.Fatalf("UpdateKeyState(zero time) error = %v", err)
+	if err := st.UpdateKeyStateByID(rec.ID, 0, time.Time{}); err != nil {
+		t.Fatalf("UpdateKeyStateByID(zero time) error = %v", err)
 	}
 	records, err = st.ListKeys("tavily")
 	if err != nil {
 		t.Fatalf("ListKeys() error = %v", err)
 	}
 	if len(records) != 1 || records[0].FailureCount != 0 || !records[0].CooldownUntil.IsZero() {
-		t.Fatalf("record after zero UpdateKeyState = %+v, want zero state", records[0])
+		t.Fatalf("record after zero UpdateKeyStateByID = %+v, want zero state", records[0])
 	}
 
-	if err := st.UpdateKeyState("tavily", "k1", -4, cooldown); err != nil {
-		t.Fatalf("UpdateKeyState(negative failures) error = %v", err)
+	if err := st.UpdateKeyStateByID(rec.ID, -4, cooldown); err != nil {
+		t.Fatalf("UpdateKeyStateByID(negative failures) error = %v", err)
 	}
 	records, err = st.ListKeys("tavily")
 	if err != nil {
@@ -504,18 +525,15 @@ func TestUpdateKeyStatePersistenceAndMissingRow(t *testing.T) {
 		t.Fatalf("FailureCount = %d, want negative clamped to 0", records[0].FailureCount)
 	}
 
-	if err := st.UpdateKeyState("tavily", "missing", 5, cooldown); err != nil {
-		t.Fatalf("UpdateKeyState(missing key) error = %v, want nil ignored", err)
-	}
-	if err := st.UpdateKeyState("exa", "k1", 5, cooldown); err != nil {
-		t.Fatalf("UpdateKeyState(wrong provider) error = %v, want nil ignored", err)
+	if err := st.UpdateKeyStateByID(999_999, 5, cooldown); err != nil {
+		t.Fatalf("UpdateKeyStateByID(missing id) error = %v, want nil ignored", err)
 	}
 	all, err := st.ListKeys("")
 	if err != nil {
 		t.Fatalf("ListKeys() error = %v", err)
 	}
 	if len(all) != 1 || all[0].FailureCount != 0 || !all[0].CooldownUntil.Equal(cooldown) {
-		t.Fatalf("records after missing-row updates = %+v, want unchanged failures=0 cooldown=%v", all, cooldown)
+		t.Fatalf("records after missing-id update = %+v, want unchanged failures=0 cooldown=%v", all, cooldown)
 	}
 }
 
@@ -533,7 +551,7 @@ func TestOpenRejectsNewerSchemaVersion(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("create schema_migrations: %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (5, 1)`); err != nil {
+	if _, err := db.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (6, 1)`); err != nil {
 		_ = db.Close()
 		t.Fatalf("insert future schema version: %v", err)
 	}
@@ -546,8 +564,8 @@ func TestOpenRejectsNewerSchemaVersion(t *testing.T) {
 		_ = st.Close()
 		t.Fatal("Open(newer schema) error = nil, want rejection")
 	}
-	if !strings.Contains(err.Error(), "newer") || !strings.Contains(err.Error(), "5") {
-		t.Fatalf("Open(newer schema) error = %v, want message naming newer version 5", err)
+	if !strings.Contains(err.Error(), "newer") || !strings.Contains(err.Error(), "6") {
+		t.Fatalf("Open(newer schema) error = %v, want message naming newer version 6", err)
 	}
 }
 

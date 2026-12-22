@@ -533,6 +533,17 @@ func TestRequestLogV4MigrationPreservesRowsAndAddsDetails(t *testing.T) {
 		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1)`,
 		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, 1)`,
 		`INSERT INTO schema_migrations (version, applied_at) VALUES (3, 1)`,
+		`CREATE TABLE api_tokens (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			token TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL,
+			active INTEGER NOT NULL DEFAULT 1,
+			rpm_limit INTEGER NOT NULL DEFAULT 0,
+			daily_limit INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			last_used_at INTEGER NOT NULL DEFAULT 0
+		)`,
 		`CREATE TABLE request_log (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			ts INTEGER NOT NULL,
@@ -591,8 +602,8 @@ func TestRequestLogV4MigrationPreservesRowsAndAddsDetails(t *testing.T) {
 	if err := verifyDB.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&maxVersion); err != nil {
 		t.Fatalf("query max schema version: %v", err)
 	}
-	if maxVersion != 4 {
-		t.Errorf("max schema version = %d, want 4", maxVersion)
+	if maxVersion != 5 {
+		t.Errorf("max schema version = %d, want 5", maxVersion)
 	}
 	var requestID, errorMsg, errorCode, details string
 	var rateLimited, retryAfter, providerErrors int

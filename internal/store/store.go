@@ -21,7 +21,7 @@ var (
 	ErrKeyNotFound  = errors.New("key not found")
 )
 
-const schemaVersion = 4
+const schemaVersion = 5
 
 // KeyRecord is one persisted provider API key with its rotation state.
 type KeyRecord struct {
@@ -231,7 +231,7 @@ func (s *Store) migrate() error {
 			{"retry_after_seconds", `ALTER TABLE request_log ADD COLUMN retry_after_seconds INTEGER NOT NULL DEFAULT 0`},
 			{"provider_errors", `ALTER TABLE request_log ADD COLUMN provider_errors INTEGER NOT NULL DEFAULT 0`},
 		} {
-			exists, err := requestLogColumnExists(tx, col.name)
+			exists, err := tableColumnExists(tx, "request_log", col.name)
 			if err != nil {
 				return fmt.Errorf("inspect request_log column %s: %w", col.name, err)
 			}
@@ -249,7 +249,7 @@ func (s *Store) migrate() error {
 		}
 	}
 	if version < 4 {
-		exists, err := requestLogColumnExists(tx, "provider_error_details")
+		exists, err := tableColumnExists(tx, "request_log", "provider_error_details")
 		if err != nil {
 			return fmt.Errorf("inspect request_log column provider_error_details: %w", err)
 		}
@@ -263,14 +263,29 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("record schema version 4: %w", err)
 		}
 	}
+	if version < 5 {
+		exists, err := tableColumnExists(tx, "api_tokens", "role")
+		if err != nil {
+			return fmt.Errorf("inspect api_tokens column role: %w", err)
+		}
+		if !exists {
+			if _, err := tx.ExecContext(context.Background(),
+				`ALTER TABLE api_tokens ADD COLUMN role TEXT NOT NULL DEFAULT 'standard'`); err != nil {
+				return fmt.Errorf("add api_tokens column role: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(context.Background(), `INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?)`, nowMillis()); err != nil {
+			return fmt.Errorf("record schema version 5: %w", err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migration: %w", err)
 	}
 	return nil
 }
 
-func requestLogColumnExists(tx *sql.Tx, column string) (bool, error) {
-	rows, err := tx.QueryContext(context.Background(), `PRAGMA table_info(request_log)`)
+func tableColumnExists(tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(context.Background(), fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 	if err != nil {
 		return false, err
 	}
@@ -406,7 +421,7 @@ func (s *Store) SetActive(id int64, active bool) (KeyRecord, error) {
 	if err != nil {
 		return KeyRecord{}, fmt.Errorf("update key active state: %w", err)
 	}
-	return s.keyByID(id)
+	return s.KeyByID(id)
 }
 
 // DeleteKey removes a key by id.
@@ -421,25 +436,23 @@ func (s *Store) DeleteKey(id int64) error {
 	return nil
 }
 
-// UpdateKeyState persists rotation state for a key. Missing rows are ignored.
-func (s *Store) UpdateKeyState(provider, key string, failures int, cooldownUntil time.Time) error {
-	p, err := normalizeProvider(provider)
-	if err != nil {
-		return err
-	}
+// UpdateKeyStateByID persists rotation state for a key by record id. Missing
+// rows are ignored and negative failure counts are clamped to zero.
+func (s *Store) UpdateKeyStateByID(id int64, failures int, cooldownUntil time.Time) error {
 	if failures < 0 {
 		failures = 0
 	}
 	if _, err := s.db.ExecContext(context.Background(), `UPDATE api_keys
 		SET failure_count = ?, cooldown_until = ?, updated_at = ?
-		WHERE provider = ? AND key = ?`,
-		failures, toMillis(cooldownUntil), nowMillis(), p, key); err != nil {
+		WHERE id = ?`,
+		failures, toMillis(cooldownUntil), nowMillis(), id); err != nil {
 		return fmt.Errorf("update key state: %w", err)
 	}
 	return nil
 }
 
-func (s *Store) keyByID(id int64) (KeyRecord, error) {
+// KeyByID returns one key by record id.
+func (s *Store) KeyByID(id int64) (KeyRecord, error) {
 	rows, err := s.db.QueryContext(context.Background(), `SELECT id, provider, key, label, active, failure_count, cooldown_until, created_at, updated_at
 		FROM api_keys WHERE id = ?`, id)
 	if err != nil {
