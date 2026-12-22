@@ -115,22 +115,30 @@ fi
 
 fetch_200 "${base_url}/v1/health" "${tmpdir}/v1-health.json" || fail "/v1/health did not return 200"
 
-if ! printf '%s' "$(cat "${tmpdir}/v1-health.json")" | python3 -c '
+provider_count="$(python3 -c '
 import json
 import sys
 
-data = json.load(sys.stdin)
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
 healthy = data.get("healthy")
 if not isinstance(healthy, bool):
     raise SystemExit(f"/v1/health healthy is not boolean: {healthy!r}")
 providers = data.get("providers")
-if not isinstance(providers, list):
-    raise SystemExit("/v1/health providers is not a list")
-if len(providers) != 22:
-    raise SystemExit(f"/v1/health providers count = {len(providers)}, want 22")
-'; then
-  fail "/v1/health payload validation failed"
-fi
+if not isinstance(providers, list) or not providers:
+    raise SystemExit("/v1/health providers is empty or not a list")
+for provider in providers:
+    if not isinstance(provider, dict) or not provider.get("name") or not provider.get("status"):
+        raise SystemExit(f"/v1/health provider has unexpected shape: {provider!r}")
+print(len(providers))
+' "${tmpdir}/v1-health.json")" || fail "/v1/health payload validation failed"
+
+fetch_200 "${base_url}/" "${tmpdir}/index.html" || fail "/ did not return 200"
+grep -q 'id="root"' "${tmpdir}/index.html" || fail "console shell is missing its root mount"
+asset_path="$(grep -o 'src="/assets/[^"]*\.js"' "${tmpdir}/index.html" | head -1 | cut -d'"' -f2)"
+[[ -n "${asset_path}" ]] || fail "console shell references no JavaScript asset"
+fetch_200 "${base_url}${asset_path}" "${tmpdir}/app.js" || fail "${asset_path} did not return 200"
+[[ -s "${tmpdir}/app.js" ]] || fail "${asset_path} returned an empty body"
 
 [[ "$(docker inspect --format '{{.State.Running}}' "${container}")" == "true" ]] || fail "container is no longer running"
 
@@ -150,4 +158,4 @@ done
 size_bytes="$(docker image inspect --format '{{.Size}}' "${image}")"
 size_mb="$(python3 -c 'import sys; print(f"{int(sys.argv[1]) / 1e6:.1f}")' "${size_bytes}")"
 
-echo "docker-smoke: OK image=${image} size=${size_bytes} bytes (${size_mb} MB) port=${host_port} health=${health} providers=22"
+echo "docker-smoke: OK image=${image} size=${size_bytes} bytes (${size_mb} MB) port=${host_port} health=${health} providers=${provider_count}"
