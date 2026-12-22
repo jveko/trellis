@@ -4,6 +4,7 @@ package keypool
 
 import (
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -14,30 +15,45 @@ const (
 	maxFailureCooldown     = time.Hour
 )
 
-// Key is one key with optional restored rotation state.
+// Key is one key with optional restored rotation state. ID is the store
+// record ID, or 0 for test/non-DB keys.
 type Key struct {
+	ID            int64
 	Value         string
 	Fails         uint32
 	CooldownUntil time.Time
 }
 
-// Options configures a Pool. OnChange is invoked with the key value and its
-// new failure count/cooldown after state transitions (never under a lock).
+// Options configures a Pool. OnChange is invoked with the key's stable handle,
+// record ID, value and new failure count/cooldown after state transitions
+// (never under a lock).
 type Options struct {
 	ReenableAfter time.Duration
-	OnChange      func(key string, fails uint32, cooldownUntil time.Time)
+	OnChange      func(handle int, keyID int64, key string, fails uint32, cooldownUntil time.Time)
 }
 
-// Pool is a lock-free round-robin pool of API keys with per-key cooldowns and
-// consecutive-failure tracking.
+// slot is one stable handle's mutable state. slots is append-only so handles
+// are never reused; active and key are guarded by Pool.mu, while failures and
+// cooldownUntil are accessed atomically.
+type slot struct {
+	id            int64
+	key           string
+	active        bool
+	failures      atomic.Uint32
+	cooldownUntil atomic.Int64
+}
+
+// Pool is a round-robin pool of API keys with per-key cooldowns and
+// consecutive-failure tracking. Membership can be reconciled live with Sync
+// while handles remain stable.
 type Pool struct {
-	keys          []string
+	mu            sync.RWMutex
+	slots         []*slot // index = stable handle, append-only
+	active        []int   // active handles in ascending handle order
 	next          atomic.Uint64
-	cooldownUntil []atomic.Int64
-	failures      []atomic.Uint32
 	now           func() time.Time
 	reenableAfter time.Duration
-	onChange      func(key string, fails uint32, cooldownUntil time.Time)
+	onChange      func(handle int, keyID int64, key string, fails uint32, cooldownUntil time.Time)
 }
 
 // New builds a pool with a 24h re-enable window after three strikes.
@@ -67,6 +83,26 @@ func NewWithOptions(keys []Key, opts Options) *Pool {
 		onChange:      opts.OnChange,
 		now:           time.Now,
 	}
+	states := normalizeKeys(keys)
+	p.slots = make([]*slot, 0, len(states))
+	p.active = make([]int, 0, len(states))
+	for i, key := range states {
+		s := &slot{id: key.ID, key: key.Value, active: true}
+		if key.Fails > 0 {
+			s.failures.Store(key.Fails)
+		}
+		if !key.CooldownUntil.IsZero() {
+			s.cooldownUntil.Store(key.CooldownUntil.UnixNano())
+		}
+		p.slots = append(p.slots, s)
+		p.active = append(p.active, i)
+	}
+	return p
+}
+
+// normalizeKeys trims values, skips empty ones and dedupes by value preserving
+// the first occurrence.
+func normalizeKeys(keys []Key) []Key {
 	seen := make(map[string]struct{}, len(keys))
 	states := make([]Key, 0, len(keys))
 	for _, key := range keys {
@@ -81,144 +117,253 @@ func NewWithOptions(keys []Key, opts Options) *Pool {
 		key.Value = value
 		states = append(states, key)
 	}
-	p.keys = make([]string, len(states))
-	p.cooldownUntil = make([]atomic.Int64, len(states))
-	p.failures = make([]atomic.Uint32, len(states))
-	for i, key := range states {
-		p.keys[i] = key.Value
-		if key.Fails > 0 {
-			p.failures[i].Store(key.Fails)
-		}
-		if !key.CooldownUntil.IsZero() {
-			p.cooldownUntil[i].Store(key.CooldownUntil.UnixNano())
-		}
-	}
-	return p
+	return states
 }
 
-// Len reports the number of keys in the pool.
-func (p *Pool) Len() int { return len(p.keys) }
+// Sync reconciles the active key set with keys. Retained slots keep their
+// handle and rotation state; active slots missing from keys are tombstoned;
+// new keys are appended with fresh handles. It never invokes OnChange.
+func (p *Pool) Sync(keys []Key) {
+	states := normalizeKeys(keys)
 
-// Available reports how many keys are currently ready (not cooling down).
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	idIndex := make(map[int64]int, len(p.active))
+	valueIndex := make(map[string]int, len(p.active))
+	for _, handle := range p.active {
+		s := p.slots[handle]
+		if s.id != 0 {
+			idIndex[s.id] = handle
+		} else {
+			valueIndex[s.key] = handle
+		}
+	}
+
+	retained := make(map[int]bool, len(states))
+	for _, key := range states {
+		var handle int
+		var found bool
+		if key.ID != 0 {
+			handle, found = idIndex[key.ID]
+		} else {
+			handle, found = valueIndex[key.Value]
+		}
+		if found {
+			// Retained slots keep handle and rotation state, but reflect any
+			// value update from the store.
+			p.slots[handle].key = key.Value
+			retained[handle] = true
+			continue
+		}
+		s := &slot{id: key.ID, key: key.Value, active: true}
+		if key.Fails > 0 {
+			s.failures.Store(key.Fails)
+		}
+		if !key.CooldownUntil.IsZero() {
+			s.cooldownUntil.Store(key.CooldownUntil.UnixNano())
+		}
+		p.slots = append(p.slots, s)
+	}
+
+	for _, handle := range p.active {
+		if !retained[handle] {
+			p.slots[handle].active = false
+		}
+	}
+
+	p.active = p.active[:0]
+	for handle, s := range p.slots {
+		if s.active {
+			p.active = append(p.active, handle)
+		}
+	}
+}
+
+// IsActiveHandle reports whether handle currently refers to an active key.
+func (p *Pool) IsActiveHandle(handle int) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return handle >= 0 && handle < len(p.slots) && p.slots[handle].active
+}
+
+// Len reports the number of active keys in the pool.
+func (p *Pool) Len() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return len(p.active)
+}
+
+// Available reports how many active keys are currently ready (not cooling
+// down).
 func (p *Pool) Available() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	now := p.now().UnixNano()
 	count := 0
-	for i := range p.keys {
-		if p.cooldownUntil[i].Load() <= now {
+	for _, handle := range p.active {
+		if p.slots[handle].cooldownUntil.Load() <= now {
 			count++
 		}
 	}
 	return count
 }
 
-// Acquire returns the next ready key using round-robin order. ok is false when
-// the pool is empty or every key is cooling down.
-func (p *Pool) Acquire() (idx int, key string, ok bool) {
-	n := len(p.keys)
+// Acquire returns the next ready key using round-robin order. The returned
+// handle is a stable slot handle. ok is false when the pool has no active keys
+// or every active key is cooling down.
+func (p *Pool) Acquire() (handle int, key string, ok bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	n := len(p.active)
 	if n == 0 {
 		return 0, "", false
 	}
 	start := int((p.next.Add(1) - 1) % uint64(n))
 	now := p.now().UnixNano()
 	for i := range n {
-		idx = (start + i) % n
-		if p.cooldownUntil[idx].Load() <= now {
-			return idx, p.keys[idx], true
+		h := p.active[(start+i)%n]
+		s := p.slots[h]
+		if s.cooldownUntil.Load() <= now {
+			return h, s.key, true
 		}
 	}
 	return 0, "", false
 }
 
-func (p *Pool) cool(idx int, d time.Duration) bool {
-	if idx < 0 || idx >= len(p.keys) || d <= 0 {
+func (p *Pool) coolSlot(s *slot, d time.Duration) bool {
+	if d <= 0 {
 		return false
 	}
 	until := p.now().Add(d).UnixNano()
-	slot := &p.cooldownUntil[idx]
 	for {
-		cur := slot.Load()
+		cur := s.cooldownUntil.Load()
 		if cur >= until {
 			return false
 		}
-		if slot.CompareAndSwap(cur, until) {
+		if s.cooldownUntil.CompareAndSwap(cur, until) {
 			return true
 		}
 	}
 }
 
-func (p *Pool) notify(idx int) {
-	if p.onChange == nil || idx < 0 || idx >= len(p.keys) {
-		return
+func (p *Pool) cool(handle int, d time.Duration) bool {
+	if d <= 0 {
+		return false
 	}
-	var cooldown time.Time
-	if until := p.cooldownUntil[idx].Load(); until > 0 {
-		cooldown = time.Unix(0, until).UTC()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if handle < 0 || handle >= len(p.slots) || !p.slots[handle].active {
+		return false
 	}
-	p.onChange(p.keys[idx], p.failures[idx].Load(), cooldown)
+	return p.coolSlot(p.slots[handle], d)
 }
 
-// Cool marks the key at idx unavailable for d without changing its failure
-// count. It never shortens an existing cooldown.
-func (p *Pool) Cool(idx int, d time.Duration) {
-	if p.cool(idx, d) {
-		p.notify(idx)
+func (p *Pool) notify(handle int) {
+	if p.onChange == nil {
+		return
+	}
+	p.mu.RLock()
+	if handle < 0 || handle >= len(p.slots) || !p.slots[handle].active {
+		p.mu.RUnlock()
+		return
+	}
+	s := p.slots[handle]
+	keyID, key, fails := s.id, s.key, s.failures.Load()
+	var cooldown time.Time
+	if until := s.cooldownUntil.Load(); until > 0 {
+		cooldown = time.Unix(0, until).UTC()
+	}
+	p.mu.RUnlock()
+	p.onChange(handle, keyID, key, fails, cooldown)
+}
+
+// Cool marks the key at handle unavailable for d without changing its failure
+// count. It never shortens an existing cooldown. Inactive handles are ignored.
+func (p *Pool) Cool(handle int, d time.Duration) {
+	if p.cool(handle, d) {
+		p.notify(handle)
 	}
 }
 
 // Exhaust marks a key rate-limited or out of credits for d. The failure count
-// is left untouched (mirrors mysearch's report('exhausted')).
-func (p *Pool) Exhaust(idx int, d time.Duration) {
-	if p.cool(idx, d) {
-		p.notify(idx)
+// is left untouched (mirrors mysearch's report('exhausted')). Inactive handles
+// are ignored.
+func (p *Pool) Exhaust(handle int, d time.Duration) {
+	if p.cool(handle, d) {
+		p.notify(handle)
 	}
 }
 
-// Fail records one failure outcome for the key at idx. Failures cool the key
-// for 2^fails seconds; after three consecutive failures the key is disabled
-// for the pool's re-enable window and its strike count resets.
-func (p *Pool) Fail(idx int) {
-	if idx < 0 || idx >= len(p.keys) {
+// Fail records one failure outcome for the key at handle. Failures cool the
+// key for 2^fails seconds; after three consecutive failures the key is
+// disabled for the pool's re-enable window and its strike count resets.
+// Inactive handles are ignored.
+func (p *Pool) Fail(handle int) {
+	if !p.fail(handle) {
 		return
 	}
-	fails := p.failures[idx].Add(1)
+	p.notify(handle)
+}
+
+func (p *Pool) fail(handle int) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if handle < 0 || handle >= len(p.slots) || !p.slots[handle].active {
+		return false
+	}
+	s := p.slots[handle]
+	fails := s.failures.Add(1)
 	if fails >= maxConsecutiveFailures {
-		p.failures[idx].Store(0)
-		p.cool(idx, p.reenableAfter)
-		p.notify(idx)
-		return
+		s.failures.Store(0)
+		p.coolSlot(s, p.reenableAfter)
+		return true
 	}
 	cooldown := min(time.Duration(1<<fails)*time.Second, maxFailureCooldown)
-	p.cool(idx, cooldown)
-	p.notify(idx)
+	p.coolSlot(s, cooldown)
+	return true
 }
 
-// Success clears any cooldown and failure count on the key at idx.
-func (p *Pool) Success(idx int) {
-	if idx < 0 || idx >= len(p.keys) {
+// Success clears any cooldown and failure count on the key at handle. Inactive
+// handles are ignored.
+func (p *Pool) Success(handle int) {
+	p.mu.RLock()
+	if handle < 0 || handle >= len(p.slots) || !p.slots[handle].active {
+		p.mu.RUnlock()
 		return
 	}
-	prevFails := p.failures[idx].Swap(0)
-	prevCooldown := p.cooldownUntil[idx].Swap(0)
-	if (prevFails != 0 || prevCooldown != 0) && p.onChange != nil {
-		p.notify(idx)
+	s := p.slots[handle]
+	prevFails := s.failures.Swap(0)
+	prevCooldown := s.cooldownUntil.Swap(0)
+	p.mu.RUnlock()
+	if prevFails != 0 || prevCooldown != 0 {
+		p.notify(handle)
 	}
 }
 
-// Failures reports the current consecutive failure count for the key at idx.
-func (p *Pool) Failures(idx int) uint32 {
-	if idx < 0 || idx >= len(p.keys) {
+// Failures reports the current consecutive failure count for the key at
+// handle, or 0 for inactive or out-of-range handles.
+func (p *Pool) Failures(handle int) uint32 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if handle < 0 || handle >= len(p.slots) || !p.slots[handle].active {
 		return 0
 	}
-	return p.failures[idx].Load()
+	return p.slots[handle].failures.Load()
 }
 
-// RetryAfter returns the shortest remaining cooldown across all keys, or zero
-// when at least one key is ready.
+// RetryAfter returns the shortest remaining cooldown across all active keys,
+// or zero when at least one key is ready or the pool has no active keys.
 func (p *Pool) RetryAfter() time.Duration {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.active) == 0 {
+		return 0
+	}
 	now := p.now().UnixNano()
 	var minWait int64
-	for i := range p.keys {
-		until := p.cooldownUntil[i].Load()
+	for _, handle := range p.active {
+		until := p.slots[handle].cooldownUntil.Load()
 		if until <= now {
 			return 0
 		}

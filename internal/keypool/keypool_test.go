@@ -464,7 +464,7 @@ func TestNewWithOptionsRestoresState(t *testing.T) {
 		{Value: "   "},
 	}, Options{
 		ReenableAfter: 12 * time.Hour,
-		OnChange: func(string, uint32, time.Time) {
+		OnChange: func(int, int64, string, uint32, time.Time) {
 			callbackCalls++
 		},
 	})
@@ -525,13 +525,16 @@ func TestNewWithOptionsRestoresState(t *testing.T) {
 }
 
 type keyChange struct {
+	handle   int
+	keyID    int64
 	key      string
 	fails    uint32
 	cooldown time.Time
 }
 
 func changeEqual(got, want keyChange) bool {
-	if got.key != want.key || got.fails != want.fails {
+	if got.handle != want.handle || got.keyID != want.keyID ||
+		got.key != want.key || got.fails != want.fails {
 		return false
 	}
 	if want.cooldown.IsZero() {
@@ -550,10 +553,10 @@ func TestNewWithOptionsOnChange(t *testing.T) {
 	)
 	p = NewWithOptions([]Key{{Value: "a"}}, Options{
 		ReenableAfter: 12 * time.Hour,
-		OnChange: func(key string, fails uint32, cooldown time.Time) {
+		OnChange: func(handle int, keyID int64, key string, fails uint32, cooldown time.Time) {
 			// Reentrant read proves the callback is not invoked under a lock.
 			_ = p.Available()
-			changes = append(changes, keyChange{key: key, fails: fails, cooldown: cooldown})
+			changes = append(changes, keyChange{handle: handle, keyID: keyID, key: key, fails: fails, cooldown: cooldown})
 		},
 	})
 	p.now = func() time.Time { return now }
@@ -611,4 +614,377 @@ func TestNewWithOptionsOnChange(t *testing.T) {
 	expectChange("Fail 2 for strikes", keyChange{key: "a", fails: 2, cooldown: base.Add(4 * time.Second).UTC()})
 	p.Fail(0)
 	expectChange("Fail 3 disables with reset fails", keyChange{key: "a", fails: 0, cooldown: base.Add(12 * time.Hour).UTC()})
+}
+
+func TestPoolSyncMembershipPreservesState(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(30_000, 0)
+	p := NewWithOptions([]Key{
+		{Value: "A", ID: 1},
+		{Value: "B", ID: 2},
+	}, Options{})
+	p.now = func() time.Time { return now }
+
+	idxA, key, ok := p.Acquire()
+	if !ok || key != "A" {
+		t.Fatalf("Acquire() = (%d, %q, %v), want A", idxA, key, ok)
+	}
+	idxB, _, ok := p.Acquire()
+	if !ok || idxB == idxA {
+		t.Fatalf("second Acquire() = (%d, _, %v), want a distinct handle", idxB, ok)
+	}
+	p.Fail(idxA)
+	if got := p.Failures(idxA); got != 1 {
+		t.Fatalf("Failures(idxA) = %d, want 1", got)
+	}
+	now = now.Add(2 * time.Second)
+
+	p.Sync([]Key{
+		{Value: "A", ID: 1, Fails: 9, CooldownUntil: now.Add(time.Hour)},
+		{Value: "B", ID: 2},
+		{Value: "C", ID: 3},
+	})
+	if got := p.Len(); got != 3 {
+		t.Fatalf("Len() after Sync = %d, want 3", got)
+	}
+	if got := p.Failures(idxA); got != 1 {
+		t.Fatalf("Failures(idxA) after Sync = %d, want preserved 1", got)
+	}
+	if got := p.Available(); got != 3 {
+		t.Fatalf("Available() after Sync = %d, want 3 (retained slot ignores incoming cooldown)", got)
+	}
+
+	// Round-robin continues over active slots in handle order; all three keys
+	// are served once per cycle and the new C handle is usable.
+	seen := make(map[string]int)
+	firstCycle := make([]string, 0, 3)
+	handleC := -1
+	for i := range 6 {
+		handle, key, ok := p.Acquire()
+		if !ok {
+			t.Fatalf("Acquire #%d after Sync failed", i)
+		}
+		if i < 3 {
+			firstCycle = append(firstCycle, key)
+		} else if key != firstCycle[i%3] {
+			t.Fatalf("Acquire #%d = %q, want cycle repeat %q", i, key, firstCycle[i%3])
+		}
+		seen[key]++
+		switch handle {
+		case idxA:
+			if key != "A" {
+				t.Fatalf("handle %d = %q, want A", handle, key)
+			}
+		case idxB:
+			if key != "B" {
+				t.Fatalf("handle %d = %q, want B", handle, key)
+			}
+		default:
+			if key != "C" {
+				t.Fatalf("new handle %d = %q, want C", handle, key)
+			}
+			if !p.IsActiveHandle(handle) {
+				t.Fatalf("IsActiveHandle(%d) for C = false, want true", handle)
+			}
+			handleC = handle
+		}
+	}
+	for _, k := range []string{"A", "B", "C"} {
+		if seen[k] != 2 {
+			t.Fatalf("key %q acquired %d times in 6 calls, want 2", k, seen[k])
+		}
+	}
+
+	// Sync to only C: A and B become inert tombstones.
+	p.Sync([]Key{{Value: "C", ID: 3}})
+	if got := p.Len(); got != 1 {
+		t.Fatalf("Len() after shrink = %d, want 1", got)
+	}
+	if p.IsActiveHandle(idxA) || p.IsActiveHandle(idxB) {
+		t.Fatal("removed A/B handles still report active")
+	}
+	if !p.IsActiveHandle(handleC) {
+		t.Fatalf("IsActiveHandle(%d) for C = false, want true", handleC)
+	}
+	for i := range 5 {
+		h, key, ok := p.Acquire()
+		if !ok || h != handleC || key != "C" {
+			t.Fatalf("Acquire #%d after shrink = (%d, %q, %v), want (%d, C, true)", i, h, key, ok, handleC)
+		}
+	}
+
+	p.Sync(nil)
+	if got := p.Len(); got != 0 {
+		t.Fatalf("Len() after Sync(nil) = %d, want 0", got)
+	}
+	if _, _, ok := p.Acquire(); ok {
+		t.Fatal("Acquire() on emptied pool succeeded")
+	}
+	if got := p.Available(); got != 0 {
+		t.Fatalf("Available() after Sync(nil) = %d, want 0", got)
+	}
+	if got := p.RetryAfter(); got != 0 {
+		t.Fatalf("RetryAfter() after Sync(nil) = %v, want 0", got)
+	}
+
+	p.Sync([]Key{{Value: "A", ID: 1}})
+	if got := p.Len(); got != 1 {
+		t.Fatalf("Len() after re-adding A = %d, want 1", got)
+	}
+	newA, key, ok := p.Acquire()
+	if !ok || key != "A" {
+		t.Fatalf("Acquire() for re-added A = (%d, %q, %v), want A", newA, key, ok)
+	}
+	if newA == idxA {
+		t.Fatalf("re-added A reused old handle %d", idxA)
+	}
+	if got := p.Failures(newA); got != 0 {
+		t.Fatalf("Failures(new A) = %d, want fresh 0", got)
+	}
+}
+
+func TestPoolRemovedHandleIsInert(t *testing.T) {
+	t.Parallel()
+	var calls []keyChange
+	p := NewWithOptions([]Key{
+		{Value: "A", ID: 1},
+		{Value: "B", ID: 2},
+	}, Options{
+		OnChange: func(handle int, keyID int64, key string, fails uint32, cooldown time.Time) {
+			calls = append(calls, keyChange{handle: handle, keyID: keyID, key: key, fails: fails, cooldown: cooldown})
+		},
+	})
+	p.Sync([]Key{{Value: "B", ID: 2}})
+	if !p.IsActiveHandle(1) {
+		t.Fatal("B should remain active after removing A")
+	}
+	if p.IsActiveHandle(0) {
+		t.Fatal("A handle 0 should be inactive after removal")
+	}
+
+	p.Fail(0)
+	p.Success(0)
+	p.Cool(0, time.Minute)
+	p.Exhaust(0, time.Hour)
+	if len(calls) != 0 {
+		t.Fatalf("inactive handle fired %d callbacks: %+v, want 0", len(calls), calls)
+	}
+	if got := p.Failures(0); got != 0 {
+		t.Fatalf("Failures(removed) = %d, want 0", got)
+	}
+	if got := p.RetryAfter(); got != 0 {
+		t.Fatalf("RetryAfter() = %v with active ready B, want 0", got)
+	}
+
+	p.Sync([]Key{{Value: "B", ID: 2}, {Value: "A", ID: 1}})
+	if got := p.Len(); got != 2 {
+		t.Fatalf("Len() after re-add = %d, want 2", got)
+	}
+	var reA int
+	for i := range 2 {
+		h, key, ok := p.Acquire()
+		if !ok {
+			t.Fatalf("Acquire #%d failed", i)
+		}
+		if key == "A" {
+			reA = h
+		}
+	}
+	if reA == 0 {
+		t.Fatal("re-added A reused old handle 0")
+	}
+	if !p.IsActiveHandle(reA) || p.IsActiveHandle(0) {
+		t.Fatalf("active state wrong: newA=%v oldA=%v", p.IsActiveHandle(reA), p.IsActiveHandle(0))
+	}
+	if got := p.Failures(reA); got != 0 {
+		t.Fatalf("Failures(re-added A) = %d, want 0 (no old state)", got)
+	}
+	if got := p.Failures(0); got != 0 {
+		t.Fatalf("Failures(old handle) = %d, want 0", got)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("Sync/re-add fired %d callbacks, want 0", len(calls))
+	}
+}
+
+func TestPoolRoundRobinAfterTombstones(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(40_000, 0)
+	p := New([]string{"a", "b", "c"})
+	p.now = func() time.Time { return now }
+	p.Sync([]Key{{Value: "b"}, {Value: "c"}})
+
+	counts := make(map[int]int, 2)
+	for i := range 100 {
+		handle, key, ok := p.Acquire()
+		if !ok {
+			t.Fatalf("Acquire #%d failed", i)
+		}
+		if handle == 0 {
+			t.Fatalf("Acquire #%d returned tombstoned handle 0", i)
+		}
+		wantKey := map[int]string{1: "b", 2: "c"}[handle]
+		if key != wantKey {
+			t.Fatalf("Acquire #%d = (%d, %q), want (%d, %q)", i, handle, key, handle, wantKey)
+		}
+		counts[handle]++
+	}
+	if counts[1] != 50 || counts[2] != 50 {
+		t.Fatalf("acquire distribution = %v, want exactly 50/50 across handles 1 and 2", counts)
+	}
+
+	// Tombstones must not count as available or contribute to RetryAfter.
+	p.Cool(0, time.Hour) // no-op on removed slot
+	p.Cool(1, time.Hour)
+	if got := p.Available(); got != 1 {
+		t.Fatalf("Available() with b cooling = %d, want 1", got)
+	}
+	if got := p.RetryAfter(); got != 0 {
+		t.Fatalf("RetryAfter() with ready c = %v, want 0", got)
+	}
+	p.Cool(2, time.Hour)
+	if got := p.Available(); got != 0 {
+		t.Fatalf("Available() with b,c cooling = %d, want 0", got)
+	}
+	if got := p.RetryAfter(); got != time.Hour {
+		t.Fatalf("RetryAfter() with b,c cooling = %v, want 1h (tombstone ignored)", got)
+	}
+}
+
+func TestPoolOnChangeCarriesHandleAndRecordID(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 2, 3, 4, 5, 6, 0, time.FixedZone("TST", 3600))
+	now := base
+	var (
+		changes []keyChange
+		p       *Pool
+	)
+	p = NewWithOptions([]Key{
+		{Value: "a", ID: 101},
+		{Value: "b", ID: 202},
+	}, Options{
+		ReenableAfter: 24 * time.Hour,
+		OnChange: func(handle int, keyID int64, key string, fails uint32, cooldown time.Time) {
+			// Reentrant read proves the callback runs outside the pool lock.
+			_ = p.Available()
+			changes = append(changes, keyChange{handle: handle, keyID: keyID, key: key, fails: fails, cooldown: cooldown})
+		},
+	})
+	p.now = func() time.Time { return now }
+
+	expectCount := 0
+	expectChange := func(step string, want keyChange) {
+		t.Helper()
+		expectCount++
+		if len(changes) != expectCount {
+			t.Fatalf("%s: changes = %+v, want %d callbacks", step, changes, expectCount)
+		}
+		if got := changes[len(changes)-1]; !changeEqual(got, want) {
+			t.Fatalf("%s: change = %+v, want %+v", step, got, want)
+		}
+	}
+	if len(changes) != 0 {
+		t.Fatalf("OnChange called %d times during construction, want 0", len(changes))
+	}
+
+	p.Fail(0)
+	expectChange("Fail 1", keyChange{handle: 0, keyID: 101, key: "a", fails: 1, cooldown: base.Add(2 * time.Second).UTC()})
+	p.Fail(0)
+	expectChange("Fail 2", keyChange{handle: 0, keyID: 101, key: "a", fails: 2, cooldown: base.Add(4 * time.Second).UTC()})
+	p.Fail(0)
+	expectChange("Fail 3", keyChange{handle: 0, keyID: 101, key: "a", fails: 0, cooldown: base.Add(24 * time.Hour).UTC()})
+
+	p.Success(0)
+	expectChange("Success clears", keyChange{handle: 0, keyID: 101, key: "a"})
+	p.Success(0)
+	if len(changes) != expectCount {
+		t.Fatalf("Success without state change fired callback: %+v", changes)
+	}
+
+	p.Cool(1, 10*time.Second)
+	expectChange("Cool b", keyChange{handle: 1, keyID: 202, key: "b", cooldown: base.Add(10 * time.Second).UTC()})
+
+	// Removing b makes its handle inert: no callbacks and no state changes.
+	p.Sync([]Key{{Value: "a", ID: 101}})
+	if len(changes) != expectCount {
+		t.Fatalf("Sync fired callback: %+v", changes)
+	}
+	p.Cool(1, time.Hour)
+	p.Fail(1)
+	p.Exhaust(1, time.Hour)
+	p.Success(1)
+	if len(changes) != expectCount {
+		t.Fatalf("inactive handle fired callbacks: %+v", changes)
+	}
+	if got := p.Failures(1); got != 0 {
+		t.Fatalf("Failures(removed b) = %d, want 0", got)
+	}
+}
+
+func TestPoolConcurrentSyncAndAcquire(t *testing.T) {
+	t.Parallel()
+	keySets := [][]Key{
+		{{Value: "k1", ID: 1}, {Value: "k2", ID: 2}},
+		{{Value: "k1", ID: 1}},
+		nil,
+	}
+	p := NewWithOptions(keySets[0], Options{})
+	errCh := make(chan string, 16)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := range 6 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				switch (worker + i) % 4 {
+				case 0:
+					handle, key, ok := p.Acquire()
+					if ok {
+						if key != "k1" && key != "k2" {
+							errCh <- "Acquire returned unexpected key"
+							return
+						}
+						if handle < 0 {
+							errCh <- "Acquire returned negative handle"
+							return
+						}
+					}
+				case 1:
+					handle, _, ok := p.Acquire()
+					if ok {
+						p.Success(handle)
+					}
+				case 2:
+					handle, _, ok := p.Acquire()
+					if ok {
+						p.Fail(handle)
+					}
+				case 3:
+					_ = p.Failures((worker + i) % 3)
+					_ = p.Available()
+					_ = p.RetryAfter()
+				}
+			}
+		}(worker)
+	}
+
+	for i := range 300 {
+		p.Sync(keySets[i%len(keySets)])
+	}
+	p.Sync(keySets[1])
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+	if got := p.Len(); got != 1 {
+		t.Fatalf("Len() after final Sync = %d, want 1", got)
+	}
 }
