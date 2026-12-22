@@ -151,6 +151,46 @@ rotate to another ready key and retry with backoff without penalizing the key.
 The circuit breaker likewise opens only on transport errors and `5xx` except
 `503`; `429`/`402`/`403` responses are neutral and release any half-open probe.
 
+## Admin API errors
+
+`/v1/keys`, `/v1/keys/{id}`, `/v1/tokens`, and `/v1/tokens/{id}` always require
+an active `admin` token, even when `TRELLIS_REQUIRE_AUTH=false`: missing or
+invalid tokens return `401 unauthorized` (+ `WWW-Authenticate: Bearer`), and a
+valid `standard` token returns `403 admin_required`. Admin calls share the
+token's RPM/daily limits (`429 rate_limited` / `quota_exceeded` with
+`Retry-After`). POST/PATCH require `Content-Type: application/json`; admin
+mutations are wrapped in cross-origin protection, and every admin response is
+`Cache-Control: no-store`. Admin errors use the standard envelope (`error` =
+`code`, `status`, `request_id`) without `docs_url`/`hint` unless noted.
+
+`GET /v1/me` never enforces rate/daily limits: an anonymous request (even when
+auth is required) returns `200` with `{authenticated:false, role:"",
+can_manage:false, auth_required:...}`; a supplied invalid/inactive token returns
+`401 unauthorized`; a valid token returns its `role` and `can_manage`.
+
+| Code | HTTP status | Meaning |
+| --- | ---: | --- |
+| `admin_required` | 403 | Token is valid but not an active admin token |
+| `invalid_provider` | 400 | Provider does not accept stored API keys |
+| `invalid_key` | 400 | API key is empty, over 1024 bytes, or contains whitespace/control characters |
+| `invalid_label` | 400 | Key label is over 64 runes or contains control characters |
+| `invalid_name` | 400 | Token name is empty, over 64 runes, or contains control characters |
+| `invalid_role` | 400 | Token role is not `standard` or `admin` |
+| `invalid_limit` | 400 | `rpm_limit`/`daily_limit` is negative or above 1,000,000 |
+| `invalid_request` | 400 | Missing required field (e.g. `active`), or unreadable request body |
+| `invalid_json` | 400 | Request body is not valid JSON |
+| `unsupported_media_type` | 415 | POST/PATCH `Content-Type` is not `application/json` |
+| `duplicate_key` | 409 | The same key already exists for that provider |
+| `env_managed_key` | 409 | Key matches an environment-provided key; remove the env var or disable the key instead of deleting it |
+| `key_not_found` | 404 | No stored key with that ID |
+| `token_not_found` | 404 | No token with that ID |
+| `last_admin_token` | 409 | Disabling/deleting would leave no active admin token |
+| `cannot_modify_current_token` | 409 | Request is authenticated with the token it tried to disable or delete |
+| `payload_too_large` | 413 | Request body exceeds `TRELLIS_MAX_BODY_BYTES` |
+| `not_found` | 404 | Malformed admin resource ID, or admin API unavailable (manager/guard not wired) |
+| `method_not_allowed` | 405 | Unsupported method for the admin route (`Allow` header set) |
+| `internal_error` | 500 | Unhandled server error (logged with `request_id`; response sanitized) |
+
 ## MCP behavior
 
 - Partial results return `isError: false` with typed `provider_errors[]` /

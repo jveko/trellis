@@ -253,7 +253,7 @@ Usage:
   trellis keys disable <id>       disable a key
   trellis keys remove <id>        delete a key
   trellis tokens list             list API tokens (masked) with limits
-  trellis tokens add [-rpm N] [-daily N] <name>
+  trellis tokens add [--admin] [-rpm N] [-daily N] <name>
   trellis tokens enable|disable|remove <id>
   trellis stats [-since 24h] [-json]  request/latency/cost stats from SQLite
   trellis errors [-since 24h] [-limit 20] [-status 5xx] [-code CODE] [-path PATH]

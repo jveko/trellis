@@ -167,14 +167,20 @@ Use the same volume, env file, and published port as the main run command. `--st
     ghcr.io/jveko/trellis:latest keys add tavily - primary < /path/to/tavily.key
   ```
 
-  Env-provided keys seed SQLite on startup (insert-only). CLI key changes apply on the next `serve` start; token changes are picked up on restart immediately or by a running server once its token cache refreshes (within 60s). To pass a key without exposing it in `ps`, use stdin (`-`) as shown.
+  Env-provided keys seed SQLite on startup (insert-only); keys matching env values are reported as `source:"env"` by the admin API and cannot be deleted there (`409 env_managed_key`) — disable them or remove the env var. CLI key changes apply on the next `serve` start; admin API (console) key mutations reconcile live provider pools immediately. To pass a key without exposing it in `ps`, use stdin (`-`) as shown.
 
-- **Client API tokens:** create and manage them with `tokens` against the same volume:
+- **Client API tokens and admin bootstrap:** create and manage tokens with `tokens` against the same volume:
 
   ```bash
   docker run --rm -v trellis-data:/data \
     ghcr.io/jveko/trellis:latest tokens add -rpm 60 -daily 1000 agent-one
+
+  # Bootstrap an admin token for /v1/keys and /v1/tokens (prints the token once):
+  docker run --rm -v trellis-data:/data \
+    ghcr.io/jveko/trellis:latest tokens add --admin console
   ```
+
+  `tokens add` prints the token once and shows `role=standard` or `role=admin`; `tokens list` masks values and shows each role; `enable`/`disable`/`remove` refuse to disable or delete the last active admin token. The admin API always requires an active admin token even when `TRELLIS_REQUIRE_AUTH=false`, and the container speaks plain HTTP, so use admin tokens only over HTTPS (terminate TLS on the host reverse proxy) or localhost/loopback. Admin API token mutations apply live (the auth cache is invalidated immediately); CLI token changes apply on restart or once a running server's token cache refreshes (up to 60s; newly added tokens work on first use). Admin token and provider key values are stored plaintext in SQLite under the same local personal-use threat model as provider keys; `GET /v1/me` identifies the presented token (role, `can_manage`) without consuming quotas.
 
   Enable required auth with `TRELLIS_REQUIRE_AUTH=true` in `.env` and recreate the container. `/healthz` and `/live` remain public.
 

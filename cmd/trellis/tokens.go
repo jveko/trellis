@@ -58,14 +58,15 @@ func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error
 			if !r.LastUsedAt.IsZero() {
 				lastUsed = r.LastUsedAt.Format(time.RFC3339)
 			}
-			_, _ = fmt.Fprintf(os.Stdout, "%d\t%s\tname=%s\trpm=%d\tdaily=%d\tlast_used=%s\ttoken=%s\n",
-				r.ID, state, r.Name, rpm, daily, lastUsed, maskKey(r.Token))
+			_, _ = fmt.Fprintf(os.Stdout, "%d\t%s\tname=%s\trole=%s\trpm=%d\tdaily=%d\tlast_used=%s\ttoken=%s\n",
+				r.ID, state, r.Name, r.Role, rpm, daily, lastUsed, maskKey(r.Token))
 		}
 		return nil
 
 	case "add":
 		fs := flag.NewFlagSet("tokens add", flag.ContinueOnError)
 		fs.SetOutput(os.Stderr)
+		admin := fs.Bool("admin", false, "grant admin access (manage keys and tokens)")
 		rpm := fs.Int("rpm", 0, "per-minute limit (0 uses server default)")
 		daily := fs.Int("daily", 0, "per-day limit (0 uses server default, 0 = unlimited)")
 		if err := fs.Parse(rest); err != nil {
@@ -75,20 +76,24 @@ func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error
 			return err
 		}
 		if fs.NArg() != 1 {
-			return fmt.Errorf("usage: trellis tokens add [-rpm N] [-daily N] <name>")
+			return fmt.Errorf("usage: trellis tokens add [--admin] [-rpm N] [-daily N] <name>")
 		}
 		if *rpm < 0 || *daily < 0 {
 			return fmt.Errorf("limits must not be negative")
 		}
-		record, err := st.CreateToken(fs.Arg(0), *rpm, *daily)
+		role := store.TokenRoleStandard
+		if *admin {
+			role = store.TokenRoleAdmin
+		}
+		record, err := st.CreateTokenWithRole(fs.Arg(0), role, *rpm, *daily)
 		if err != nil {
 			if errors.Is(err, store.ErrTokenDuplicate) {
 				return fmt.Errorf("token value already exists")
 			}
 			return err
 		}
-		_, _ = fmt.Fprintf(os.Stdout, "created token %d (%s)\nrpm=%d daily=%d\n%s\nStore this token now; it will not be shown again in full. Restart `trellis serve` to apply.\n",
-			record.ID, record.Name, record.RPMLimit, record.DailyLimit, record.Token)
+		_, _ = fmt.Fprintf(os.Stdout, "created token %d (%s) role=%s\nrpm=%d daily=%d\n%s\nStore this token now; it will not be shown again in full. Restart `trellis serve` to apply.\n",
+			record.ID, record.Name, record.Role, record.RPMLimit, record.DailyLimit, record.Token)
 		return nil
 
 	case "enable", "disable":
@@ -103,6 +108,9 @@ func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error
 		if err != nil {
 			if errors.Is(err, store.ErrTokenNotFound) {
 				return fmt.Errorf("token %d not found", id)
+			}
+			if errors.Is(err, store.ErrLastAdminToken) {
+				return fmt.Errorf("cannot %s the last active admin token; create another admin token first", subcommand)
 			}
 			return err
 		}
@@ -124,6 +132,9 @@ func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error
 		if err := st.DeleteToken(id); err != nil {
 			if errors.Is(err, store.ErrTokenNotFound) {
 				return fmt.Errorf("token %d not found", id)
+			}
+			if errors.Is(err, store.ErrLastAdminToken) {
+				return fmt.Errorf("cannot remove the last active admin token; create another admin token first")
 			}
 			return err
 		}
