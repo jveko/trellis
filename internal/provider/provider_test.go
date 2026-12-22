@@ -1,10 +1,13 @@
 package provider_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -19,6 +22,7 @@ import (
 	"github.com/jveko/trellis/internal/health"
 	"github.com/jveko/trellis/internal/keypool"
 	"github.com/jveko/trellis/internal/provider"
+	"github.com/jveko/trellis/internal/reqid"
 )
 
 type testOut struct {
@@ -2790,4 +2794,406 @@ func TestCountryCode(t *testing.T) {
 			}
 		})
 	}
+}
+
+type providerLogCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *providerLogCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *providerLogCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func newProviderLogCapture() (*slog.Logger, *providerLogCapture) {
+	capture := &providerLogCapture{}
+	return slog.New(slog.NewJSONHandler(capture, &slog.HandlerOptions{Level: slog.LevelDebug})), capture
+}
+
+func providerLogRecords(t *testing.T, capture *providerLogCapture) []map[string]any {
+	t.Helper()
+	raw := capture.String()
+	records := make([]map[string]any, 0)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		records = append(records, rec)
+	}
+	return records
+}
+
+func requireProviderLogRecord(t *testing.T, records []map[string]any, msg string) map[string]any {
+	t.Helper()
+	for _, rec := range records {
+		if rec["msg"] == msg {
+			return rec
+		}
+	}
+	t.Fatalf("log record %q not found in %v", msg, records)
+	return nil
+}
+
+func providerLogString(t *testing.T, rec map[string]any, key string) string {
+	t.Helper()
+	value, ok := rec[key]
+	if !ok {
+		t.Fatalf("log field %q missing from %v", key, rec)
+	}
+	text, ok := value.(string)
+	if !ok {
+		t.Fatalf("log field %q = %#v, want string", key, value)
+	}
+	return text
+}
+
+func providerLogNumber(t *testing.T, rec map[string]any, key string) float64 {
+	t.Helper()
+	value, ok := rec[key]
+	if !ok {
+		t.Fatalf("log field %q missing from %v", key, rec)
+	}
+	number, ok := value.(float64)
+	if !ok {
+		t.Fatalf("log field %q = %#v, want number", key, value)
+	}
+	return number
+}
+
+func TestProviderLogging(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rate_limit_and_team_cooldown_warn", func(t *testing.T) {
+		t.Parallel()
+		const name = "logger-team-cooldown"
+		provider.ResetTeamCooldown(name)
+		defer provider.ResetTeamCooldown(name)
+
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, "slow down")
+		}))
+		defer srv.Close()
+
+		const (
+			key1 = "secret-provider-key-1"
+			key2 = "secret-provider-key-2"
+		)
+		pool := keypool.New([]string{key1, key2})
+		logger, logs := newProviderLogCapture()
+		var out testOut
+		ctx := reqid.With(context.Background(), "provider-req-1")
+		err := provider.DoWithKeysOpts(ctx, name, srv.Client(), pool, provider.DoOptions{
+			TeamCooldown: true,
+			Logger:       logger,
+		}, jsonGET(srv.URL, nil), &out)
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v, want *provider.HTTPError", err)
+		}
+		if httpErr.Status != http.StatusTooManyRequests || !httpErr.Retryable || httpErr.RetryAfter != 30*time.Second {
+			t.Fatalf("HTTPError = %+v, want retryable 429 with 30s RetryAfter", *httpErr)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("server requests = %d, want 1", got)
+		}
+		records := providerLogRecords(t, logs)
+		rateLimit := requireProviderLogRecord(t, records, "provider rate limited; cooling key")
+		if level := providerLogString(t, rateLimit, "level"); level != "WARN" {
+			t.Errorf("cooling key level = %q, want WARN", level)
+		}
+		if got := providerLogString(t, rateLimit, "provider"); got != name {
+			t.Errorf("cooling key provider = %q, want %q", got, name)
+		}
+		if got := providerLogNumber(t, rateLimit, "status"); got != http.StatusTooManyRequests {
+			t.Errorf("cooling key status = %v, want 429", got)
+		}
+		if got := providerLogNumber(t, rateLimit, "cooldown"); got != float64(30*time.Second) {
+			t.Errorf("cooling key cooldown = %v, want 30s", got)
+		}
+		if got := providerLogString(t, rateLimit, "request_id"); got != "provider-req-1" {
+			t.Errorf("cooling key request_id = %q, want provider-req-1", got)
+		}
+		team := requireProviderLogRecord(t, records, "provider team cooldown")
+		if level := providerLogString(t, team, "level"); level != "WARN" {
+			t.Errorf("team cooldown level = %q, want WARN", level)
+		}
+		if got := providerLogString(t, team, "provider"); got != name {
+			t.Errorf("team cooldown provider = %q, want %q", got, name)
+		}
+		if got := providerLogNumber(t, team, "cooldown"); got != float64(30*time.Second) {
+			t.Errorf("team cooldown cooldown = %v, want 30s", got)
+		}
+
+		ctx2 := reqid.With(context.Background(), "provider-req-2")
+		err = provider.DoWithKeysOpts(ctx2, name, srv.Client(), pool, provider.DoOptions{
+			TeamCooldown: true,
+			Logger:       logger,
+		}, jsonGET(srv.URL, nil), &out)
+		if !errors.As(err, &httpErr) || httpErr.Status != http.StatusTooManyRequests || !strings.Contains(httpErr.Body, "team cooldown") {
+			t.Fatalf("second error = %v, want team cooldown 429", err)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("server requests after team cooldown = %d, want 1", got)
+		}
+		active := requireProviderLogRecord(t, providerLogRecords(t, logs), "provider team cooldown active")
+		if level := providerLogString(t, active, "level"); level != "DEBUG" {
+			t.Errorf("team cooldown active level = %q, want DEBUG", level)
+		}
+		if got := providerLogString(t, active, "provider"); got != name {
+			t.Errorf("team cooldown active provider = %q, want %q", got, name)
+		}
+		if got := providerLogNumber(t, active, "cooldown"); got <= 0 {
+			t.Errorf("team cooldown active cooldown = %v, want > 0", got)
+		}
+		if got := providerLogString(t, active, "request_id"); got != "provider-req-2" {
+			t.Errorf("team cooldown active request_id = %q, want provider-req-2", got)
+		}
+		raw := logs.String()
+		for _, secret := range []string{key1, key2} {
+			if strings.Contains(raw, secret) {
+				t.Errorf("provider logs leaked key %q: %s", secret, raw)
+			}
+		}
+	})
+
+	t.Run("circuit_open_denial_warns", func(t *testing.T) {
+		t.Parallel()
+		const name = "logger-circuit-open"
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			_, _ = io.WriteString(w, `{"value":"ok"}`)
+		}))
+		defer srv.Close()
+
+		breaker := health.NewCircuitBreaker()
+		for range 5 {
+			breaker.RecordFailure()
+		}
+		const secret = "secret-circuit-key"
+		pool := keypool.New([]string{secret})
+		logger, logs := newProviderLogCapture()
+		var out testOut
+		ctx := reqid.With(context.Background(), "circuit-req-1")
+		err := provider.DoWithKeysOpts(ctx, name, srv.Client(), pool, provider.DoOptions{
+			Breaker: breaker,
+			Logger:  logger,
+		}, jsonGET(srv.URL, nil), &out)
+		var httpErr *provider.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.Status != http.StatusServiceUnavailable || !httpErr.Retryable {
+			t.Fatalf("error = %v, want retryable 503 circuit open", err)
+		}
+		if got := requests.Load(); got != 0 {
+			t.Fatalf("server requests = %d, want 0", got)
+		}
+		rec := requireProviderLogRecord(t, providerLogRecords(t, logs), "provider circuit open")
+		if level := providerLogString(t, rec, "level"); level != "WARN" {
+			t.Errorf("level = %q, want WARN", level)
+		}
+		if got := providerLogString(t, rec, "provider"); got != name {
+			t.Errorf("provider = %q, want %q", got, name)
+		}
+		if got := providerLogNumber(t, rec, "retry_after"); got <= 0 {
+			t.Errorf("retry_after = %v, want > 0", got)
+		}
+		if got := providerLogString(t, rec, "request_id"); got != "circuit-req-1" {
+			t.Errorf("request_id = %q, want circuit-req-1", got)
+		}
+		if raw := logs.String(); strings.Contains(raw, secret) {
+			t.Errorf("provider logs leaked key %q: %s", secret, raw)
+		}
+	})
+
+	t.Run("key_rejection_rotates_debug", func(t *testing.T) {
+		t.Parallel()
+		const name = "logger-key-reject"
+		const (
+			badKey  = "secret-bad-key"
+			goodKey = "secret-good-key"
+		)
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if r.Header.Get("X-Test-Key") == badKey {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, "invalid key")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"value":"ok"}`)
+		}))
+		defer srv.Close()
+
+		pool := keypool.New([]string{badKey, goodKey})
+		logger, logs := newProviderLogCapture()
+		var out testOut
+		ctx := reqid.With(context.Background(), "reject-req-1")
+		err := provider.DoWithKeysOpts(ctx, name, srv.Client(), pool, provider.DoOptions{
+			Logger: logger,
+		}, jsonGET(srv.URL, nil), &out)
+		if err != nil {
+			t.Fatalf("DoWithKeysOpts() error = %v, want nil", err)
+		}
+		if out.Value != "ok" || requests.Load() != 2 {
+			t.Fatalf("out.Value=%q requests=%d, want ok/2", out.Value, requests.Load())
+		}
+		rec := requireProviderLogRecord(t, providerLogRecords(t, logs), "provider key rejected; rotating key")
+		if level := providerLogString(t, rec, "level"); level != "DEBUG" {
+			t.Errorf("level = %q, want DEBUG", level)
+		}
+		if got := providerLogString(t, rec, "provider"); got != name {
+			t.Errorf("provider = %q, want %q", got, name)
+		}
+		if got := providerLogNumber(t, rec, "status"); got != http.StatusUnauthorized {
+			t.Errorf("status = %v, want 401", got)
+		}
+		if got := providerLogNumber(t, rec, "attempt"); got != 1 {
+			t.Errorf("attempt = %v, want 1", got)
+		}
+		if got := providerLogString(t, rec, "request_id"); got != "reject-req-1" {
+			t.Errorf("request_id = %q, want reject-req-1", got)
+		}
+		raw := logs.String()
+		for _, secret := range []string{badKey, goodKey} {
+			if strings.Contains(raw, secret) {
+				t.Errorf("provider logs leaked key %q: %s", secret, raw)
+			}
+		}
+	})
+
+	t.Run("retryable_5xx_logs_retry_debug", func(t *testing.T) {
+		t.Parallel()
+		const name = "logger-retry-5xx"
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, "upstream down")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"value":"ok"}`)
+		}))
+		defer srv.Close()
+
+		const (
+			key1 = "secret-retry-key-1"
+			key2 = "secret-retry-key-2"
+		)
+		pool := keypool.New([]string{key1, key2})
+		logger, logs := newProviderLogCapture()
+		var out testOut
+		ctx := reqid.With(context.Background(), "retry-5xx-req-1")
+		err := provider.DoWithKeysOpts(ctx, name, srv.Client(), pool, provider.DoOptions{
+			DisableBackoff: true,
+			Logger:         logger,
+		}, jsonGET(srv.URL, nil), &out)
+		if err != nil {
+			t.Fatalf("DoWithKeysOpts() error = %v, want nil", err)
+		}
+		if out.Value != "ok" || requests.Load() != 2 {
+			t.Fatalf("out.Value=%q requests=%d, want ok/2", out.Value, requests.Load())
+		}
+		rec := requireProviderLogRecord(t, providerLogRecords(t, logs), "provider upstream error; retrying")
+		if level := providerLogString(t, rec, "level"); level != "DEBUG" {
+			t.Errorf("level = %q, want DEBUG", level)
+		}
+		if got := providerLogString(t, rec, "provider"); got != name {
+			t.Errorf("provider = %q, want %q", got, name)
+		}
+		if got := providerLogNumber(t, rec, "status"); got != http.StatusInternalServerError {
+			t.Errorf("status = %v, want 500", got)
+		}
+		if got := providerLogNumber(t, rec, "attempt"); got != 1 {
+			t.Errorf("attempt = %v, want 1", got)
+		}
+		if got := providerLogString(t, rec, "request_id"); got != "retry-5xx-req-1" {
+			t.Errorf("request_id = %q, want retry-5xx-req-1", got)
+		}
+		raw := logs.String()
+		for _, secret := range []string{key1, key2} {
+			if strings.Contains(raw, secret) {
+				t.Errorf("provider logs leaked key %q: %s", secret, raw)
+			}
+		}
+	})
+
+	t.Run("retryable_transport_logs_retry_debug", func(t *testing.T) {
+		t.Parallel()
+		const name = "logger-retry-transport"
+		var calls atomic.Int32
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				return nil, errors.New("temporary transport failure")
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"value":"ok"}`)),
+				Request:    req,
+			}, nil
+		})}
+		const (
+			key1 = "secret-transport-key-1"
+			key2 = "secret-transport-key-2"
+		)
+		pool := keypool.New([]string{key1, key2})
+		logger, logs := newProviderLogCapture()
+		var out testOut
+		ctx := reqid.With(context.Background(), "retry-transport-req-1")
+		err := provider.DoWithKeysOpts(ctx, name, client, pool, provider.DoOptions{
+			DisableBackoff: true,
+			Logger:         logger,
+		}, func(ctx context.Context, key string) (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/test", nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("X-Test-Key", key)
+			return req, nil
+		}, &out)
+		if err != nil {
+			t.Fatalf("DoWithKeysOpts() error = %v, want nil", err)
+		}
+		if out.Value != "ok" || calls.Load() != 2 {
+			t.Fatalf("out.Value=%q calls=%d, want ok/2", out.Value, calls.Load())
+		}
+		rec := requireProviderLogRecord(t, providerLogRecords(t, logs), "provider request failed; retrying")
+		if level := providerLogString(t, rec, "level"); level != "DEBUG" {
+			t.Errorf("level = %q, want DEBUG", level)
+		}
+		if got := providerLogString(t, rec, "provider"); got != name {
+			t.Errorf("provider = %q, want %q", got, name)
+		}
+		if got := providerLogNumber(t, rec, "attempt"); got != 1 {
+			t.Errorf("attempt = %v, want 1", got)
+		}
+		if got := providerLogString(t, rec, "request_id"); got != "retry-transport-req-1" {
+			t.Errorf("request_id = %q, want retry-transport-req-1", got)
+		}
+		raw := logs.String()
+		for _, secret := range []string{key1, key2} {
+			if strings.Contains(raw, secret) {
+				t.Errorf("provider logs leaked key %q: %s", secret, raw)
+			}
+		}
+	})
 }

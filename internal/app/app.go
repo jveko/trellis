@@ -111,7 +111,9 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			continue
 		}
 		var entry health.TrackerEntry
-		if err := json.Unmarshal([]byte(row.HealthJSON), &entry); err == nil {
+		if err := json.Unmarshal([]byte(row.HealthJSON), &entry); err != nil {
+			logger.Warn("discard corrupt provider health state", "provider", name, "error", err)
+		} else {
 			healthSnapshot[name] = entry
 		}
 	}
@@ -125,7 +127,9 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		b := health.NewCircuitBreaker()
 		if row, ok := persisted[name]; ok && row.BreakerJSON != "" {
 			var snap health.BreakerSnapshot
-			if err := json.Unmarshal([]byte(row.BreakerJSON), &snap); err == nil {
+			if err := json.Unmarshal([]byte(row.BreakerJSON), &snap); err != nil {
+				logger.Warn("discard corrupt provider breaker state", "provider", name, "error", err)
+			} else {
 				b.Restore(snap)
 			}
 		}
@@ -205,6 +209,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			ReenableAfter: cfg.KeyReenableAfter,
 			Keys:          pool,
 			Breaker:       breakerFor("tavily"),
+			Logger:        logger,
 		})
 		searchProviders = append(searchProviders, p)
 		tavilyExtract = p
@@ -223,6 +228,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			ReenableAfter: cfg.KeyReenableAfter,
 			Keys:          pool,
 			Breaker:       breakerFor("firecrawl"),
+			Logger:        logger,
 		})
 		searchProviders = append(searchProviders, p)
 		firecrawlExtract = p
@@ -241,6 +247,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			ReenableAfter: cfg.KeyReenableAfter,
 			Keys:          pool,
 			Breaker:       breakerFor("exa"),
+			Logger:        logger,
 		})
 		searchProviders = append(searchProviders, p)
 		exaExtract = p
@@ -259,6 +266,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			ReenableAfter: cfg.KeyReenableAfter,
 			Keys:          pool,
 			Breaker:       breakerFor("epochal"),
+			Logger:        logger,
 		})
 		searchProviders = append(searchProviders, p)
 		epochalExtract = p
@@ -277,6 +285,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			ReenableAfter: cfg.KeyReenableAfter,
 			Keys:          pool,
 			Breaker:       breakerFor("parallel"),
+			Logger:        logger,
 		})
 		searchProviders = append(searchProviders, p)
 		parallelExtract = p
@@ -295,6 +304,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			ReenableAfter: cfg.KeyReenableAfter,
 			Keys:          pool,
 			Breaker:       breakerFor("you"),
+			Logger:        logger,
 		})
 		searchProviders = append(searchProviders, p)
 		youExtract = p
@@ -324,6 +334,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			ReenableAfter: cfg.KeyReenableAfter,
 			Keys:          pool,
 			Breaker:       breakerFor("jina"),
+			Logger:        logger,
 			Keyless:       cfg.JinaKeyless,
 		})
 		jinaExtract = p
@@ -434,6 +445,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 
 	extractAgg := extract.NewAggregatorWithDefaults(extractProviders, cfg.ExtractTimeout, cfg.ExtractCacheTTL, cfg.CacheCapacity, cfg.ExtractMaxTotalChars)
 	extractAgg.SetHealthTracker(tracker)
+	extractAgg.SetLogger(logger)
 	extractAgg.SetRetryBudget(cfg.RateLimitRetryBudget)
 	// Map discovery is independent of the extract priority allowlist: every
 	// configured map-capable extractor remains available to /v1/map and
@@ -450,6 +462,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	}
 	mapAgg := extract.NewAggregatorWithDefaults(mapProviders, cfg.ExtractTimeout, cfg.ExtractCacheTTL, cfg.CacheCapacity, cfg.ExtractMaxTotalChars)
 	mapAgg.SetHealthTracker(tracker)
+	mapAgg.SetLogger(logger)
 	mapAgg.SetRetryBudget(cfg.RateLimitRetryBudget)
 	effectivePriority := cfg.ProviderPriority
 	if len(effectivePriority) == 0 {
@@ -465,6 +478,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Weights:       cfg.ProviderWeights,
 		Costs:         cfg.ProviderCosts,
 		Priority:      effectivePriority,
+		Logger:        logger,
 	})
 
 	cursorSecret := cfg.CursorSecret
@@ -491,6 +505,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Health:     healthFn,
 		Telemetry:  tel,
 		Costs:      cfg.ProviderCosts,
+		Logger:     logger,
 	})
 	mcpHandler := http.NewCrossOriginProtection().Handler(sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return mcpServer },

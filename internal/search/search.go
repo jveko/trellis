@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -143,6 +144,7 @@ type Options struct {
 	// Priority optionally orders search providers strongest-first. Listed
 	// providers are tried/selected before unlisted providers in configured order.
 	Priority []string
+	Logger   *slog.Logger
 }
 
 // Aggregator routes requests across configured search providers.
@@ -156,6 +158,7 @@ type Aggregator struct {
 	extractor   PageExtractor
 	weights     map[string]float64
 	costs       map[string]float64
+	logger      *slog.Logger
 	cache       *cache.Cache[*Response]
 	group       singleflight.Group
 
@@ -246,6 +249,7 @@ func NewAggregator(providers []provider.SearchProvider, opts Options) *Aggregato
 		extractor:   opts.Extractor,
 		weights:     copyProviderValues(opts.Weights),
 		costs:       copyProviderValues(opts.Costs),
+		logger:      opts.Logger,
 		cache:       cache.New[*Response](opts.CacheCapacity),
 	}
 }

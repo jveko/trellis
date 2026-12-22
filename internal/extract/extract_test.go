@@ -1,11 +1,13 @@
 package extract_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -20,6 +22,7 @@ import (
 	"github.com/jveko/trellis/internal/extract"
 	"github.com/jveko/trellis/internal/provider"
 	"github.com/jveko/trellis/internal/provider/native"
+	"github.com/jveko/trellis/internal/reqid"
 )
 
 const goodExtractContent = "Default extracted page content that comfortably exceeds the quality checks and minimum length."
@@ -3530,6 +3533,264 @@ func TestExtractTypedProviderErrors(t *testing.T) {
 		if !strings.Contains(ue.Error, "low quality content rejected: cloudflare challenge") ||
 			!strings.Contains(ue.Error, wantHint) {
 			t.Fatalf("Error = %q, want quality rejection with hint", ue.Error)
+		}
+	})
+}
+
+type extractLogCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *extractLogCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *extractLogCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func newExtractLogCapture() (*slog.Logger, *extractLogCapture) {
+	capture := &extractLogCapture{}
+	return slog.New(slog.NewJSONHandler(capture, &slog.HandlerOptions{Level: slog.LevelDebug})), capture
+}
+
+func extractLogRecords(t *testing.T, capture *extractLogCapture) []map[string]any {
+	t.Helper()
+	raw := capture.String()
+	records := make([]map[string]any, 0)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		records = append(records, rec)
+	}
+	return records
+}
+
+func requireExtractLogRecord(t *testing.T, records []map[string]any, msg string) map[string]any {
+	t.Helper()
+	for _, rec := range records {
+		if rec["msg"] == msg {
+			return rec
+		}
+	}
+	t.Fatalf("log record %q not found in %v", msg, records)
+	return nil
+}
+
+func extractLogString(t *testing.T, rec map[string]any, key string) string {
+	t.Helper()
+	value, ok := rec[key]
+	if !ok {
+		t.Fatalf("log field %q missing from %v", key, rec)
+	}
+	text, ok := value.(string)
+	if !ok {
+		t.Fatalf("log field %q = %#v, want string", key, value)
+	}
+	return text
+}
+
+func extractLogNumber(t *testing.T, rec map[string]any, key string) float64 {
+	t.Helper()
+	value, ok := rec[key]
+	if !ok {
+		t.Fatalf("log field %q missing from %v", key, rec)
+	}
+	number, ok := value.(float64)
+	if !ok {
+		t.Fatalf("log field %q = %#v, want number", key, value)
+	}
+	return number
+}
+
+func extractLogBool(t *testing.T, rec map[string]any, key string) bool {
+	t.Helper()
+	value, ok := rec[key]
+	if !ok {
+		t.Fatalf("log field %q missing from %v", key, rec)
+	}
+	flag, ok := value.(bool)
+	if !ok {
+		t.Fatalf("log field %q = %#v, want bool", key, value)
+	}
+	return flag
+}
+
+func TestExtractAndMapAttemptLogging(t *testing.T) {
+	t.Parallel()
+
+	t.Run("extract_failure_warns", func(t *testing.T) {
+		t.Parallel()
+		const targetURL = "https://secret.example/page?token=abc"
+		stub := &stubExtractProvider{name: "firecrawl", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{}, &provider.HTTPError{
+				Provider:   "firecrawl",
+				Status:     http.StatusTooManyRequests,
+				Body:       "slow down",
+				Retryable:  true,
+				RetryAfter: 7 * time.Second,
+			}
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		logger, logs := newExtractLogCapture()
+		agg.SetLogger(logger)
+		ctx := reqid.With(context.Background(), "extract-req-1")
+		resp, err := agg.Extract(ctx, extract.Request{URLs: []string{targetURL}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v, want per-URL failure response", err)
+		}
+		if resp == nil || len(resp.Errors) != 1 {
+			t.Fatalf("response = %+v, want one per-URL error", resp)
+		}
+		rec := requireExtractLogRecord(t, extractLogRecords(t, logs), "extract provider attempt failed")
+		if got := extractLogString(t, rec, "level"); got != "WARN" {
+			t.Errorf("level = %q, want WARN", got)
+		}
+		if got := extractLogString(t, rec, "provider"); got != "firecrawl" {
+			t.Errorf("provider = %q, want firecrawl", got)
+		}
+		if got := extractLogString(t, rec, "error_code"); got != string(provider.ErrorCodeRateLimited) {
+			t.Errorf("error_code = %q, want rate_limited", got)
+		}
+		if got := extractLogNumber(t, rec, "status_code"); got != http.StatusTooManyRequests {
+			t.Errorf("status_code = %v, want 429", got)
+		}
+		if !extractLogBool(t, rec, "retryable") {
+			t.Error("retryable = false, want true")
+		}
+		if got := extractLogNumber(t, rec, "latency_ms"); got < 0 {
+			t.Errorf("latency_ms = %v, want >= 0", got)
+		}
+		if got := extractLogNumber(t, rec, "retry_after_seconds"); got != 7 {
+			t.Errorf("retry_after_seconds = %v, want 7", got)
+		}
+		if got := extractLogString(t, rec, "error"); !strings.Contains(got, "HTTP 429 rate limit exceeded") {
+			t.Errorf("error = %q, want rate limit message", got)
+		}
+		if got := extractLogString(t, rec, "request_id"); got != "extract-req-1" {
+			t.Errorf("request_id = %q, want extract-req-1", got)
+		}
+		if raw := logs.String(); strings.Contains(raw, "secret.example") || strings.Contains(raw, "token=abc") {
+			t.Errorf("extract logs leaked URL: %s", raw)
+		}
+	})
+
+	t.Run("extract_no_content_debugs", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubExtractProvider{name: "first", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{}, &provider.HTTPError{Provider: "first", Body: "empty content"}
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		logger, logs := newExtractLogCapture()
+		agg.SetLogger(logger)
+		ctx := reqid.With(context.Background(), "extract-req-2")
+		resp, err := agg.Extract(ctx, extract.Request{URLs: []string{"https://example.com/empty"}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v, want per-URL failure response", err)
+		}
+		if resp == nil || len(resp.Errors) != 1 {
+			t.Fatalf("response = %+v, want one per-URL error", resp)
+		}
+		rec := requireExtractLogRecord(t, extractLogRecords(t, logs), "extract provider attempt failed")
+		if got := extractLogString(t, rec, "level"); got != "DEBUG" {
+			t.Errorf("level = %q, want DEBUG", got)
+		}
+		if got := extractLogString(t, rec, "error_code"); got != string(provider.ErrorCodeNoContent) {
+			t.Errorf("error_code = %q, want no_content", got)
+		}
+		if got := extractLogString(t, rec, "request_id"); got != "extract-req-2" {
+			t.Errorf("request_id = %q, want extract-req-2", got)
+		}
+	})
+
+	t.Run("map_failure_warns", func(t *testing.T) {
+		t.Parallel()
+		const targetURL = "https://secret-site.example/docs"
+		stub := &stubMapProvider{name: "firecrawl", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return nil, &provider.HTTPError{
+				Provider:  "firecrawl",
+				Status:    http.StatusServiceUnavailable,
+				Body:      "down",
+				Retryable: true,
+			}
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		logger, logs := newExtractLogCapture()
+		agg.SetLogger(logger)
+		ctx := reqid.With(context.Background(), "map-req-1")
+		resp, err := agg.Map(ctx, extract.MapRequest{URL: targetURL})
+		if err == nil {
+			t.Fatal("Map() error = nil, want failure")
+		}
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		rec := requireExtractLogRecord(t, extractLogRecords(t, logs), "map provider attempt failed")
+		if got := extractLogString(t, rec, "level"); got != "WARN" {
+			t.Errorf("level = %q, want WARN", got)
+		}
+		if got := extractLogString(t, rec, "provider"); got != "firecrawl" {
+			t.Errorf("provider = %q, want firecrawl", got)
+		}
+		if got := extractLogString(t, rec, "error_code"); got != string(provider.ErrorCodeUpstreamUnavailable) {
+			t.Errorf("error_code = %q, want upstream_unavailable", got)
+		}
+		if got := extractLogNumber(t, rec, "status_code"); got != http.StatusServiceUnavailable {
+			t.Errorf("status_code = %v, want 503", got)
+		}
+		if !extractLogBool(t, rec, "retryable") {
+			t.Error("retryable = false, want true")
+		}
+		if got := extractLogNumber(t, rec, "latency_ms"); got < 0 {
+			t.Errorf("latency_ms = %v, want >= 0", got)
+		}
+		if got := extractLogString(t, rec, "error"); !strings.Contains(got, "temporarily unavailable") {
+			t.Errorf("error = %q, want upstream unavailable message", got)
+		}
+		if got := extractLogString(t, rec, "request_id"); got != "map-req-1" {
+			t.Errorf("request_id = %q, want map-req-1", got)
+		}
+		if raw := logs.String(); strings.Contains(raw, "secret-site.example") {
+			t.Errorf("map logs leaked URL: %s", raw)
+		}
+	})
+
+	t.Run("map_no_results_debugs", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubMapProvider{name: "firecrawl", mapFn: func(context.Context, provider.MapQuery) ([]provider.MapResult, error) {
+			return nil, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		logger, logs := newExtractLogCapture()
+		agg.SetLogger(logger)
+		ctx := reqid.With(context.Background(), "map-req-2")
+		_, err := agg.Map(ctx, extract.MapRequest{URL: "https://example.com/site"})
+		if err == nil {
+			t.Fatal("Map() error = nil, want failure")
+		}
+		rec := requireExtractLogRecord(t, extractLogRecords(t, logs), "map provider attempt failed")
+		if got := extractLogString(t, rec, "level"); got != "DEBUG" {
+			t.Errorf("level = %q, want DEBUG", got)
+		}
+		if got := extractLogString(t, rec, "error_code"); got != string(provider.ErrorCodeNoContent) {
+			t.Errorf("error_code = %q, want no_content", got)
+		}
+		if got := extractLogString(t, rec, "error"); !strings.Contains(got, "no usable in-scope URLs") {
+			t.Errorf("error = %q, want map no usable URLs message", got)
+		}
+		if got := extractLogString(t, rec, "request_id"); got != "map-req-2" {
+			t.Errorf("request_id = %q, want map-req-2", got)
 		}
 	})
 }

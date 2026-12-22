@@ -10,6 +10,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/jveko/trellis/internal/cache"
 	"github.com/jveko/trellis/internal/health"
 	"github.com/jveko/trellis/internal/provider"
+	"github.com/jveko/trellis/internal/reqid"
 )
 
 const (
@@ -330,6 +332,7 @@ type Aggregator struct {
 	inflight             map[string]*inflightChain
 	defaultMaxTotalChars int
 	health               *health.Tracker
+	logger               *slog.Logger
 }
 
 // inflightChain tracks the shared provider chain for one singleflight key so
@@ -391,6 +394,38 @@ func NewAggregatorWithDefaults(provs []provider.ExtractProvider, timeout, cacheT
 // populate provider last-error, rate-limit, and quota health details.
 func (a *Aggregator) SetHealthTracker(tracker *health.Tracker) {
 	a.health = tracker
+}
+
+// SetLogger attaches a logger for per-provider extract and map attempt
+// failure events.
+func (a *Aggregator) SetLogger(logger *slog.Logger) {
+	a.logger = logger
+}
+
+func logProviderAttemptFailure(logger *slog.Logger, resource, providerName string, ctx context.Context, info provider.ErrorInfo, latency time.Duration) {
+	if logger == nil || ctx.Err() != nil {
+		return
+	}
+	attrs := []any{
+		"provider", strings.ToLower(strings.TrimSpace(providerName)),
+		"error_code", string(info.Code),
+		"status_code", info.StatusCode,
+		"retryable", info.Retryable,
+		"latency_ms", latency.Milliseconds(),
+		"error", info.ErrorText(),
+	}
+	if info.RetryAfterSeconds > 0 {
+		attrs = append(attrs, "retry_after_seconds", info.RetryAfterSeconds)
+	}
+	if id := reqid.FromContext(ctx); id != "" {
+		attrs = append(attrs, "request_id", id)
+	}
+	msg := resource + " provider attempt failed"
+	if info.Code == provider.ErrorCodeNoContent || info.Code == provider.ErrorCodeNoResults {
+		logger.Debug(msg, attrs...)
+		return
+	}
+	logger.Warn(msg, attrs...)
 }
 
 // SetRetryBudget adds a dedicated wait budget to each provider attempt so
@@ -686,19 +721,22 @@ func (a *Aggregator) Map(ctx context.Context, req MapRequest) (*MapResponse, err
 		type mapOutcome struct {
 			results []provider.MapResult
 			err     error
+			elapsed time.Duration
 		}
 		outcomeCh := make(chan mapOutcome, 1)
 		go func() {
+			start := time.Now()
 			results, err := p.Map(attemptCtx, prepareMapQuery(name, query))
-			outcomeCh <- mapOutcome{results: results, err: err}
+			outcomeCh <- mapOutcome{results: results, err: err, elapsed: time.Since(start)}
 		}()
 		var (
 			results []provider.MapResult
 			err     error
+			elapsed time.Duration
 		)
 		select {
 		case outcome := <-outcomeCh:
-			results, err = outcome.results, outcome.err
+			results, err, elapsed = outcome.results, outcome.err, outcome.elapsed
 		case <-ctx.Done():
 			cancel()
 			return nil, ctx.Err()
@@ -718,16 +756,19 @@ func (a *Aggregator) Map(ctx context.Context, req MapRequest) (*MapResponse, err
 				a.health.RecordProviderError(name, string(info.Code), info.StatusCode, info.ErrorText())
 			}
 			failures = append(failures, info)
+			logProviderAttemptFailure(a.logger, "map", name, chainCtx, info, elapsed)
 			continue
 		}
 		filtered := filterMapResults(valid, results, maxResults, req.IncludeSubdomains)
 		if len(filtered) == 0 {
-			failures = append(failures, provider.ErrorInfo{
+			info := provider.ErrorInfo{
 				Provider: name,
 				Code:     provider.ErrorCodeNoContent,
 				Message:  "map returned no usable in-scope URLs",
 				Hint:     "try another map provider/URL or allow subdomains for broader coverage",
-			})
+			}
+			failures = append(failures, info)
+			logProviderAttemptFailure(a.logger, "map", name, chainCtx, info, elapsed)
 			continue
 		}
 		return &MapResponse{URL: valid, Provider: name, Results: filtered}, nil
@@ -1340,7 +1381,9 @@ func (a *Aggregator) runProviders(
 		name := p.Name()
 		query, capabilityWarnings := a.prepareExtractQuery(name, rawURL, settings)
 		attemptCtx, cancel := context.WithTimeout(chainCtx, a.timeout+a.retryBudget)
+		start := time.Now()
 		res, err := p.Extract(attemptCtx, query)
+		latency := time.Since(start)
 		timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
 		cancel()
 
@@ -1354,6 +1397,7 @@ func (a *Aggregator) runProviders(
 				a.health.RecordProviderError(name, string(info.Code), info.StatusCode, info.ErrorText())
 			}
 			failures = append(failures, info)
+			logProviderAttemptFailure(a.logger, "extract", name, chainCtx, info, latency)
 			continue
 		}
 		hasJSON := validJSONPayload(res.JSON)
@@ -1362,12 +1406,14 @@ func (a *Aggregator) runProviders(
 			capabilityWarnings = append(capabilityWarnings, "unusable JSON output discarded")
 		}
 		if schemaRequested && !hasJSON {
-			failures = append(failures, provider.ErrorInfo{
+			info := provider.ErrorInfo{
 				Provider: name,
 				Code:     provider.ErrorCodeNoContent,
 				Message:  "schema extraction returned no JSON",
 				Hint:     "try another schema-capable provider such as firecrawl or retry with another URL",
-			})
+			}
+			failures = append(failures, info)
+			logProviderAttemptFailure(a.logger, "extract", name, chainCtx, info, latency)
 			continue
 		}
 		if hasJSON && strings.TrimSpace(res.Content) == "" {
@@ -1383,12 +1429,14 @@ func (a *Aggregator) runProviders(
 			allowCappedShort := quality.Reason == "content too short" &&
 				settings.maxChars > 0 && (res.Truncated || runeLen >= settings.maxChars)
 			if quality.IsAntiBot || strings.TrimSpace(res.Content) == "" || (quality.Score < lowQualityCutoff && !allowCappedShort) {
-				failures = append(failures, provider.ErrorInfo{
+				info := provider.ErrorInfo{
 					Provider: name,
 					Code:     provider.ErrorCodeNoContent,
 					Message:  "low quality content rejected: " + quality.Reason,
 					Hint:     "try another provider/URL or force_fresh; anti-bot, empty, and too-short pages are rejected",
-				})
+				}
+				failures = append(failures, info)
+				logProviderAttemptFailure(a.logger, "extract", name, chainCtx, info, latency)
 				continue
 			}
 		}
@@ -1400,12 +1448,14 @@ func (a *Aggregator) runProviders(
 			res.Truncated = true
 		}
 		if strings.TrimSpace(res.Content) == "" {
-			failures = append(failures, provider.ErrorInfo{
+			info := provider.ErrorInfo{
 				Provider: name,
 				Code:     provider.ErrorCodeNoContent,
 				Message:  "low quality content rejected: content empty after truncation",
 				Hint:     "try another provider/URL or force_fresh; anti-bot, empty, and too-short pages are rejected",
-			})
+			}
+			failures = append(failures, info)
+			logProviderAttemptFailure(a.logger, "extract", name, chainCtx, info, latency)
 			continue
 		}
 		if res.Title == "" {

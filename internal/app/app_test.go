@@ -3637,3 +3637,124 @@ func TestAppMCPRejectsInvalidOrigin(t *testing.T) {
 		}
 	}
 }
+
+type appLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *appLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *appLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestAppDiscardCorruptProviderState(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "trellis.db")
+	withStore(t, dbPath, func(st *store.Store) {
+		if err := st.SaveProviderStates([]store.ProviderState{
+			{Provider: "tavily", HealthJSON: "{not-json", BreakerJSON: "{broken", UpdatedAt: time.Now()},
+			{Provider: "firecrawl", HealthJSON: "not-json", UpdatedAt: time.Now()},
+		}); err != nil {
+			t.Fatalf("SaveProviderStates: %v", err)
+		}
+	})
+	cfg := loadTestConfig(t, map[string]string{
+		"TRELLIS_DB_PATH":        dbPath,
+		"TRELLIS_TAVILY_API_KEY": "tav-key-corrupt-state",
+	})
+	var logs appLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	application, err := New(cfg, "test", logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := application.Close(); err != nil {
+			t.Errorf("App.Close: %v", err)
+		}
+	})
+	text := logs.String()
+	if got := strings.Count(text, "discard corrupt provider health state"); got != 2 {
+		t.Errorf("corrupt health warnings = %d, want 2; logs:\n%s", got, text)
+	}
+	if got := strings.Count(text, "discard corrupt provider breaker state"); got != 1 {
+		t.Errorf("corrupt breaker warnings = %d, want 1; logs:\n%s", got, text)
+	}
+	for _, want := range []string{"provider=tavily", "provider=firecrawl"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("logs missing %q:\n%s", want, text)
+		}
+	}
+	status := findHealthStatus(t, application.Health(context.Background()), "tavily")
+	if status.Status != provider.HealthOK {
+		t.Errorf("tavily status = %q, want %q after discarding corrupt health state", status.Status, provider.HealthOK)
+	}
+	if status.CircuitState == "open" {
+		t.Errorf("tavily circuit_state = %q, want non-open after discarding corrupt breaker state", status.CircuitState)
+	}
+}
+
+func TestAppMCPLoggerWiring(t *testing.T) {
+	t.Parallel()
+	tavily := newMockUpstream(t, tavilyHandler("https://shared.example/article"))
+	tavily.setFailStatus(http.StatusInternalServerError)
+	cfg := loadTestConfig(t, map[string]string{
+		"TRELLIS_DB_PATH":         filepath.Join(t.TempDir(), "trellis.db"),
+		"TRELLIS_TAVILY_API_KEY":  "tav-key-mcp-log",
+		"TRELLIS_TAVILY_BASE_URL": tavily.URL,
+	})
+	var logs appLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	application, err := New(cfg, "mcp-log-test", logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := application.Close(); err != nil {
+			t.Errorf("App.Close: %v", err)
+		}
+	})
+	httpSrv := httptest.NewServer(application.Handler())
+	t.Cleanup(httpSrv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	client := sdk.NewClient(&sdk.Implementation{Name: "trellis-app-test", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &sdk.StreamableClientTransport{
+		Endpoint:             httpSrv.URL + "/mcp",
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("MCP HTTP connect: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	res, err := session.CallTool(ctx, &sdk.CallToolParams{
+		Name: "search",
+		Arguments: map[string]any{
+			"query":    "mcp logger wiring",
+			"provider": "tavily",
+			"strategy": "fast",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf(" IsError = false, want provider failure")
+	}
+	text := logs.String()
+	for _, want := range []string{"MCP tool failed", "tool=search", "error_code=provider_error", "search provider attempt failed"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("app logs missing %q:\n%s", want, text)
+		}
+	}
+}

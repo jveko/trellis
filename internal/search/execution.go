@@ -10,6 +10,7 @@ import (
 
 	"github.com/jveko/trellis/internal/extract"
 	"github.com/jveko/trellis/internal/provider"
+	"github.com/jveko/trellis/internal/reqid"
 )
 
 const (
@@ -184,6 +185,28 @@ func (a *Aggregator) callProvider(
 		a.health.Record(lower, false, elapsed)
 		info := classifySearchError(err, timedOut)
 		a.health.RecordProviderError(lower, string(info.Code), info.StatusCode, info.ErrorText())
+		if a.logger != nil && ctx.Err() == nil {
+			errText, _ := provider.Truncate(info.ErrorText(), maxErrorChars*2)
+			attrs := []any{
+				"provider", lower,
+				"error_code", string(info.Code),
+				"status_code", info.StatusCode,
+				"retryable", info.Retryable,
+				"latency_ms", elapsed.Milliseconds(),
+				"error", errText,
+			}
+			if info.RetryAfterSeconds > 0 {
+				attrs = append(attrs, "retry_after_seconds", info.RetryAfterSeconds)
+			}
+			if id := reqid.FromContext(ctx); id != "" {
+				attrs = append(attrs, "request_id", id)
+			}
+			if errors.Is(err, errNoResults) {
+				a.logger.Debug("search provider attempt failed", attrs...)
+			} else {
+				a.logger.Warn("search provider attempt failed", attrs...)
+			}
+		}
 	}
 	return out, actual, err, timedOut
 }

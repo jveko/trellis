@@ -1,9 +1,12 @@
 package search_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"runtime"
@@ -18,6 +21,7 @@ import (
 	"github.com/jveko/trellis/internal/extract"
 	"github.com/jveko/trellis/internal/health"
 	"github.com/jveko/trellis/internal/provider"
+	"github.com/jveko/trellis/internal/reqid"
 	"github.com/jveko/trellis/internal/search"
 )
 
@@ -6686,6 +6690,191 @@ func TestSearchCacheKeyNormalizesRequestFields(t *testing.T) {
 		}
 		if q := stub.Queries()[0]; q.IncludeAnswer {
 			t.Fatalf("query IncludeAnswer = %v, want false", q.IncludeAnswer)
+		}
+	})
+}
+
+type searchLogCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *searchLogCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *searchLogCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func newSearchLogCapture() (*slog.Logger, *searchLogCapture) {
+	capture := &searchLogCapture{}
+	return slog.New(slog.NewJSONHandler(capture, &slog.HandlerOptions{Level: slog.LevelDebug})), capture
+}
+
+func searchLogRecords(t *testing.T, capture *searchLogCapture) []map[string]any {
+	t.Helper()
+	raw := capture.String()
+	records := make([]map[string]any, 0)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		records = append(records, rec)
+	}
+	return records
+}
+
+func requireSearchLogRecord(t *testing.T, records []map[string]any, msg string) map[string]any {
+	t.Helper()
+	for _, rec := range records {
+		if rec["msg"] == msg {
+			return rec
+		}
+	}
+	t.Fatalf("log record %q not found in %v", msg, records)
+	return nil
+}
+
+func searchLogString(t *testing.T, rec map[string]any, key string) string {
+	t.Helper()
+	value, ok := rec[key]
+	if !ok {
+		t.Fatalf("log field %q missing from %v", key, rec)
+	}
+	text, ok := value.(string)
+	if !ok {
+		t.Fatalf("log field %q = %#v, want string", key, value)
+	}
+	return text
+}
+
+func searchLogNumber(t *testing.T, rec map[string]any, key string) float64 {
+	t.Helper()
+	value, ok := rec[key]
+	if !ok {
+		t.Fatalf("log field %q missing from %v", key, rec)
+	}
+	number, ok := value.(float64)
+	if !ok {
+		t.Fatalf("log field %q = %#v, want number", key, value)
+	}
+	return number
+}
+
+func searchLogBool(t *testing.T, rec map[string]any, key string) bool {
+	t.Helper()
+	value, ok := rec[key]
+	if !ok {
+		t.Fatalf("log field %q missing from %v", key, rec)
+	}
+	flag, ok := value.(bool)
+	if !ok {
+		t.Fatalf("log field %q = %#v, want bool", key, value)
+	}
+	return flag
+}
+
+func TestSearchProviderAttemptLogging(t *testing.T) {
+	t.Parallel()
+
+	t.Run("provider_failure_warns", func(t *testing.T) {
+		t.Parallel()
+		const query = "secret-query-token-xyz"
+		stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{}, &provider.HTTPError{
+				Provider:   "tavily",
+				Status:     http.StatusTooManyRequests,
+				Body:       "slow down",
+				Retryable:  true,
+				RetryAfter: 15 * time.Second,
+			}
+		}}
+		logger, logs := newSearchLogCapture()
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{
+			Timeout: time.Second,
+			Logger:  logger,
+		})
+		ctx := reqid.With(context.Background(), "search-req-1")
+		_, err := agg.Search(ctx, search.Request{Query: query, Provider: "tavily", ForceFresh: true})
+		var allFailed *search.AllFailedError
+		if !errors.As(err, &allFailed) {
+			t.Fatalf("error = %v, want *AllFailedError", err)
+		}
+		rec := requireSearchLogRecord(t, searchLogRecords(t, logs), "search provider attempt failed")
+		if got := searchLogString(t, rec, "level"); got != "WARN" {
+			t.Errorf("level = %q, want WARN", got)
+		}
+		if got := searchLogString(t, rec, "provider"); got != "tavily" {
+			t.Errorf("provider = %q, want tavily", got)
+		}
+		if got := searchLogString(t, rec, "error_code"); got != string(provider.ErrorCodeRateLimited) {
+			t.Errorf("error_code = %q, want rate_limited", got)
+		}
+		if got := searchLogNumber(t, rec, "status_code"); got != http.StatusTooManyRequests {
+			t.Errorf("status_code = %v, want 429", got)
+		}
+		if !searchLogBool(t, rec, "retryable") {
+			t.Error("retryable = false, want true")
+		}
+		if got := searchLogNumber(t, rec, "latency_ms"); got < 0 {
+			t.Errorf("latency_ms = %v, want >= 0", got)
+		}
+		if got := searchLogNumber(t, rec, "retry_after_seconds"); got != 15 {
+			t.Errorf("retry_after_seconds = %v, want 15", got)
+		}
+		if got := searchLogString(t, rec, "error"); !strings.Contains(got, "HTTP 429 rate limit exceeded") {
+			t.Errorf("error = %q, want rate limit message", got)
+		}
+		if got := searchLogString(t, rec, "request_id"); got != "search-req-1" {
+			t.Errorf("request_id = %q, want search-req-1", got)
+		}
+		if raw := logs.String(); strings.Contains(raw, query) {
+			t.Errorf("search logs leaked query %q: %s", query, raw)
+		}
+	})
+
+	t.Run("no_results_debugs", func(t *testing.T) {
+		t.Parallel()
+		const query = "secret-no-results-query"
+		stub := &stubProvider{name: "tavily", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+			return provider.SearchOutput{Results: []provider.SearchResult{}}, nil
+		}}
+		logger, logs := newSearchLogCapture()
+		agg := search.NewAggregator([]provider.SearchProvider{stub}, search.Options{
+			Timeout: time.Second,
+			Logger:  logger,
+		})
+		ctx := reqid.With(context.Background(), "search-req-2")
+		_, err := agg.Search(ctx, search.Request{Query: query, Provider: "tavily", ForceFresh: true})
+		var allFailed *search.AllFailedError
+		if !errors.As(err, &allFailed) {
+			t.Fatalf("error = %v, want *AllFailedError", err)
+		}
+		rec := requireSearchLogRecord(t, searchLogRecords(t, logs), "search provider attempt failed")
+		if got := searchLogString(t, rec, "level"); got != "DEBUG" {
+			t.Errorf("level = %q, want DEBUG", got)
+		}
+		if got := searchLogString(t, rec, "error_code"); got != "no_results" {
+			t.Errorf("error_code = %q, want no_results", got)
+		}
+		if got := searchLogString(t, rec, "error"); got != "provider returned no results" {
+			t.Errorf("error = %q, want provider returned no results", got)
+		}
+		if got := searchLogString(t, rec, "request_id"); got != "search-req-2" {
+			t.Errorf("request_id = %q, want search-req-2", got)
+		}
+		if raw := logs.String(); strings.Contains(raw, query) {
+			t.Errorf("search logs leaked query %q: %s", query, raw)
 		}
 	})
 }

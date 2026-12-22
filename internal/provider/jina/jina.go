@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
@@ -40,6 +41,7 @@ type Config struct {
 	ReenableAfter time.Duration
 	Keys          *keypool.Pool
 	Breaker       *health.CircuitBreaker
+	Logger        *slog.Logger
 	Keyless       bool
 }
 
@@ -49,6 +51,7 @@ type Provider struct {
 	client  *http.Client
 	keys    *keypool.Pool
 	breaker *health.CircuitBreaker
+	logger  *slog.Logger
 	keyless bool
 
 	keylessCooldownMu    sync.Mutex
@@ -78,6 +81,7 @@ func New(cfg Config) *Provider {
 		client:  client,
 		keys:    pool,
 		breaker: breaker,
+		logger:  cfg.Logger,
 		keyless: cfg.Keyless,
 	}
 }
@@ -162,6 +166,7 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	switch {
 	case p.keys.Len() > 0:
 		err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
+			Logger:            p.logger,
 			MaxAttempts:       extractMaxAttempts,
 			StopOnTimeout:     true,
 			Breaker:           p.breaker,

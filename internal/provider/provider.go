@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/jveko/trellis/internal/health"
 	"github.com/jveko/trellis/internal/keypool"
+	"github.com/jveko/trellis/internal/reqid"
 )
 
 // HTTPError is a sanitized upstream failure. It never contains credentials.
@@ -537,6 +539,27 @@ func NewHTTPClient() *http.Client {
 	return &http.Client{Transport: transport}
 }
 
+func requestLogAttrs(ctx context.Context, attrs []any) []any {
+	if id := reqid.FromContext(ctx); id != "" {
+		attrs = append(attrs, "request_id", id)
+	}
+	return attrs
+}
+
+func logWarn(ctx context.Context, logger *slog.Logger, msg string, attrs ...any) {
+	if logger == nil {
+		return
+	}
+	logger.Warn(msg, requestLogAttrs(ctx, attrs)...)
+}
+
+func logDebug(ctx context.Context, logger *slog.Logger, msg string, attrs ...any) {
+	if logger == nil {
+		return
+	}
+	logger.Debug(msg, requestLogAttrs(ctx, attrs)...)
+}
+
 // DoOptions tunes key rotation and breaker integration for one provider call.
 type DoOptions struct {
 	// MaxAttempts caps how many keys are tried (default 3).
@@ -596,6 +619,8 @@ type DoOptions struct {
 	// 408/504/5xx retry backoff when no header or ResponseError RetryAfter hint
 	// is present.
 	ResponseRetryAfter func(status int, body []byte) time.Duration
+	// Logger receives provider retry, cooldown, and circuit-breaker events.
+	Logger *slog.Logger
 }
 
 // DoWithKeys sends a provider request using pooled API keys with default
@@ -650,6 +675,7 @@ func DoWithKeysOpts[T any](
 	for {
 		if opts.TeamCooldown {
 			if wait := activeTeamCooldown(name, keys); wait > 0 {
+				logDebug(ctx, opts.Logger, "provider team cooldown active", "provider", name, "cooldown", wait)
 				return teamCooldownError(name, wait)
 			}
 		}
@@ -658,11 +684,13 @@ func DoWithKeysOpts[T any](
 		for attempt := range attempts {
 			if opts.TeamCooldown {
 				if wait := activeTeamCooldown(name, keys); wait > 0 {
+					logDebug(ctx, opts.Logger, "provider team cooldown active", "provider", name, "cooldown", wait)
 					return teamCooldownError(name, wait)
 				}
 			}
 			if breaker != nil {
 				if ok, retryAfter := breaker.Allow(); !ok {
+					logWarn(ctx, opts.Logger, "provider circuit open", "provider", name, "retry_after", retryAfter)
 					if lastErr != nil {
 						return lastErr
 					}
@@ -681,12 +709,14 @@ func DoWithKeysOpts[T any](
 					breaker.ReleaseProbe()
 				}
 				if lastErr == nil {
+					wait := keys.RetryAfter()
+					logDebug(ctx, opts.Logger, "provider keys cooling down", "provider", name, "retry_after", wait)
 					lastErr = &HTTPError{
 						Provider:   name,
 						Status:     http.StatusTooManyRequests,
 						Body:       "all API keys are cooling down",
 						Retryable:  true,
-						RetryAfter: keys.RetryAfter(),
+						RetryAfter: wait,
 					}
 				}
 				break attemptsLoop
@@ -721,8 +751,11 @@ func DoWithKeysOpts[T any](
 					breaker.RecordOutcome(0, true)
 				}
 				lastErr = fmt.Errorf("%s: request failed: %w", name, err)
-				if attempt+1 < attempts && !sleepBackoff(ctx, attempt, opts) {
-					return lastErr
+				if attempt+1 < attempts {
+					if !sleepBackoff(ctx, attempt, opts) {
+						return lastErr
+					}
+					logDebug(ctx, opts.Logger, "provider request failed; retrying", "provider", name, "attempt", attempt+1)
 				}
 				continue
 			}
@@ -740,8 +773,11 @@ func DoWithKeysOpts[T any](
 					breaker.RecordOutcome(0, true)
 				}
 				lastErr = fmt.Errorf("%s: read response: %w", name, readErr)
-				if attempt+1 < attempts && !sleepBackoff(ctx, attempt, opts) {
-					return lastErr
+				if attempt+1 < attempts {
+					if !sleepBackoff(ctx, attempt, opts) {
+						return lastErr
+					}
+					logDebug(ctx, opts.Logger, "provider request failed; retrying", "provider", name, "attempt", attempt+1)
 				}
 				continue
 			}
@@ -822,6 +858,7 @@ func DoWithKeysOpts[T any](
 			switch {
 			case opts.AuthFailure != nil && opts.AuthFailure(effectiveStatus, body):
 				keys.Fail(idx)
+				logDebug(ctx, opts.Logger, "provider key rejected; rotating key", "provider", name, "status", effectiveStatus, "attempt", attempt+1)
 				lastErr = errorFor(effectiveStatus, true, 0)
 			case keyQuota:
 				var cooldown time.Duration
@@ -837,6 +874,7 @@ func DoWithKeysOpts[T any](
 					cooldown = exhaustedCooldownFor(opts, resp.Header, responseErr, effectiveStatus, body)
 				}
 				keys.Exhaust(idx, cooldown)
+				logWarn(ctx, opts.Logger, "provider rate limited; cooling key", "provider", name, "status", effectiveStatus, "cooldown", cooldown)
 				lastErr = errorFor(effectiveStatus, true, cooldown)
 			case opts.RateLimitTerminal != nil && opts.RateLimitTerminal(effectiveStatus, body):
 				applyTerminalCooldown()
@@ -844,25 +882,31 @@ func DoWithKeysOpts[T any](
 			case effectiveStatus == http.StatusTooManyRequests:
 				cooldown := rateLimitCooldown(opts, resp.Header, responseErr, effectiveStatus, body)
 				keys.Exhaust(idx, cooldown)
+				logWarn(ctx, opts.Logger, "provider rate limited; cooling key", "provider", name, "status", effectiveStatus, "cooldown", cooldown)
 				lastErr = errorFor(effectiveStatus, true, cooldown)
 				if opts.TeamCooldown {
 					recordTeamCooldown(name, keys, cooldown)
+					logWarn(ctx, opts.Logger, "provider team cooldown", "provider", name, "cooldown", cooldown)
 					return lastErr
 				}
 			case name == "tavily" && effectiveStatus == 434:
 				cooldown := 5 * time.Second
 				keys.Exhaust(idx, cooldown)
+				logWarn(ctx, opts.Logger, "provider rate limited; cooling key", "provider", name, "status", effectiveStatus, "cooldown", cooldown)
 				lastErr = errorFor(effectiveStatus, true, cooldown)
 				if opts.TeamCooldown {
 					recordTeamCooldown(name, keys, cooldown)
+					logWarn(ctx, opts.Logger, "provider team cooldown", "provider", name, "cooldown", cooldown)
 					return lastErr
 				}
 			case IsExhaustedStatus(name, effectiveStatus):
 				cooldown := exhaustedCooldownFor(opts, resp.Header, responseErr, effectiveStatus, body)
 				keys.Exhaust(idx, cooldown)
+				logWarn(ctx, opts.Logger, "provider rate limited; cooling key", "provider", name, "status", effectiveStatus, "cooldown", cooldown)
 				lastErr = errorFor(effectiveStatus, true, cooldown)
 				if opts.TeamCooldown {
 					recordTeamCooldown(name, keys, cooldown)
+					logWarn(ctx, opts.Logger, "provider team cooldown", "provider", name, "cooldown", cooldown)
 					return lastErr
 				}
 			case effectiveStatus == http.StatusRequestTimeout || effectiveStatus == http.StatusGatewayTimeout:
@@ -872,11 +916,19 @@ func DoWithKeysOpts[T any](
 					return err
 				}
 				lastErr = err
-				if attempt+1 < attempts && !sleepBackoffAfter(ctx, attempt, opts, retryAfter) {
-					return lastErr
+				if attempt+1 < attempts {
+					if !sleepBackoffAfter(ctx, attempt, opts, retryAfter) {
+						return lastErr
+					}
+					attrs := []any{"provider", name, "status", effectiveStatus, "attempt", attempt + 1}
+					if retryAfter > 0 {
+						attrs = append(attrs, "retry_after", retryAfter)
+					}
+					logDebug(ctx, opts.Logger, "provider upstream error; retrying", attrs...)
 				}
 			case effectiveStatus == http.StatusUnauthorized:
 				keys.Fail(idx)
+				logDebug(ctx, opts.Logger, "provider key rejected; rotating key", "provider", name, "status", effectiveStatus, "attempt", attempt+1)
 				lastErr = errorFor(effectiveStatus, true, 0)
 			case effectiveStatus == http.StatusForbidden:
 				if opts.ForbiddenTerminal {
@@ -884,12 +936,20 @@ func DoWithKeysOpts[T any](
 					return errorFor(effectiveStatus, false, 0)
 				}
 				keys.Fail(idx)
+				logDebug(ctx, opts.Logger, "provider key rejected; rotating key", "provider", name, "status", effectiveStatus, "attempt", attempt+1)
 				lastErr = errorFor(effectiveStatus, true, 0)
 			case effectiveStatus >= 500:
 				retryAfter := retryAfterFromResponse(opts, resp.Header, responseErr, effectiveStatus, body)
 				lastErr = errorFor(effectiveStatus, true, retryAfter)
-				if attempt+1 < attempts && !sleepBackoffAfter(ctx, attempt, opts, retryAfter) {
-					return lastErr
+				if attempt+1 < attempts {
+					if !sleepBackoffAfter(ctx, attempt, opts, retryAfter) {
+						return lastErr
+					}
+					attrs := []any{"provider", name, "status", effectiveStatus, "attempt", attempt + 1}
+					if retryAfter > 0 {
+						attrs = append(attrs, "retry_after", retryAfter)
+					}
+					logDebug(ctx, opts.Logger, "provider upstream error; retrying", attrs...)
 				}
 			default:
 				return errorFor(effectiveStatus, false, 0)

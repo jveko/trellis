@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ type Config struct {
 	ReenableAfter time.Duration
 	Keys          *keypool.Pool
 	Breaker       *health.CircuitBreaker
+	Logger        *slog.Logger
 }
 
 // Provider queries the Firecrawl search, research, and scrape APIs.
@@ -42,6 +44,7 @@ type Provider struct {
 	client  *http.Client
 	keys    *keypool.Pool
 	breaker *health.CircuitBreaker
+	logger  *slog.Logger
 }
 
 // New builds a Firecrawl provider from cfg.
@@ -67,6 +70,7 @@ func New(cfg Config) *Provider {
 		client:  client,
 		keys:    pool,
 		breaker: breaker,
+		logger:  cfg.Logger,
 	}
 }
 
@@ -194,6 +198,7 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		usedKey string
 	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
+		Logger:            p.logger,
 		TeamCooldown:      true,
 		MaxAttempts:       3,
 		Breaker:           p.breaker,
@@ -437,6 +442,7 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		usedKey string
 	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
+		Logger:            p.logger,
 		TeamCooldown:      true,
 		MaxAttempts:       2,
 		StopOnTimeout:     true,
@@ -582,6 +588,7 @@ func (p *Provider) Map(ctx context.Context, q provider.MapQuery) ([]provider.Map
 		usedKey string
 	)
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
+		Logger:            p.logger,
 		TeamCooldown:      true,
 		MaxAttempts:       3,
 		Breaker:           p.breaker,
