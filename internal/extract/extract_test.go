@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -137,26 +136,32 @@ func (c *cancelOnJoinContext) Err() error {
 	return context.Canceled
 }
 
-func waitForExtractSingleflightWaiters(t *testing.T, want int) {
+// recordExtractSingleflightJoins installs a hook that signals after each caller
+// has actually joined the aggregator's singleflight group. Waiting on that
+// signal is deterministic; stack inspection could count callers that entered
+// extractOne before they had joined the group.
+func recordExtractSingleflightJoins(t *testing.T, agg *extract.Aggregator) <-chan struct{} {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		buf := make([]byte, 1<<20)
-		n := runtime.Stack(buf, true)
-		count := 0
-		for _, block := range strings.Split(string(buf[:n]), "\n\n") {
-			if strings.Contains(block, "(*Aggregator).extractOne") &&
-				!strings.Contains(block, "(*Aggregator).runProviders") {
-				count++
-			}
+	joined := make(chan struct{}, 16)
+	restore := extract.SetSingleflightJoinHookForTest(agg, func() {
+		select {
+		case joined <- struct{}{}:
+		default:
 		}
-		if count >= want {
-			return
+	})
+	t.Cleanup(restore)
+	return joined
+}
+
+func waitForExtractSingleflightJoins(t *testing.T, joined <-chan struct{}, want int) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for i := range want {
+		select {
+		case <-joined:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d singleflight joins, saw %d", want, i)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d singleflight waiters, saw %d", want, count)
-		}
-		runtime.Gosched()
 	}
 }
 
@@ -1164,8 +1169,8 @@ func TestExtractCacheAndForceFresh(t *testing.T) {
 }
 
 func TestExtractSingleflightCoalesces(t *testing.T) {
-	// Not parallel: stack inspection asserts exactly the coalesced callers are
-	// waiting, and sequential execution keeps other test goroutines out.
+	// Not parallel: the singleflight join barrier should only observe this
+	// test's callers.
 	const pageURL = "https://example.com/page"
 	var calls atomic.Int32
 	entered := make(chan struct{}, 8)
@@ -1182,6 +1187,7 @@ func TestExtractSingleflightCoalesces(t *testing.T) {
 			return provider.ExtractResult{URL: q.URL, Content: "shared extracted content that is plenty long enough for quality gate."}, nil
 		}},
 	}, 5*time.Second, 0, 16)
+	joined := recordExtractSingleflightJoins(t, agg)
 	req := extract.Request{URLs: []string{pageURL}, MaxChars: 100}
 
 	type outcome struct {
@@ -1210,7 +1216,7 @@ func TestExtractSingleflightCoalesces(t *testing.T) {
 			followerOut[i] = outcome{resp, err}
 		}(i)
 	}
-	waitForExtractSingleflightWaiters(t, followers+1)
+	waitForExtractSingleflightJoins(t, joined, followers+1)
 	releaseFn()
 
 	leader := <-leaderDone
@@ -1237,7 +1243,8 @@ func TestExtractSingleflightCoalesces(t *testing.T) {
 }
 
 func TestExtractSingleflightWaiterLifecycle(t *testing.T) {
-	// Not parallel: stack inspection asserts the coalesced callers are waiting.
+	// Not parallel: the singleflight join barrier should only observe this
+	// test's callers.
 	type outcome struct {
 		res provider.ExtractResult
 		err error
@@ -1263,6 +1270,7 @@ func TestExtractSingleflightWaiterLifecycle(t *testing.T) {
 				}
 			}},
 		}, 5*time.Second, 0, 16)
+		joined := recordExtractSingleflightJoins(t, agg)
 
 		leaderCtx, cancelLeader := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancelLeader()
@@ -1282,7 +1290,7 @@ func TestExtractSingleflightWaiterLifecycle(t *testing.T) {
 			res, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{})
 			followerDone <- outcome{res, err}
 		}()
-		waitForExtractSingleflightWaiters(t, 2)
+		waitForExtractSingleflightJoins(t, joined, 2)
 
 		select {
 		case leader := <-leaderDone:
@@ -1331,6 +1339,7 @@ func TestExtractSingleflightWaiterLifecycle(t *testing.T) {
 				return provider.ExtractResult{URL: q.URL, Content: goodExtractContent}, nil
 			}},
 		}, 5*time.Second, 0, 16)
+		joined := recordExtractSingleflightJoins(t, agg)
 
 		leaderCtx, cancelLeader := context.WithCancel(context.Background())
 		defer cancelLeader()
@@ -1350,7 +1359,7 @@ func TestExtractSingleflightWaiterLifecycle(t *testing.T) {
 			res, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{})
 			followerDone <- outcome{res, err}
 		}()
-		waitForExtractSingleflightWaiters(t, 2)
+		waitForExtractSingleflightJoins(t, joined, 2)
 
 		cancelLeader()
 		select {

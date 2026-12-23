@@ -321,19 +321,20 @@ func (e *MapError) Error() string {
 // Aggregator extracts URLs across configured providers and caches successful
 // per-URL results.
 type Aggregator struct {
-	providers            []provider.ExtractProvider
-	byName               map[string]provider.ExtractProvider
-	configured           func(string) bool
-	timeout              time.Duration
-	retryBudget          time.Duration
-	cacheTTL             time.Duration
-	cache                *cache.Cache[*provider.ExtractResult]
-	group                singleflight.Group
-	inflightMu           sync.Mutex
-	inflight             map[string]*inflightChain
-	defaultMaxTotalChars int
-	health               *health.Tracker
-	logger               *slog.Logger
+	providers             []provider.ExtractProvider
+	byName                map[string]provider.ExtractProvider
+	configured            func(string) bool
+	timeout               time.Duration
+	retryBudget           time.Duration
+	cacheTTL              time.Duration
+	cache                 *cache.Cache[*provider.ExtractResult]
+	group                 singleflight.Group
+	inflightMu            sync.Mutex
+	inflight              map[string]*inflightChain
+	afterSingleflightJoin func()
+	defaultMaxTotalChars  int
+	health                *health.Tracker
+	logger                *slog.Logger
 }
 
 // inflightChain tracks the shared provider chain for one singleflight key so
@@ -1326,6 +1327,9 @@ func (a *Aggregator) extractOne(
 		}
 		return result, nil
 	})
+	if a.afterSingleflightJoin != nil {
+		a.afterSingleflightJoin()
+	}
 	select {
 	case res := <-resultCh:
 		if res.Err != nil {
