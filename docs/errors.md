@@ -1,8 +1,10 @@
-# Error contract for agents
+# Error contract
 
-Trellis errors are designed to be explicit, typed, and actionable for both REST
-clients and MCP agents. The contract is additive: existing `error` strings and
-HTTP status codes are preserved, while typed metadata is added alongside them.
+Trellis errors are typed and actionable for REST clients and MCP agents. Every
+error response carries a stable machine-readable code, a human-readable
+message, and optional metadata such as retry guidance, the request ID, and
+provider-specific details. The contract is additive: error strings and HTTP
+status codes remain stable while typed metadata is added alongside them.
 
 ## Top-level HTTP error envelope
 
@@ -14,7 +16,7 @@ HTTP status codes are preserved, while typed metadata is added alongside them.
   "status": 502,
   "retryable": true,
   "retry_after_seconds": 27,
-  "request_id": "req-7f3c2a",
+  "request_id": "9f2c4a7b1d8e3f60a1c2b3d4e5f60718",
   "param": "query",
   "upstream_code": "RATE_LIMIT",
   "docs_url": "https://github.com/jveko/trellis/blob/main/docs/errors.md#rate_limited",
@@ -41,26 +43,26 @@ Fields:
 |---|---|
 | `error` / `code` | Stable operation-level code (`provider_error`, `invalid_request`, `timeout`, `no_providers`, `synthesis_unavailable`, ...). `error` is the legacy alias. |
 | `message` | Human-readable, single-line explanation of what failed. |
-| `status` | HTTP status (matches the response). |
+| `status` | HTTP status, matching the response. |
 | `retryable` | Always emitted. Whether retrying the same request can succeed. |
-| `retry_after_seconds` | Optional earliest plausible retry delay (minimum across provider failures with a positive retry delay). Whenever it is present and positive, the response also sets the HTTP `Retry-After` header to the same integer seconds (without overwriting an existing header). |
-| `request_id` | Same value as the `X-Request-ID` response header (inbound ID when valid, else generated). |
+| `retry_after_seconds` | Optional earliest plausible retry delay: the minimum across provider failures with a positive delay. When present and positive, the response also sets the `Retry-After` header to the same integer seconds (without overwriting an existing header). |
+| `request_id` | Same value as the `X-Request-ID` response header (a valid inbound ID is echoed, otherwise generated). |
 | `param` | Optional request parameter associated with the failure when the provider names one. |
 | `upstream_code` | Optional provider-specific error code (such as `RATE_LIMIT`). |
 | `docs_url` | Optional documentation link for the error code. |
 | `hint` | Optional imperative next step for an agent. |
-| `provider_errors` | Optional typed per-provider failures for search/research all-failed responses. |
+| `provider_errors` | Optional typed per-provider failures for search and research all-failed responses. |
 | `attempts` | Optional typed attempt list for `map` all-failed responses (`provider.ErrorInfo` items). |
 
-`application/json` is retained for backward compatibility. Partial-success
-responses (`200`) keep `provider_errors[]`, `errors[]`, and typed fields.
-`Retry-After` is set on search/extract/research/map error envelopes, auth
-rate-limit/quota responses, and all-provider failure paths whenever a positive
+Responses use `application/json`. Partial-success responses (`200`) keep
+`provider_errors[]`, `errors[]`, and their typed fields. `Retry-After` is set
+on search, extract, research, and map error envelopes, auth rate-limit and
+quota responses, and all-provider failure paths whenever a positive
 `retry_after_seconds` is known.
 
 ## Provider error items
 
-`search` `provider_errors[]` and `research` `provider_errors[]`:
+`search` and `research` `provider_errors[]` items:
 
 ```json
 {
@@ -76,35 +78,39 @@ rate-limit/quota responses, and all-provider failure paths whenever a positive
 }
 ```
 
-`extract` per-URL `errors[]` add `url` and `attempts[]` (the typed
-`provider.ErrorInfo` list for every extractor tried; each attempt may include
-`upstream_code`, `request_id`, `param`, and `docs_url`). If no URL succeeds, the
-body also carries the top-level error envelope fields (`error`, `code`,
-`message`, `status`, `hint`, `retryable`, `retry_after_seconds`,
-`request_id`).
+Items may also include `upstream_code`, `request_id`, `param`, and `docs_url`
+when the provider supplied them.
 
-`extract` results include `json` as a raw JSON value (not a quoted string) when
-a schema/prompt extraction returns structured output.
+`extract` per-URL `errors[]` add `url` and `attempts[]`, the typed
+`provider.ErrorInfo` list for every extractor tried. Each attempt can carry
+`upstream_code`, `request_id`, `param`, and `docs_url`. If no URL succeeds, the
+body also carries top-level envelope fields (`error`, `code`, `message`,
+`status`, `hint`, `retryable`, `retry_after_seconds`, `request_id`, and
+`docs_url`).
+
+`extract` results include `json` as a raw JSON value, not a quoted string, when
+a schema or prompt extraction returns structured output.
 
 Research `scraped_pages[]` failures include `error`, `error_code`,
 `error_hint`, `retryable`, and `retry_after_seconds`.
 
 ## Map endpoint errors
 
-`POST /v1/map` and `GET /v1/map` return `{url, provider, results:[{url,title,description}]}`.
-A missing/invalid URL or unknown provider returns `400 invalid_request`; no
-configured map provider returns `503 no_providers`; nil mapper returns `503
-unavailable`. When every map provider fails the response is `502 provider_error`
-with top-level `attempts[]` carrying the typed attempt list (`provider`, `code`,
-`hint`, `detail`, `retryable`, `retry_after_seconds`, `status_code`,
-`upstream_code`, `request_id`, `param`, `docs_url`), plus top-level `retryable`,
-`retry_after_seconds` (and `Retry-After` header), `hint`, and `request_id`.
-`provider_errors[]` is not emitted for map failures.
+`POST /v1/map` and `GET /v1/map` return
+`{url, provider, results:[{url,title,description}]}`. A missing or invalid URL,
+or an unknown provider, returns `400 invalid_request`. No configured map
+provider returns `503 no_providers`; an unwired mapper returns `503
+unavailable`. When every map provider fails, the response is `502
+provider_error` with top-level `attempts[]` carrying the typed attempt list
+(`provider`, `code`, `hint`, `detail`, `retryable`, `retry_after_seconds`,
+`status_code`, `upstream_code`, `request_id`, `param`, `docs_url`), plus
+top-level `retryable`, `retry_after_seconds` (and the `Retry-After` header),
+`hint`, and `request_id`. `provider_errors[]` is not emitted for map failures.
 
 ## Structured extraction
 
-`POST /v1/extract` accepts `schema` (JSON schema object/raw), `prompt`, and
-`extraction_depth`; `GET /v1/extract` accepts `prompt`, `extraction_depth`, and
+`POST /v1/extract` accepts `schema` (JSON schema object or raw), `prompt`, and
+`extraction_depth`. `GET /v1/extract` accepts `prompt`, `extraction_depth`, and
 `schema` as a URL-encoded raw JSON string. Invalid `schema` JSON returns `400
 invalid_request` before calling extractors. MCP `extract_url` accepts the same
 `schema`, `prompt`, and `extraction_depth` fields.
@@ -113,101 +119,151 @@ invalid_request` before calling extractors. MCP `extract_url` accepts the same
 
 <a id="invalid_request"></a><a id="authentication_failed"></a><a id="permission_denied"></a><a id="quota_exceeded"></a><a id="rate_limited"></a><a id="not_found"></a><a id="timeout"></a><a id="canceled"></a><a id="upstream_unavailable"></a><a id="circuit_open"></a><a id="no_usable_content"></a><a id="no_results"></a><a id="extract_failed"></a><a id="not_configured"></a><a id="unknown"></a>
 
+Each provider error's `docs_url` points to this page with its code as the
+fragment, for example
+`https://github.com/jveko/trellis/blob/main/docs/errors.md#rate_limited`.
+
 | Code | Meaning | Retryable |
 |---|---|---|
-| `invalid_request` | Provider rejected request fields/limits (HTTP 400/422) | no |
-| `authentication_failed` | Missing/invalid/revoked API key (401) | no |
+| `invalid_request` | Provider rejected request fields or limits (HTTP 400/422) | no |
+| `authentication_failed` | Missing, invalid, or revoked API key (401) | no |
 | `permission_denied` | Key scope, plan, or account restriction (403) | no |
-| `quota_exceeded` | Credits/plan/usage quota exhausted (402/432/433/terminal 429) | no |
-| `rate_limited` | Rate/concurrency/capacity limit (429/434) | yes |
-| `not_found` | Provider endpoint/resource missing (404) | no |
-| `timeout` | Request timed out (408/504/context deadline) | yes |
-| `canceled` | Caller canceled request | no |
-| `upstream_unavailable` | Provider 5xx/transient failure | yes |
-| `circuit_open` | Circuit breaker open after failures | yes |
-| `no_usable_content` | Empty, anti-bot, or too-short extraction content / no usable map URLs | no |
+| `quota_exceeded` | Credits, plan, or usage quota exhausted (402/432/433/terminal 429) | no |
+| `rate_limited` | Rate, concurrency, or capacity limit (429/434) | yes |
+| `not_found` | Provider endpoint or resource missing (404) | no |
+| `timeout` | Request timed out (408/504 or context deadline) | yes |
+| `canceled` | Caller canceled the request | no |
+| `upstream_unavailable` | Provider 5xx or transient failure | yes |
+| `circuit_open` | Circuit breaker open after repeated failures | yes |
+| `no_usable_content` | Empty, anti-bot, or too-short extraction content, or no usable map URLs | no |
 | `no_results` | Provider returned zero results (counted as a failure so search fallback continues) | conditional |
 | `extract_failed` | All extractors failed for one URL (see `attempts`) | conditional |
-| `not_configured` | Provider has no API key / disabled | no |
-| `unknown` | Unclassified failure; inspect `detail`/logs | no |
+| `not_configured` | Provider has no API key or is disabled | no |
+| `unknown` | Unclassified failure; inspect `detail` and server logs | no |
 
-## Automatic rate-limit handling
+Terminal quota bodies on HTTP 429 (`quota_limited`, `spend_cap_exceeded`,
+`index_daily_limit`, `daily research index limit`) map to `quota_exceeded` and
+are not retryable.
 
-On HTTP 429 (and Tavily 434), Trellis rotates to ready keys first. If all keys
-are cooling and the caller's timeout has remaining budget, it waits for the
-earliest cooldown and retries up to 3 rounds seamlessly. Cooldowns use
-`Retry-After` or You.com's Unix-epoch `X-RateLimit-Reset`; otherwise providers
-get a 60s fallback cooldown (clamped to 10m). Terminal quota errors (You.com
-`spend_cap_exceeded`, Firecrawl index daily limit, and provider quota statuses)
-and `402` credit exhaustion are not retried. Team-rate-limited providers
-(Firecrawl, Exa, Epochal, Tavily, You.com) cool the whole provider key pool on
-the first 429/exhaustion so concurrent callers stop retrying until the cooldown
-expires.
+## Rate limits, cooldowns, and retries
 
-Only credential/auth failures (`401`, non-terminal `403`, provider
-`AuthFailure`) count as key strikes and apply the exponential key cooldown.
-Provider outages (`5xx` except `503`, `504`, `408`, transport/read errors)
-rotate to another ready key and retry with backoff without penalizing the key.
-The circuit breaker likewise opens only on transport errors and `5xx` except
-`503`; `429`/`402`/`403` responses are neutral and release any half-open probe.
+Bundled adapters treat each API key as a separate account. A 429 or 434
+response, or a key-scoped credit-exhaustion status (402/432/433), cools only
+the selected key and rotates to the next ready key; it does not cool the whole
+provider pool. Provider-wide cooldown is an opt-in adapter setting that
+bundled adapters leave off for ordinary 429 handling. A few terminal responses
+can still request a provider-wide cooldown through the terminal-cooldown hook,
+such as Epochal 403.
+
+Cooldown length for a cooled key is resolved in this order:
+
+1. `Retry-After`, as delta seconds or an HTTP date.
+2. An alternate reset header when the adapter configures one, such as You.com's
+   Unix-epoch `X-RateLimit-Reset`.
+3. A retry hint inside the response envelope or body.
+4. The adapter's default cooldown, which is short and provider-specific.
+5. A generic 60s fallback.
+
+Header and response-hint cooldowns are capped at 10 minutes. When every key in
+a pool is cooling, the client waits for the earliest cooldown only when the
+caller's deadline leaves enough time to wait, retrying up to three
+rate-limit rounds. Otherwise the call returns the rate-limit failure so
+routing can fall back to another provider. Terminal quota errors are not
+retried.
+
+Only credential or auth failures count as key strikes and apply the
+exponential key cooldown (`2^fails` seconds). These include HTTP 401,
+non-terminal 403 responses, and provider-classified auth failures such as Exa
+`403 TEAM_BLOCKED`. After three strikes the key is disabled for
+`TRELLIS_KEY_REENABLE_AFTER` (default 24h). A successful call clears strikes
+and cooldown.
+
+Provider outages rotate to another ready key with exponential backoff and do
+not penalize the key. This applies to HTTP 5xx (including 503), 504, 408, and
+transport or read failures. Extraction adapters stop on 408/504 so the request
+fails over to the next provider immediately.
+
+The circuit breaker opens after 5 consecutive provider faults: transport errors
+and 5xx responses other than 503. HTTP 429, 402, 403, and client errors are
+neutral and release a half-open probe. A 503 still rotates and retries keys
+even though it does not open the breaker. An open breaker denies calls for 10
+seconds and then allows one half-open probe.
 
 ## Admin API errors
 
-`/v1/keys`, `/v1/keys/{id}`, `/v1/tokens`, `/v1/tokens/{id}`, `/v1/stats`, and
-`/v1/errors` always require
-an active `admin` token, even when `TRELLIS_REQUIRE_AUTH=false`: missing or
-invalid tokens return `401 unauthorized` (+ `WWW-Authenticate: Bearer`), and a
-valid `standard` token returns `403 admin_required`. Admin calls share the
-token's RPM/daily limits (`429 rate_limited` / `quota_exceeded` with
-`Retry-After`). POST/PATCH require `Content-Type: application/json`; admin
-mutations are wrapped in cross-origin protection, and every admin response is
-`Cache-Control: no-store`. Admin errors use the standard envelope (`error` =
-`code`, `status`, `request_id`) without `docs_url`/`hint` unless noted.
-`GET /v1/stats` and `GET /v1/errors` back the console's admin-only Stats and
-Request errors views (and the optional offline `trellisctl stats|errors` reads
-the same SQLite data); `since` defaults to `24h`, and `/v1/errors` accepts
-`limit` 1–1000 and `status` as an exact 100–599 code or `4xx`/`5xx`.
+`/v1/keys`, `/v1/keys/{id}`, `/v1/tokens`, `/v1/tokens/{id}`, `/v1/stats`,
+and `/v1/errors` always require an active `admin` token, even when
+`TRELLIS_REQUIRE_AUTH=false`. Missing or invalid tokens return `401
+unauthorized` with `WWW-Authenticate: Bearer`; a valid `standard` token returns
+`403 admin_required`. Admin calls share the token's RPM and daily limits (`429
+rate_limited` or `quota_exceeded` with `Retry-After`). POST and PATCH require
+`Content-Type: application/json`; DELETE carries no body. Admin mutations are
+wrapped in cross-origin protection, and every admin response is
+`Cache-Control: no-store`.
+Admin errors use the standard envelope (`error` = `code`, `status`,
+`request_id`) without `docs_url` or `hint` unless noted.
 
-`GET /v1/me` never enforces rate/daily limits: an anonymous request (even when
-auth is required) returns `200` with `{authenticated:false, role:"",
-can_manage:false, auth_required:...}`; a supplied invalid/inactive token returns
-`401 unauthorized`; a valid token returns its `role` and `can_manage`.
+`GET /v1/stats` and `GET /v1/errors` back the console's Stats and Request
+errors views; the offline `trellisctl stats` and `trellisctl errors` commands
+read the same SQLite data. `since` defaults to `24h`. `/v1/errors` accepts
+`limit` 1-1000 and `status` as an exact 100-599 code or `4xx`/`5xx`.
+
+`GET /v1/me` never enforces rate or daily limits. An anonymous request returns
+`200` with `{authenticated:false, role:"", can_manage:false,
+auth_required:...}`, even when auth is required. A supplied invalid or inactive
+token returns `401 unauthorized`. A valid token returns its `role` and
+`can_manage`.
 
 | Code | HTTP status | Meaning |
 | --- | ---: | --- |
-| `admin_required` | 403 | Token is valid but not an active admin token |
-| `invalid_provider` | 400 | Provider does not accept stored API keys |
-| `invalid_key` | 400 | API key is empty, over 1024 bytes, or contains whitespace/control characters |
-| `invalid_label` | 400 | Key label is over 64 runes or contains control characters |
-| `invalid_name` | 400 | Token name is empty, over 64 runes, or contains control characters |
-| `invalid_role` | 400 | Token role is not `standard` or `admin` |
-| `invalid_limit` | 400 | `rpm_limit`/`daily_limit` is negative or above 1,000,000 |
-| `invalid_request` | 400 | Missing required field (e.g. `active`), or unreadable request body |
-| `invalid_json` | 400 | Request body is not valid JSON |
-| `unsupported_media_type` | 415 | POST/PATCH `Content-Type` is not `application/json` |
-| `duplicate_key` | 409 | The same key already exists for that provider |
-| `env_managed_key` | 409 | Key matches an environment-provided key; remove the env var or disable the key instead of deleting it |
-| `env_managed_token` | 409 | Token is env-managed (`source:"env"`); change or remove `TRELLIS_ADMIN_TOKEN`/`TRELLIS_ADMIN_TOKEN_FILE` and restart instead of disabling/deleting it |
-| `key_not_found` | 404 | No stored key with that ID |
-| `token_not_found` | 404 | No token with that ID |
-| `last_admin_token` | 409 | Disabling/deleting would leave no active admin token |
-| `cannot_modify_current_token` | 409 | Request is authenticated with the token it tried to disable or delete |
-| `payload_too_large` | 413 | Request body exceeds `TRELLIS_MAX_BODY_BYTES` |
-| `not_found` | 404 | Malformed admin resource ID, or admin API unavailable (manager/guard not wired) |
-| `method_not_allowed` | 405 | Unsupported method for the admin route (`Allow` header set) |
-| `internal_error` | 500 | Unhandled server error (logged with `request_id`; response sanitized) |
+| `admin_required` | 403 | Token is valid but not an active admin token. |
+| `invalid_provider` | 400 | Provider does not accept stored API keys. |
+| `invalid_key` | 400 | API key is empty, over 1024 bytes, or contains whitespace/control characters. |
+| `invalid_label` | 400 | Key label is over 64 runes or contains control characters. |
+| `invalid_name` | 400 | Token name is empty, over 64 runes, or contains control characters. |
+| `invalid_role` | 400 | Token role is not `standard` or `admin`. |
+| `invalid_limit` | 400 | `rpm_limit` or `daily_limit` is negative or above 1,000,000. |
+| `invalid_request` | 400 | Missing required field (such as `active`) or unreadable request body. |
+| `invalid_json` | 400 | Request body is not valid JSON. |
+| `unsupported_media_type` | 415 | POST/PATCH `Content-Type` is not `application/json`. |
+| `duplicate_key` | 409 | The same key already exists for that provider. |
+| `env_managed_key` | 409 | Key matches an environment-provided key; remove the environment variable or disable the key instead of deleting it. |
+| `env_managed_token` | 409 | Token is environment-managed (`source:"env"`); change or remove `TRELLIS_ADMIN_TOKEN` or `TRELLIS_ADMIN_TOKEN_FILE` and restart instead of disabling or deleting it. |
+| `key_not_found` | 404 | No stored key with that ID. |
+| `token_not_found` | 404 | No token with that ID. |
+| `last_admin_token` | 409 | Disabling or deleting would leave no active admin token. |
+| `cannot_modify_current_token` | 409 | Request is authenticated with the token it tried to disable or delete. |
+| `payload_too_large` | 413 | Request body exceeds `TRELLIS_MAX_BODY_BYTES`. |
+| `not_found` | 404 | Malformed admin resource ID, or admin API unavailable because the manager or guard is not wired. |
+| `method_not_allowed` | 405 | Unsupported method for the admin route (`Allow` header set). |
+| `internal_error` | 500 | Unhandled server error (logged with `request_id`; response sanitized). |
 
 ## MCP behavior
 
-- Partial results return `isError: false` with typed `provider_errors[]` /
-  `errors[]` / `scraped_pages[]`.
+- Partial results return `isError: false` with typed `provider_errors[]`,
+  `errors[]`, or `scraped_pages[]`.
 - Expected failures return `isError: true` with:
-  - one concise text line: `Error [code]: message [providers: ...] Retry after Ns. Upstream code: ... Param: ... Request ID: ... Docs: ... Hint: ...` (metadata segments appear only when present)
-  - `structuredContent.error`: `{code,message,hint,retryable,retry_after_seconds,provider_errors,attempts,upstream_code,request_id,param,docs_url}`
+  - one concise text line: `Error [code]: message [providers: ...] Retry after
+    Ns. Upstream code: ... Param: ... Request ID: ... Docs: ... Hint: ...`
+    (metadata segments appear only when present)
+  - `structuredContent.error`: `{code,message,hint,retryable,
+    retry_after_seconds,provider_errors,attempts,upstream_code,request_id,
+    param,docs_url}`
 - `extract_url` all-URL failure keeps its `extract.Response` in
-  `structuredContent` (including typed `errors[]` and `attempts[]`).
+  `structuredContent`, including typed `errors[]` and `attempts[]`.
 - `trellis_map` returns `extract.MapResponse` in `structuredContent`; failures
   return the typed error object above with `attempts[]` and provider metadata.
-- Tool descriptions state the error contract so agents can inspect `code`,
-  `hint`, `retryable`, `retry_after_seconds`, `upstream_code`, `request_id`,
-  `param`, and `docs_url` instead of parsing prose.
+- Tool descriptions state the error contract so agents inspect `code`, `hint`,
+  `retryable`, `retry_after_seconds`, `upstream_code`, `request_id`, `param`,
+  and `docs_url` instead of parsing prose.
+
+MCP telemetry maps tool errors to statuses matching the REST mapping for log
+rows: 400 for validation, 429 for rate or quota errors, 502 for
+`provider_error`, 503 for `no_providers`, `synthesis_unavailable`, or
+`unavailable`, 504 for timeout or canceled, 410 for `cursor_expired`, and 500
+for internal or unclassified failures.
+
+See [api.md](api.md) for REST routes and payloads, [mcp.md](mcp.md) for tool
+schemas, [configuration.md](configuration.md) for retry and key-pool settings,
+and [architecture.md](architecture.md) for the request flows behind these
+errors.

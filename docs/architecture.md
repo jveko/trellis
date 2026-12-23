@@ -1,224 +1,453 @@
-# Trellis architecture
+# Architecture
 
-Trellis is one Go binary that owns a single search/extract/research engine and exposes it through a JSON HTTP API, an MCP server, and an embedded browser console. The engine is a Go port of the portable behavior of the sibling TypeScript service `mysearch` (Cloudflare Workers), keeping Trellis's single-process, zero-session design, and extends it with quality-first routing (`max` strategy + `Explain`), token auth/quotas, SQLite telemetry, prompt-injection defenses, paginated research, persisted state snapshots, an offline evaluation harness, and a Vite+ / TanStack console (`web/` embedded via `internal/webui`).
+Trellis is one Go service that aggregates web search, URL extraction, site
+mapping, and research across providers. It exposes one engine through a JSON
+HTTP API, an MCP server, and an embedded web console, and keeps local state in
+SQLite. The binary is self-contained: the console is compiled in, the SQLite
+driver is pure Go, and no Node.js or database server is needed at run time.
+`cmd/trellisctl` and `cmd/trellis-eval` are optional offline tools.
+
+## Overview
+
+`internal/app` is the composition root. `app.New` opens the store, reconciles
+the environment admin token, restores provider health and breaker state,
+imports environment keys, builds key pools and adapters, and wires the
+aggregators, token guard, admin manager, telemetry writer, MCP server, and HTTP
+handler. A background loop then saves provider state and prunes request logs.
 
 ```mermaid
 flowchart LR
-  Agent[Agent / HTTP client] -->|"/v1/search, /v1/extract, /v1/research, /v1/route, /v1/health"| API[httpapi.Server]
-  Agent -->|"POST /mcp or stdio"| MCP[mcp.Server]
-  Browser[Browser console at /] -->|"GET /, /assets/* (public shell)"| UI[webui embedded dist]
-  Browser -->|"/v1/* with optional Bearer token"| AUTH
-  API -->|"UI paths only, before auth"| UI
+  Client[HTTP client or agent] -->|"REST /v1/*, MCP /mcp"| API[httpapi.Server]
+  Stdio[stdio client] -->|"mcp-stdio"| MCP[mcp.Server]
+  Browser[Browser console] -->|"public shell"| UI[internal/webui]
+  Browser -->|"/v1/*, /mcp"| API
+  API --> UI
   API --> AUTH[tokenauth.Guard]
-  API --> S[search.Aggregator]
-  API --> E[extract.Aggregator]
-  API --> R[research.Aggregator]
+  API --> ADMIN[admin.Manager]
   API --> TEL[telemetry.Logger]
-  MCP --> TEL
-  MCP --> S
-  MCP --> E
-  MCP --> R
-  R --> S
-  R --> E
-  R --> CUR[cursor.Signer + page cache]
-  S -->|5-gate routing / strategies / fusion / Explain| P[providers]
-  S -->|"deep / max scrape"| E
-  E -->|"quality gate + fallback + injection scan"| P
-  S --> C[(sharded TTL cache + singleflight)]
-  E --> C
-  S --> H[health.Tracker]
-  S --> CB[provider circuit breakers]
-  E --> CB
-  P --> KP[keypool per provider]
-  KP -->|"seed/load on start, write-through state"| DB[(SQLite v6: api_keys, api_tokens (role+source), provider_state, request_log)]
-  AUTH --> DB
-  TEL -->|"batch insert request_log"| DB
-  H -.->|"periodic FlushState + startup Restore"| DB
-  CB -.->|"periodic FlushState + startup Restore"| DB
+  API -->|"/mcp"| MCP
+  API --> CORE[search, extract, map, and research aggregators]
+  MCP --> CORE
+  CORE --> P[provider adapters with key pools and breakers]
+  CORE --> CUR[cursor signer and page cache]
+  CORE --> C[sharded TTL cache and singleflight]
+  AUTH --> DB[(SQLite)]
+  ADMIN --> DB
+  TEL -->|batched| DB
+  P -.-> DB
 ```
+
+See [api.md](api.md) for HTTP routes, [mcp.md](mcp.md) for tools,
+[configuration.md](configuration.md) for environment variables,
+[errors.md](errors.md) for the error contract, and [deployment.md](deployment.md)
+for container deployment, backups, and upgrades.
 
 ## Request flows
 
-### Web console (`internal/webui` + `web/`)
+### Console shell and HTTP routing
 
-`httpapi.Server.ServeHTTP` routes UI paths (`/`, `/assets/*`, `/favicon.svg`, `/site.webmanifest`, `/robots.txt`) to `webui.Handler` before `tokenauth.Guard` and telemetry, so the static shell and hashed assets are public and uncounted while every API and MCP request keeps normal auth. `internal/webui` embeds the committed Vite+ build (`dist/`) via `go:embed`, serves content types explicitly, marks `/assets/*` immutable for one year, and sends a self-only CSP (`default-src 'self'`; inline styles allowed for dynamic widths; `data:` fonts permitted). The SPA uses TanStack Router with hash history, TanStack Query for health/mutations, and TanStack Form for validated inputs. When `TRELLIS_REQUIRE_AUTH=true`, the first 401 renders the token gate; the token is validated with `GET /v1/health`, stored in `localStorage`, and sent as `Authorization: Bearer`. Admin capability comes from `GET /v1/me` (`role`, `can_manage`, `auth_required`): the console unlocks with an admin token (first-boot guidance is env-first via `TRELLIS_ADMIN_TOKEN`/`TRELLIS_ADMIN_TOKEN_FILE`), manages provider keys and client tokens live (`/v1/keys`, `/v1/tokens`, with a rotation helper for the current non-env token), shows read-only env-managed admin tokens (`source:"env"`), and exposes admin-only **Stats** (`/v1/stats`) and **Request errors** (`/v1/errors`) views. The Connect dialog documents MCP HTTP/stdio and REST usage.
+`httpapi.Server.ServeHTTP` checks the embedded console paths first (`/`,
+`/assets/*`, `/favicon.svg`, `/site.webmanifest`, `/robots.txt`). They bypass
+auth, request-ID assignment, and telemetry so the shell can load and prompt for
+a token. `internal/webui` serves the committed Vite build from
+`internal/webui/dist` with explicit content types, a self-only content security
+policy, and one-year immutable caching for hashed assets.
 
-### Search (`internal/search`)
+Every other request gets an `X-Request-ID`: a valid inbound value
+(`[A-Za-z0-9._-]{1,128}`) is echoed, otherwise generated. It appears in API
+and MCP error envelopes; static console responses do not carry it. Admin paths
+(`/v1/keys*`, `/v1/tokens*`, `/v1/stats`, `/v1/errors`) always call
+`Guard.AuthorizeAdmin`, even with `TRELLIS_REQUIRE_AUTH=false`: invalid tokens
+return `401 unauthorized` with `WWW-Authenticate: Bearer`, and a standard token
+returns `403 admin_required`. POST, PATCH, and DELETE use cross-origin
+protection, responses are `Cache-Control: no-store`, and unwired admin
+dependencies return `404 not_found`.
 
-1. `httpapi`/`mcp` decode a `search.Request` and call `search.Aggregator.Search`.
-2. Validation/defaults: trim query (empty → `ErrEmptyQuery`), mode/intent/strategy/provider default `auto`, `max_results` default 5 clamped 1–20, `include_answer` default true unless `response_format=concise`. Unknown provider → `*UnknownProviderError`; no configured search providers → `ErrNoProviders`. `"maximum"` normalizes to `"max"`. Configured search providers are stably ordered priority-first by default (`epochal,exa,firecrawl,parallel,tavily,you,arxiv`, benchmark-derived; unlisted providers follow in configured order). `TRELLIS_PROVIDER_PRIORITY` overrides that order with a comma list; unknown provider names are rejected and removed provider names are skipped with a warning.
-3. Cache lookup (unless `force_fresh`): key includes all request fields, selected provider names lowercased/sorted/deduped, and resolved answer flag. Misses run through `singleflight` with `DoChan`; the caller waits with a `ctx.Done()` select so cancellation returns promptly while shared work finishes for other waiters. Successful responses are cached as immutable values and cloned on return; partial-failure responses (`provider_errors`) are not cached.
-4. **`strategy=max`** maximizes quality with one priority planner:
-   - Selected providers: explicit plural `providers` subset if given, else every configured search provider except arXiv unless arXiv is explicitly requested or is the sole configured search provider (singular `provider` is validated but ignored for selection); health exclusion does not skip configured providers.
-   - Direct concurrent calls with the full per-provider timeout (no 3.5s soft deadline), requesting content from content-capable legs and answers only from answer-capable legs (registry `SearchCaps`), with per-leg query derivation (Tavily topic, Firecrawl categories/sources, finance/news detection).
-   - Fusion: weight/health-weighted RRF (`CorroborationFusion` wraps `ReciprocalRankFusion`) unbounded, then `FuzzyDedupe`, then truncate to `max_results`; `provider_used = "max(a+b+...)"`; first non-empty answer (when `include_answer` and not concise); citations deduplicated; best-effort scrape of the top 5 result URLs via `extract.Aggregator.ExtractOne` (`MaxChars=50000`, `only_main_content=true`).
-   - A provider returning zero results is a typed `no_results` failure, not a success; partial failures stay in `provider_errors`; all failed → `*AllFailedError`; every leg empty/failed returns a typed no-results/all-failed error.
-5. Otherwise route with the single planner:
-   - **Intent detection** (`routing.go`): mode overrides (news→news, docs/github/pdf→resource, research→exploratory); otherwise regex order news (with negative patterns), comparison, tutorial, resource, status, exploratory; default factual.
-   - **Strategy resolution**: explicit wins; mode research→deep; comparison/exploratory→verify; docs/github/pdf modes or resource/tutorial intent→balanced; else fast.
-   - **Planner order**: (1) explicit provider; (2) content request (`strategy=deep` or `include_content`) prefers healthy Firecrawl, then the first healthy content-capable provider in effective priority order; (3) first healthy configured search provider in effective priority order (`reason="Benchmark priority provider"`); (4) health-aware fallback in priority order, using the highest health score when none is healthy. Configured search providers are sorted in effective priority order (`Options.Priority` or `provider.SearchPriority()`); arXiv is excluded from automatic candidates whenever another search provider is configured. There is no legacy route table or parity hedge path.
-   - Per-leg query derivation computes Tavily topic (`news` for news/status, `finance` for finance keywords, else `general`), Firecrawl categories (`developer` for GitHub mode, `pdf` for PDF mode; docs/tutorial/resource queries stay unfiltered) and sources (`news` or `web`) for every leg, independent of which provider the planner selected. Firecrawl domain filters use official `includeDomains`/`excludeDomains` fields rather than query rewriting.
-6. Dispatch:
-   - **balanced**: top-2 healthy auto-order providers, parallel legs with a 3.5s soft deadline, `include_content` propagated to content-capable legs, weights `base (1.0/0.7) × configured weight × clamped health`; unbounded weighted RRF + fuzzy dedupe + truncation; answer requested from answer-capable legs and the first non-empty answer wins; `provider_used=blended(...)`.
-   - **verify**: up to top-3 healthy auto-order providers, answer suppressed, content requests propagated where capable, unbounded fusion (`corroboration` = unique provider count, `corroborated_by` list), then fuzzy dedupe, then truncation, `provider_used=verify(...)`.
-   - **deep**: balanced blend first, then scrape top 3 result URLs concurrently via `extract.Aggregator.ExtractOne` with a strict quality gate; non-empty content merged back; scrape failures ignored; `provider_used=blended(...)`.
-   - **explicit plural** (`providers`): direct fan-out with 3.5s per-leg soft deadlines, weighted RRF (base 1.0 primary / 0.7 others × configured weight × health; priority-ordered), fuzzy dedupe, truncation; capability gates apply to answer/content; `provider_used=blended(a+b)`.
-   - **single**: route provider followed by the auto-order fallback chain sequentially (arXiv excluded unless explicit or sole; no hedged execution); outer wall budget 60s; per-attempt timeout `TRELLIS_SEARCH_TIMEOUT` (10s). Tracker records each outcome; `route_debug` carries intent, strategy, reason, fallback flag. On automatic single routes with `include_answer` enabled, if the primary returns no answer (e.g. Epochal), the aggregator quality-enriches the response with the first healthy answer-capable provider in priority order (answer + merged citations, bounded by an 8s call timeout); explicit provider/plural selections are not enriched.
-7. Pipeline (`pipeline.go`, `fuzzy.go`): quality-weighted RRF `Σ weight × quality / (60 + rank)` (0-based rank, quality 0.25 when trimmed snippet <20 and content <40; weight = base × `TRELLIS_<NAME>_WEIGHT` × health clamp); collision sums scores, keeps the richer item, accumulates provider attribution; sets fused `score`, `corroboration`, `corroborated_by`; MinHash fuzzy dedupe (64 deterministic hash functions, 3-word shingles, Jaccard ≥0.7, exact + normalized URL stages, keep-first); citation dedupe by normalized URL. Results sorted by score desc then URL ascending. All failures → `*AllFailedError`; partial failures in `provider_errors`.
+`/healthz` and `/live` are public. `/v1/me` identifies an optional token
+without quotas (`authenticated: false` when anonymous; `401` for an invalid
+supplied token). Other API and MCP routes call `Guard.Authorize`. Bodies are
+read into pooled buffers under `TRELLIS_MAX_BODY_BYTES` and decoded with
+`encoding/json/v2`; hot-path responses are hand-encoded into pooled buffers.
+Panics are recovered, logged, and returned as `500 internal_error`. Telemetry
+wraps every non-static request; successful `/mcp` responses are suppressed
+because MCP middleware records `tools/call`, while MCP errors and auth
+rejections are logged.
 
-Provider costs (`TRELLIS_<NAME>_COST`) are never used in routing/fusion; they are attached to route explanations (`cost_per_call`), provider metadata in `Explain`, and telemetry cost estimates.
+### Search engine
 
-### Route explanation (`internal/search/explain.go`)
+`search.Aggregator.Search` validates before any provider call: trimmed query
+(empty returns `ErrEmptyQuery`); `mode`, `intent`, `strategy`, and `provider`
+default to `auto`; `maximum` normalizes to `max`; `max_results` defaults to 5
+and clamps to 1-20; `include_answer` defaults to true unless
+`response_format=concise`, which forces it off. Unknown providers return
+`*UnknownProviderError`, no configured provider returns `ErrNoProviders`, and
+`mode=social` is rejected.
 
-`(*Aggregator).Explain(ctx, req)` validates the request the same way as `Search` (empty query, unknown providers, no configured search providers) and resolves the route without executing any provider or touching the response cache. It returns `RouteExplanation` with resolved `query`, `intent`, `strategy`, `provider` label (`"max"` for maximum quality, `"blended(a+b)"` for explicit plural, a priority-selected provider with `reason="Benchmark priority provider"`, or a provider name), `reason`, `include_content`, optional `blend_providers` / `fallback_chain`, and a `providers` array covering every configured search provider in priority order (when configured): `name`, `search`/`extract` capability booleans, `healthy`, `health_score`, `circuit_state` (e.g. `closed`, `open`), `cost_per_call`, configured `weight`, and `eligible` (search-capable, and for max/explicit subsets restricted to the selected providers). Explicit plural routes report `provider="blended(a+b)"`, `reason="Explicit providers"`, and `blend_providers` set; max routes report `provider="max"`, `reason="Maximum: all providers + corroboration + content scrape"`, `include_content=true`, and `blend_providers` set to the selected providers. Single-provider routes populate `fallback_chain`.
+Providers use `TRELLIS_PROVIDER_PRIORITY` or registry priority (`epochal`,
+`exa`, `firecrawl`, `parallel`, `tavily`, `you`, `arxiv`); unknown entries fail
+validation and stale names are skipped with a warning.
 
-### Extract (`internal/extract`)
+#### Routing and strategies
 
-1. Validate/dedupe URLs (trim, skip blanks, require non-empty, max 20, http/https only, no credentials, strip fragment).
-2. Provider selection: singular `provider` (case-insensitive, unknown → `UnknownProviderError`, known but unconfigured reported clearly) wins; else `providers` filter; else configured order. The chain is the `TRELLIS_EXTRACT_PRIORITY` allowlist first (default `firecrawl`, `parallel`, `you`, `exa`, `epochal`, `tavily`, `jina`; configured extractors omitted from the list are not used and log a startup warning), followed by keyless `native` as a last-resort fallback (it never preempts a configured extractor). Registry capability negotiation hard-gates `schema`/`prompt`/`json` to providers whose `ExtractCaps` support them (Firecrawl for schema/prompt/JSON) and returns a typed 400 capability error when no configured provider qualifies. Soft mismatches (`only_main_content=false`, `extraction_depth`, `force_fresh`) are translated or reported as per-result warnings instead of silently ignored.
-   - **Map** (`extract.Aggregator.Map`) iterates map-capable providers in registry order (`firecrawl`, `tavily`), enforces map capability gates (`include_subdomains`, `force_fresh`), filters discovered URLs to the target host scope (or subdomains when requested), normalizes/dedupes URLs, caps to `max_results`, and treats empty/all-filtered results as soft failures so the next map provider is tried.
-3. Defaults: `max_chars` 8000 clamped 200000, `formats` `["markdown"]`, `only_main_content` true, `force_fresh` false, `max_total_chars` request override else aggregator default (`TRELLIS_EXTRACT_MAX_TOTAL_CHARS`, 100000; clamped to 1,000,000), `concise` false. When `concise` is true and neither explicit `max_chars` nor `max_total_chars` is set, per-result `max_chars` defaults to `DefaultConciseMaxChars` (1200); explicit `max_chars` always wins. The keyless `native` provider ignores `formats` and `only_main_content` and always returns readable plain text.
-4. Per-URL sharded TTL cache + singleflight with `DoChan` caller-context cancellation; `force_fresh` skips cache reads and writes but requests still coalesce through singleflight; failures are not cached.
-5. Providers tried sequentially with per-attempt timeout `TRELLIS_EXTRACT_TIMEOUT` (25s), bounded by a derived per-URL chain budget and checked against caller cancellation between providers. Each returns `provider.ExtractResult` (Title/Description/Language/Content/JSON/Truncated/Warnings); schema requests fail over if JSON is absent, and invalid JSON is discarded with a warning.
-6. Quality gate (`quality.go`): empty → score 0; strong anti-bot prefixes/cloudflare/data-dome/perimeterx/imperva/akamai challenges or multiple anti-bot markers → 0.05; lone weak markers (`javascript is required`, `please enable cookies`, `captcha`) do not reject long substantive content (>300 runes) unless evidence is strong or near the start; GitHub blob shell → 0.1; trimmed content <50 runes → 0.2; else 1.0. Reject when anti-bot, empty, or score <0.3; try the next provider without punishing the key. If the caller set an explicit `max_chars` below 50, content shortened by that cap is accepted after the anti-bot/empty/marker checks instead of failing as "content too short".
-7. Accepted result: title fallback = first content line (up to 100 runes), truncate on rune boundary with `Truncated`, run conservative `AnalyzeInjection` over content and merge labels (`instruction_override`, `system_prompt_probe`, `role_hijack`, `exfiltration`, `tool_abuse`) into `Warnings` (provider warnings first, deduped, no match text echoed), cache. Warnings are part of the cached result, so they survive cache/singleflight. Batch runs up to 8 URLs concurrently preserving order; per-URL failures stay in `errors` (HTTP 502 only when no URL succeeds). After the batch, the aggregate `max_total_chars` budget is applied in result order across rune content and raw `JSON`: JSON is never partially truncated (dropped with a warning + `Truncated` when it does not fit), content is truncated to the remaining budget (marking `Truncated`), and results after budget exhaustion get empty content without spurious markers on empty results.
+Intent comes from mode overrides and query patterns; explicit strategies win.
+Otherwise `research` mode resolves to `deep`, comparison or exploratory intent
+to `verify`, docs/github/pdf modes or resource and tutorial intent to
+`balanced`, and everything else to `fast`.
 
-Native extraction (`internal/provider/native`) adds a prompt-injection/hygiene layer: Unicode format (`Cf`) and control characters (except `\n`, `\t`, `\r`) are stripped from extracted content and titles, while normal Unicode/emoji remain. `Config.AllowedDomains` (`TRELLIS_NATIVE_ALLOWED_DOMAINS`) normalizes lowercase entries: `example.com` allows the domain itself and subdomains; `*.example.com` allows subdomains only. The allowlist is enforced on the initial URL and every redirect hop (including wrapped custom clients), returning `ErrDomainNotAllowed`.
+The planner resolves non-`max` routes: explicit singular `provider` wins;
+content requests prefer healthy Firecrawl then the first healthy
+content-capable provider; otherwise the first healthy provider in priority
+order; if none is healthy, the highest health score. arXiv is excluded from
+automatic routing when another search provider is configured, unless it is the
+sole configured provider or explicitly requested. Per-leg queries derive
+Tavily topic (`news`, `finance`, `general`), Firecrawl categories (`developer`,
+`pdf`), and Firecrawl sources (`news` or `web`).
 
-### Research (`internal/research`)
+| Strategy | Execution |
+| --- | --- |
+| `fast` | Routed provider, then remaining providers sequentially as a fallback chain, under a 60s budget and `TRELLIS_SEARCH_TIMEOUT` per attempt. |
+| `balanced` | Up to two healthy providers in parallel with a 3.5s soft per-leg deadline, fused and deduplicated. |
+| `verify` | Up to three healthy providers with answers suppressed; attaches corroboration counts and provider lists. |
+| `deep` | A `balanced` blend, then best-effort extraction of the top three result URLs. |
+| `max` | All configured search providers (except auto-excluded arXiv) concurrently with full per-provider timeouts, then extraction of the top five result URLs. |
+| Explicit `providers` | Listed providers fan out with the 3.5s soft deadline and weighted fusion. |
 
-1. Validate before I/O: cursor+synthesize → `ErrSynthesizeWithCursor`; blank query → `ErrEmptyQuery`; mode → `*ModeError` wrapping `ErrUnsupportedMode` (allowed `auto|web|news|docs|research|github|pdf`; `mode=social` is rejected); strategy → `*StrategyError` wrapping `ErrInvalidStrategy` (allowed `auto|fast|balanced|verify|deep`; `auto`/`fast`/`deep` clamp to `balanced`, `max`/unknown rejected); synthesize with no configured synthesizer → `ErrSynthesisUnavailable` (`503`) before any search/scrape. Fresh-request defaults `web_max_results=5` (1–20), `scrape_top_n=1` (1–10), `page_size` request override else aggregator default (`TRELLIS_RESEARCH_PAGE_SIZE`, default 5, clamped 1–10), auto mode/intent/strategy. Cursor continuation skips fresh search and does not require a query; a non-empty query must match the cursor's query (`ErrInvalidCursor`).
-2. Outer budget 60s. Progress callbacks (`Request.OnProgress`) fire steps 0..3 of 3 for fresh research and a final completion step for continuations.
-3. Phase 1 web search: strategy clamped (`auto`/`fast`/`deep` map to `balanced`; other explicit values such as `verify` pass through), mode auto→web, `include_answer=true` (provider answer and citations are propagated into `Response.Answer`/`Citations`; cost is not a limiter), domains/dates pass-through. Search runs synchronously under the research budget; typed errors (`*search.AllFailedError`, `search.ErrNoProviders`, `*search.UnknownProviderError`, `context.Canceled`, `context.DeadlineExceeded`) are wrapped with `%w` and preserved for HTTP/MCP mapping. `webResp.ProviderErrors` is copied into `Response.ProviderErrors`.
-4. Phase 2: dedupe web URLs by normalized URL; take first `scrape_top_n`; if remaining budget (deadline − 2s reserve) <5s record `Scrape skipped: research time budget nearly exhausted` and set `Evidence.Partial=true`; else extract concurrently (max 4) via `ExtractOne` with `MaxChars=50000`, `only_main_content=true`, bounded by the remaining budget. Per-page metadata (`provider`, `truncated`, warnings copied not aliased, error/error_code/hint/retryable/retry_after_seconds) is populated; excerpt = first 300 runes on a word boundary + `...`. Timeout/partial scrape paths set `Evidence.Partial=true`.
-5. Citations dedupe web results and provider answer citations by normalized URL (`title,url,snippet`). `providers_consulted` lists search providers; `answer` carries the provider answer when the search returned one.
-6. Synthesis: synthesis is not configured. `synthesize=true` on a fresh request returns `ErrSynthesisUnavailable` (`503 synthesis_unavailable`) before any provider call; continuation requests reject `synthesize=true` with `ErrSynthesizeWithCursor` (`400 invalid_request`).
-7. Pagination: if `len(scrapedPages) > pageSize`, the fresh response keeps page 1 in `scraped_pages` and attaches `Pagination{Page:1, PageSize, HasMore, Total, Cursor}`; all pages fit → `Pagination=nil`. The full response is stored in a page cache (`cache.New[*Response]`, TTL 120s, capacity `CacheCapacity`) under a key containing the canonical request basis hash plus a random per-response nonce, so fresh reruns of the same query keep independent snapshots. Cursor payload (`internal/cursor`) carries `{Query, Page, PageSize, CacheKey, IssuedAt}` signed with HMAC-SHA256 + base64url (120s max age). Continuation requests decode the cursor (bad/tampered/mismatched/unknown snapshot → `ErrInvalidCursor`; expired → `ErrCursorExpired`) and return the next `scraped_pages` slice, original `citations`, `provider_errors`, `evidence` (including `partial`), and `pagination` with `total` and re-minted cursor; the cached snapshot is deep-cloned (including warnings).
-8. Outer timeout after web results returns a partial response with `evidence.summary` and `Evidence.Partial=true`. Response fields: `query`, `web_results`, `scraped_pages`, `citations`, `provider_errors`, `evidence`, `pagination`, and `answer` (provider answer from the web search when available; programmatic fake synthesizers may still override it, but the app never configures one; continuation pages omit the answer).
+Blend weights are 1.0 for the first provider and 0.7 for the rest, times the
+configured weight and health clamp. Answers come only from answer-capable
+providers and the first non-empty wins. On automatic single-provider routes
+with answers enabled, if the routed provider returns none, the aggregator asks
+the first healthy answer-capable provider in priority order (8s timeout) and
+merges citations; explicit selections are not enriched. Zero results is a typed
+`no_results` failure; partial failures stay in `provider_errors`, and all legs
+failing returns `*AllFailedError` (`502 provider_error`). Provider costs
+(`TRELLIS_<NAME>_COST`) never affect routing.
+
+#### Fusion, deduplication, and caching
+
+Fusion uses reciprocal rank fusion with `k=60`: each result contributes
+`weight * quality / (60 + rank)` for 0-based rank. Quality is 0.25 when both
+trimmed snippet is under 20 characters and content is under 40; otherwise 1.0.
+Weight is base weight times configured weight times health clamped to
+`[0.3, 1.0]`. Collisions on normalized URL sum scores, keep the richer item,
+and accumulate provider attribution. Fusion runs before deduplication and
+truncation. MinHash removes near-duplicates with 64 deterministic hashes of
+3-word shingles (Jaccard threshold 0.7), alongside exact and normalized URL
+stages; results sort by score descending then URL ascending and truncate to
+`max_results`. Citations deduplicate by normalized URL.
+
+Responses are cached unless `provider_errors` is non-empty, under the
+normalized request and resolved provider selection. Concurrent identical
+requests share work through `singleflight.DoChan`; a canceled caller returns
+promptly while work continues for other waiters. Callers get deep clones so
+cached values are never mutated. `force_fresh` skips cache reads and writes but
+still coalesces.
+
+`Aggregator.Explain` validates the same fields and resolves the route without
+calling a provider or touching the cache. It returns intent, strategy, provider
+label, reason, content flag, blend or fallback lists, and one entry per
+configured provider in priority order with capabilities, health, circuit state,
+cost, weight, and eligibility. It backs `GET`/`POST /v1/route`.
+
+### Extraction and map
+
+`extract.Aggregator.Extract` validates URLs first: trimmed, blanks skipped,
+http(s) without credentials, at most 20 unique normalized URLs. Invalid
+`schema` JSON fails before any provider call.
+
+Provider selection is an allowlist chain: explicit provider, or `providers`
+filter, else `TRELLIS_EXTRACT_PRIORITY` (default `firecrawl`, `parallel`,
+`you`, `exa`, `epochal`, `tavily`, `jina`) with keyless `native` appended
+last. Omitted configured extractors are unused and log a startup warning; the
+chain runs until one provider returns acceptable content.
+
+Registry capabilities gate `schema`, `prompt`, and JSON output to supporting
+providers (Firecrawl); if none is configured the request fails with `400
+invalid_request`. Softer mismatches (formats, full-page content, `force_fresh`,
+`extraction_depth`) downgrade with warnings.
+
+Defaults are `max_chars` 8000 (max 200000), `formats` `["markdown"]`,
+`only_main_content` true, `force_fresh` false, and aggregate `max_total_chars`
+from the request or `TRELLIS_EXTRACT_MAX_TOTAL_CHARS` (100000, max 1000000).
+`concise` lowers the per-result default to 1200 when no limit is explicit;
+explicit `max_chars` wins. Native returns plain text, ignoring formats and
+main-content flags.
+
+Accepted content passes a quality gate: empty scores 0; strong anti-bot,
+Cloudflare, DataDome, PerimeterX, Imperva, or Akamai shells and multiple
+markers score 0.05; lone weak markers do not reject long substantive content;
+GitHub blob shells score 0.1; under 50 runes scores 0.2. Rejected content
+(anti-bot, empty, score below 0.3) falls through without penalizing the key. If
+the caller set `max_chars` below 50, content shortened by that cap is accepted
+after the anti-bot and empty checks.
+
+Accepted results get a title fallback from the first content line, rune-boundary
+truncation, and a prompt-injection scan over title, description, content, and
+JSON. Labels (`instruction_override`, `system_prompt_probe`, `role_hijack`,
+`exfiltration`, `tool_abuse`) merge into `warnings` in deterministic order
+without echoing matches; warnings are cached with the result.
+
+Per-URL extraction uses a sharded TTL cache and singleflight; `force_fresh`
+skips cache reads and writes while coalescing, and failures are not cached.
+Batches run up to 8 URLs concurrently in order. Per-URL failures go in
+`errors`; the response is `502 provider_error` only when no URL succeeds. After
+the batch, `max_total_chars` applies in result order across content and JSON;
+JSON is never partially truncated and is dropped with a warning and `truncated`
+marker when it does not fit.
+
+Map discovery is independent of the extract allowlist. Map providers
+(`firecrawl`, `tavily`) run in registry order with capability gates for
+`include_subdomains` and `force_fresh`; URLs are normalized, deduplicated,
+filtered to target host scope, and capped by `max_results` (default 25). Empty
+or fully filtered results are soft failures so the next provider is tried. All
+map providers failing returns `502 provider_error` with `attempts`.
+
+The native extractor resolves DNS, rejects loopback, private, link-local,
+multicast, unspecified, CGNAT, and reserved ranges, then dials the validated IP
+directly so rebinding cannot redirect it. Proxies are off, redirects cap at 5
+and are http(s)-only, URL credentials are rejected, bodies cap at 4 MiB, and
+empty or unsupported content types are rejected.
+`TRELLIS_ALLOW_PRIVATE_IPS=true` opts into private targets for development.
+`TRELLIS_NATIVE_ALLOWED_DOMAINS` restricts hosts (`example.com` allows the
+domain and subdomains; `*.example.com` allows subdomains only) on the initial
+URL and every redirect. Extracted content and titles strip Unicode format and
+control characters (except newline, tab, carriage return); Unicode and emoji
+remain.
+
+### Research
+
+`research.Aggregator.Research` validates before I/O: cursor with
+`synthesize=true` returns `ErrSynthesizeWithCursor`; a blank fresh query returns
+`ErrEmptyQuery`; unsupported modes return `*ModeError`; unsupported strategies
+return `*StrategyError`; and fresh `synthesize=true` without a synthesizer
+returns `ErrSynthesisUnavailable`. Fresh defaults are 5 web results (1-20), 1
+scraped page (1-10), and page size from the request or
+`TRELLIS_RESEARCH_PAGE_SIZE` (default 5, clamped 1-10).
+
+Fresh research runs under a 60s budget and reports progress steps 0-3. Phase
+one searches with `auto`, `fast`, and `deep` clamped to `balanced`, `verify`
+passed through, `mode=auto` mapped to `web`, and `include_answer=true`. The
+provider answer and citations become the research answer and citations; typed
+search errors are preserved and partial failures copy to `provider_errors`.
+
+Phase two deduplicates web URLs, takes the first `scrape_top_n`, and checks the
+remaining budget after a 2s reserve. Under 5s left, it skips scraping, sets
+`evidence.partial=true`, and records `Scrape skipped: research time budget
+nearly exhausted` per target. Otherwise it extracts pages concurrently (at most
+4) through `ExtractOne` with `max_chars=50000` and `only_main_content=true`
+under the remaining budget. Pages carry provider, truncation, warnings, excerpt,
+and typed errors; timeouts or partial scrapes set `evidence.partial=true`. Web
+and provider-answer citations deduplicate by normalized URL.
+
+When scraped pages exceed one page, the full response goes in a process-local
+page cache (120s TTL) under a canonical request key plus a random nonce. Page
+one carries an HMAC-SHA256 signed base64url cursor (query, next page, page
+size, cache key, issue time; 120s maximum age). Continuations decode it without
+search, extraction, or synthesis; tampered cursors return `ErrInvalidCursor`
+(`400 invalid_cursor`), expired cursors or evicted snapshots return
+`ErrCursorExpired` (`410 cursor_expired`), and continuations omit the answer.
+The secret is `TRELLIS_CURSOR_SECRET` or per-process random.
+
+Synthesis is not configured: fresh `synthesize=true` returns `503
+synthesis_unavailable`; continuation with `synthesize=true` returns `400
+invalid_request`.
 
 ### Health and resilience
 
-- **`internal/health.Tracker`**: rolling window of 100 outcomes (halved when full), min 5 samples for scoring, `score = 0.5·successRate + 0.3·latencyScore + 0.2·availability` with latency 1.0 at ≤500ms and 0.0 at ≥5000ms (linear between); unknown/cold → 1.0. Routing skips providers scoring below 0.3; blend weights clamp scores to [0.3, 1.0]. `Snapshot()`/`Restore()` serialize per-provider entries (`Successes`, `Failures`, `TotalLatencyMS`, `LastUpdated`) for persistence.
-- **`internal/health.CircuitBreaker`**: per-provider; 5 consecutive provider faults open (transport errors or 5xx except 503; 429/402/403 and other client responses are neutral); open denies until 10s elapsed, then allows a single half-open probe; success closes/resets, failure reopens (re-stamping `OpenedAt`); other responses release the probe without counting; `RetryAfterSeconds`; `State` = closed/open/half-open. Open calls return `503 circuit open; retry after Ns`. `Snapshot()`/`Restore()` persist `{State, ConsecutiveFailures, OpenedAt}`; restoring `half-open` reopens the circuit. Each provider `Config` accepts an injected `*health.CircuitBreaker` so `app.New` shares the restored breaker with the provider instance.
-- **State flusher**: `app.New` restores tracker entries and breaker snapshots from `provider_state` before constructing providers, then runs a goroutine every `TRELLIS_STATE_FLUSH_INTERVAL` calling `App.FlushState()` (health snapshot + breaker snapshots marshaled to JSON and upserted via `SaveProviderStates`). `App.Close()` stops the flusher, flushes state, flushes telemetry, and closes SQLite. The flusher also prunes `request_log` hourly by retention/max rows; a prune runs at startup.
-- **`internal/keypool`**: stable-slot pool guarded by an RWMutex for membership/rotation (`AcquireLease`, `Available`, `RetryAfter`, and state reads take `RLock`; state transitions and `Sync`/`ResetState` take `Lock`), with per-slot atomic failure/cooldown state, version-gated state transitions, and callbacks invoked outside the lock. `Exhaust` cools 60s or Retry-After without adding strikes; `Fail` is called only for credential/auth faults (401, non-terminal 403, provider `AuthFailure`), cools 2^fails seconds and disables for `TRELLIS_KEY_REENABLE_AFTER` after 3 strikes; 429/434 rate limits and 402/432/433 credit exhaustion cool only the selected key and rotate (Exa `403 TEAM_BLOCKED` is a key auth fault); 5xx/504/408/transport/read failures rotate keys and back off without striking them; `Success` resets failures/cooldown only when the key's state version is unchanged since `AcquireLease`, so a late in-flight success cannot clear a newer cooldown or strike; `Available` powers health statuses. `NewWithOptions` restores persisted failure/cooldown state and invokes `OnChange` on state transitions for SQLite write-through. `provider.DoWithKeysOpts` integrates breaker and pool; search caps 3 attempts, extract caps 2 and stops on 408/504 (`StopOnTimeout`) so the extract aggregator fails over to the next provider. On 429 (and Tavily 434) it cools the key using `Retry-After` or You.com's Unix-epoch `X-RateLimit-Reset`, falling back to the shared 60s default (clamped to 10m); after all keys are cooling it waits for the earliest cooldown and retries up to 3 rounds while the caller's context has remaining budget. Terminal quota 429s (`spend_cap_exceeded`, Firecrawl index daily limit) return non-retryable errors immediately; 402/432/433 credit exhaustion cools only the selected key and rotates to the next key without a team cooldown so multi-key pools keep serving. Upstream error bodies are truncated and the active key is redacted if echoed.
+Each keyed provider has a key pool, and bundled adapters treat each key as a
+separate account. A 429 or 434, or key-scoped credit exhaustion (402/432/433),
+cools only the selected key and rotates to the next ready key. Cooldown comes
+from `Retry-After`, an alternate reset header (such as You.com's
+`X-RateLimit-Reset`), a response-body retry hint, a short adapter default, or a
+generic 60s fallback; header and hint delays cap at 10 minutes. Terminal quota
+errors are not retried. Only auth failures (401, non-terminal 403, provider
+auth failures such as Exa `403 TEAM_BLOCKED`) record a strike: the key cools
+for `2^fails` seconds, and a third strike disables it for
+`TRELLIS_KEY_REENABLE_AFTER` (default 24h). Success clears strikes and cooldown.
+Provider-wide cooldown is opt-in and off for ordinary 429 handling; a few
+terminal responses request one through the terminal-cooldown hook, such as
+Epochal 403.
 
-### Storage (SQLite)
+Provider outages rotate and back off without striking keys: 5xx (including
+503), 504, 408, and transport or read failures rotate to another key with
+exponential backoff and jitter. Extraction adapters stop on 408/504 and fail
+over immediately. Calls try up to the adapter attempt cap (default 3 for
+search, 2 for extraction, bounded by pool size). If every key is cooling on a
+rate limit, the caller waits for
+the earliest cooldown only when its deadline leaves time, retrying up to three
+rate-limit rounds. Per-provider token buckets and concurrency semaphores pace
+calls, scaling with pool size up to 8x pacing and 64 concurrent calls.
 
-`internal/store` persists keys, client tokens, provider snapshots, and request telemetry using pure-Go `modernc.org/sqlite` (compatible with the static `CGO_ENABLED=0` build). The database path is `TRELLIS_DB_PATH` (default `trellis.db`); `:memory:` is supported for ephemeral runs.
+Each provider has a circuit breaker. It opens after 5 consecutive provider
+faults (transport errors and 5xx except 503); 429, 402, 403, and client errors
+are neutral. An open breaker denies calls for 10s, then admits one half-open
+probe; success closes it, failure reopens it. Denied calls return a retryable
+`503 circuit open; retry after Ns` error so other providers can serve.
 
-- **Open**: creates parent directories, opens one connection (`MaxOpenConns(1)`), sets `busy_timeout=5000`, `foreign_keys=ON`, `synchronous=NORMAL`, `journal_mode=WAL`, runs embedded migrations (`schema_migrations`), and chmods database/WAL/SHM files to `0600` on filesystem paths. A database whose schema version is newer than the binary is rejected. Schema versions: v1 creates `api_keys`; v2 creates `api_tokens`, `provider_state`, `request_log` plus indexes `idx_request_log_ts`, `idx_request_log_tool`, `idx_request_log_provider_used`; v3 adds error-observability columns (`error_code`, `rate_limited`, `retry_after_seconds`, `provider_errors`) to `request_log`; v4 adds `provider_error_details`; v5 adds `role` (default `standard`) to `api_tokens`; v6 adds `source` to `api_tokens` (values `env`/`managed`, default `managed`) (older databases upgrade in place).
-- **`api_keys`**: provider API keys and rotation state; env keys seed with insert-only semantics preserving rows/state/active flag; active rows load into key pools with persisted failure/cooldown state. Key transitions write through only when state changes; normal healthy calls perform no DB write. Keys whose value comes from env configuration are reported as `source:"env"` by the admin API and cannot be deleted there (`409 env_managed_key`) — disable them or remove the env var. Admin API/console mutations reconcile live key pools immediately; the separate offline `trellisctl keys list|add|enable|disable|remove` writes SQLite directly and applies on next server start (stop the server first; single-writer).
-- **`api_tokens`**: client API tokens (`tok-` + 32 random bytes base64url; token value unique, name required but may repeat), active, `role` (`standard` or `admin`; default `standard`), `source` (`env` or `managed`; default `managed`), `rpm_limit`/`daily_limit` (0 = server default), created/updated/last_used timestamps. `CreateToken` defaults to `standard`/`managed`; `CreateTokenWithRole` validates the role; `TokenByValue` supports auth; disabling or deleting the last active admin token returns `ErrLastAdminToken`; env-sourced tokens cannot be disabled/deleted (`ErrEnvManagedToken`, `409 env_managed_token`); `TouchToken` updates last-used. The request auth path calls `TouchToken` at most once per token per minute per process (sampled in memory, best-effort, errors ignored so auth never fails on it). Management is live via the console/admin API (`/v1/tokens`; `list` masks token values and shows `role` and `source`; mutations invalidate the auth cache immediately) or offline via `trellisctl tokens list|add [--admin]|enable|disable|remove` (writes apply on next server start; newly added tokens work on first presentation; disable/remove refuse the last active admin).
-- **`provider_state`**: primary key `provider`, `health_json`, `breaker_json`, `updated_at`. `SaveProviderStates` upserts; `LoadProviderStates` returns all rows for startup restore.
-- **`request_log`**: append-only events written in batches by `telemetry.Logger`; columns `id`, `ts` (Unix ms timestamp), `request_id`, `token_id`, `method`, `path`, `tool`, `provider_used`, `status`, `latency_ms`, `bytes_out`, `cost_usd`, `error` (sanitized human-readable message), `error_code`, `rate_limited`, `retry_after_seconds`, `provider_errors`, plus v4 `provider_error_details` (compact summary like `tavily=rate_limited(status=429,retry_after=27s); firecrawl=timeout`). Partial-success responses (search/extract/research provider issues) store the count and details without marking the request failed. `PruneRequestLogs(retention, maxRows)` deletes older-than-retention rows (when retention > 0) then oldest rows beyond maxRows (when maxRows > 0). `RequestStats(since)` returns `[]RequestStat` for dimensions `all` (name `*`), `path`, `tool` (empty tool excluded), and `provider` (`provider_used`, empty→`none`) with requests, errors (`status >= 400` or non-empty `error`), average and P95 latency, total cost, total bytes, plus breakdown totals (`error_codes`, `rate_limited_requests`, `provider_errors`); `GET /v1/stats` (console Stats view; admin-only) serves `{since, stats[], breakdown{error_codes, rate_limited_requests, provider_errors}}`, and offline `trellisctl stats` renders the same data. `RequestLogs(filter)` returns newest-first failed/degraded rows for `GET /v1/errors` (console Request errors view; admin-only, `{since, limit, entries[]}`) and offline `trellisctl errors`, filtered by `since`, `limit` (1–1000), `status` (exact 100–599 or `4xx`/`5xx`), `code`, `path`, `tool`, and `provider`.
-- **`internal/telemetry.Logger`**: buffered channel (1024 events), worker batches up to 128 events, flushes every 250ms or on `Close`; `EstimateCost(providerUsed, costs)` parses single provider names and composite labels (`blended(a+b)`, `verify(a+b+c)`, `max(a+b)`, plus `+` groups), dedupes names, and sums configured per-call costs; `native`, `error`, `timeout`, and operator words are ignored. Enqueue after Close is a no-op; overflow drops with rate-limited warnings.
-- **`internal/tokenauth.Guard`**: `NewGuard(st, requireAuth, defaultRPM, defaultDaily)`. When `requireAuth` is false `Authorize` always allows with token ID 0. When true it extracts the token from `Authorization: Bearer`, `X-API-Key`, or `X-MCP-Token`, looks it up with a 60s in-memory cache (5s negative cache), rejects unknown/inactive tokens with 401 `unauthorized`, then atomically checks and increments fixed-minute RPM and UTC-day daily counters under one mutex (defaults when per-token limits are 0; rejected requests do not increment); overages return 429 `rate_limited` / `quota_exceeded` with `RetryAfter` (ceil seconds, min 1). `AuthorizeAdmin` always requires an active admin token (even when `requireAuth` is false), returning 403 `admin_required` for standard tokens and applying the same limits; `Identify` resolves a token without enforcing limits for `/v1/me`. Allowed requests sample `TouchToken` at most once per token per minute. `InvalidateTokens` clears cached lookups so admin API token changes apply on the next request; offline `trellisctl` activation/removal changes become visible after the next server start (or cache expiry of up to 60s), while newly added tokens are usable on first presentation. `WithTokenID`/`TokenIDFromContext` propagate identity to handlers and telemetry.
-- **State not persisted**: response caches, research page cache, key-pool round-robin position, token lookup cache, and token rate-limit windows are process-local soft state. Health/breaker snapshots persist across restarts.
+`health.Tracker` keeps a rolling window of 100 outcomes and scores providers as
+`0.5 * successRate + 0.3 * latencyScore + 0.2 * availability`. Latency scores
+1.0 at or below 500ms and 0.0 at or above 5000ms; fewer than 5 samples scores
+1.0. Routing skips providers below 0.3 and blend weights clamp to `[0.3, 1.0]`.
+Snapshots also hold last-error text, code, and time, rate-limit and quota
+timestamps, last status, total requests, and error and rate-limit counts;
+health endpoints and `trellis_health` expose them. Health entries and breaker
+snapshots persist as JSON in `provider_state`. `app.New` restores them before
+building providers, which share the restored breakers; the flusher saves
+snapshots every `TRELLIS_STATE_FLUSH_INTERVAL` (default 10s), `App.Close`
+flushes again, and the loop prunes `request_log`. A breaker restored half-open
+reopens so a fresh probe is needed.
 
-### Token roles, env admin bootstrap, and admin API
+### Storage
 
-- **Roles**: `api_tokens.role` is `standard` (API/MCP use) or `admin` (API/MCP plus management endpoints). `CreateToken` defaults to `standard`; `CreateTokenWithRole` validates the role. Admin tokens remain subject to their RPM/daily limits on admin calls. At least one active admin token must exist: disabling/deleting the last active admin fails with `ErrLastAdminToken` (`409 last_admin_token`), and the admin API also forbids modifying the token used for the request (`409 cannot_modify_current_token`).
-- **Env admin bootstrap**: `TRELLIS_ADMIN_TOKEN` or `TRELLIS_ADMIN_TOKEN_FILE` (mutually exclusive; file read at startup and whitespace-trimmed) supplies an admin token in `tok-` + base64.RawURLEncoding of exactly 32 bytes (47 chars). It is declarative: on every boot the token is ensured as an active admin with `source:"env"`. Changing it disables the previous env-managed admin; unsetting it disables env-managed admins only when another active admin remains (never removes the last admin). Env-managed tokens cannot be disabled/deleted via the admin API/console (`409 env_managed_token`); change/remove the env var and restart. Tokens created via the console/API have `source:"managed"`. The raw env value is visible in container inspect, so operators prefer `_FILE` with a mounted secret.
-- **Admin auth**: `/v1/keys`, `/v1/keys/{id}`, `/v1/tokens`, `/v1/tokens/{id}`, `/v1/stats`, and `/v1/errors` always call `Guard.AuthorizeAdmin`, even when `TRELLIS_REQUIRE_AUTH=false` (missing/invalid → `401 unauthorized` + `WWW-Authenticate: Bearer`, standard token → `403 admin_required`; fail-closed `404` when the admin manager or guard is not wired). Admin mutations (POST/PATCH/DELETE) pass through `http.CrossOriginProtection`; all admin responses are `Cache-Control: no-store`.
-- **Endpoints**:
-  - `GET /v1/keys` lists masked keys with `source` (`managed`/`env`), availability, failure/cooldown state, and key-capable providers with env var names; `POST /v1/keys` adds a key; `PATCH /v1/keys/{id}` (`{"active":bool}`) enables/disables; `DELETE /v1/keys/{id}` removes. Keys whose value matches configured env keys are `source:"env"` and cannot be deleted (`409 env_managed_key`) — disable them or remove the env var. Managed mutations reconcile live provider pools immediately, so search/extract/map observe added/enabled/removed keys without restart.
-  - `GET /v1/tokens` lists secret-free token metadata (`role`, `source`, active, effective limits, `last_used_at`, `is_current`) plus server default limits; `POST /v1/tokens` creates a token (`role` defaults `standard`, limits 0–1,000,000, source `managed`) and returns the plaintext value once; `PATCH /v1/tokens/{id}` toggles active; `DELETE /v1/tokens/{id}` removes. Mutations invalidate the auth token cache so changes apply on the next request; disabling/deleting the current request's token, the last active admin, or an env-managed token is rejected (`409 cannot_modify_current_token` / `last_admin_token` / `env_managed_token`).
-  - `GET /v1/stats?since=24h` returns `{since, stats[], breakdown{error_codes, rate_limited_requests, provider_errors}}`; `GET /v1/errors?since=24h&limit=20&status=&code=&path=&tool=&provider=` returns `{since, limit, entries[]}` with `status` exact 100–599 or `4xx`/`5xx` and `limit` 1–1000. Both are admin-only and back the console's Stats and Request errors views.
-  - `GET /v1/me` returns `{authenticated, role, can_manage, auth_required}` for the optional presented token without enforcing quotas (`Identify`): anonymous → `authenticated:false` even when auth is required; an invalid/inactive supplied token → `401 unauthorized`. Responses are `Cache-Control: no-store`.
-- **Admin API vs offline `trellisctl` mutations**: console/admin API mutations apply live — key pools are reconciled and the auth token cache is invalidated on the running server. The separate offline `trellisctl` binary (not shipped in the server image; built by mise/GoReleaser) writes SQLite directly: it is single-writer, so stop the server first (especially against `/data`), and its changes apply on the next server start. Newly added tokens are usable on first presentation after that start; enable/disable/remove of an existing token is observed after restart or once a running server's 60s cache entry expires (up to 60s). `trellisctl tokens list` masks values and shows `role`/`source`; its disable/remove commands refuse the last active admin and env-managed tokens.
-- **Sampled `last_used_at`**: allowed token authentications (including admin auth) update `last_used_at` at most once per token per minute per process, throttled in memory and written best-effort via `TouchToken`; write errors are ignored and auth never fails because of them. Other authenticated requests perform no DB writes (token reads happen only on cache miss/refresh).
+`internal/store` uses pure-Go `modernc.org/sqlite` at `TRELLIS_DB_PATH`
+(default `trellis.db`; memory paths work ephemerally). `Open` creates parent
+directories, opens one connection, sets `busy_timeout=5000`, `foreign_keys=ON`,
+`synchronous=NORMAL`, and WAL mode, applies forward-only migrations, and
+restricts database, WAL, and SHM files to `0600`. Newer schemas are rejected.
+
+Schema version 6 has four tables:
+
+| Table | Contents |
+| --- | --- |
+| `api_keys` | Provider keys: label, active flag, failure count, cooldown state. |
+| `api_tokens` | Tokens: name, active, role (`standard`/`admin`), source (`env`/`managed`), limits, timestamps. |
+| `provider_state` | Per-provider JSON health and breaker snapshots. |
+| `request_log` | Append-only telemetry: status, latency, bytes, cost, provider use, error and code, rate-limit and retry fields, provider-error details. |
+
+Environment keys import insert-only, preserving rows and rotation state. Key
+state writes through only on change, so healthy calls do not write to SQLite.
+`telemetry.Logger` buffers events and writes batches of up to 128 every 250ms or
+on close; overflow drops with rate-limited warnings. Cost estimation parses
+single and composite provider labels and sums per-call costs.
+
+Response caches, the research page cache, key rotation position, token lookup
+cache, and token rate-limit windows are process-local. Health and breaker
+snapshots survive restarts.
+
+### Authentication and admin
+
+Tokens use a `tok-` prefix followed by 43 characters of unpadded base64url
+(47 characters total). Roles are `standard` (API and MCP) and `admin` (plus
+admin endpoints). Tokens are read from `Authorization: Bearer`, `X-API-Key`, or
+`X-MCP-Token`. Lookups cache for 60s with a 5s negative cache. Fixed-minute RPM
+and UTC-day daily counters are checked and incremented atomically; rejected
+requests do not increment them. Defaults are `TRELLIS_TOKEN_RPM` (60) and
+`TRELLIS_TOKEN_DAILY_LIMIT` (0, unlimited), overridable per token. Allowed
+authentications update `last_used_at` at most once per token per minute per
+process, best effort. Other authenticated requests perform no database writes.
+
+The bootstrap admin token comes from `TRELLIS_ADMIN_TOKEN` or
+`TRELLIS_ADMIN_TOKEN_FILE` (mutually exclusive; the file is trimmed). It is
+declarative each boot: the value is ensured as an active admin with `source:
+"env"`. Changing it disables the previous environment-managed admin, and
+unsetting it disables environment-managed admins only when another active admin
+remains. Environment-managed tokens cannot be disabled or deleted through the
+API or console (`409 env_managed_token`); change the environment and restart.
+Created tokens have `source: "managed"`; the admin API and console show
+`source` as `env` or `managed`. The server refuses to disable or delete the last
+active admin (`409 last_admin_token`) or modify the request's own token
+(`409 cannot_modify_current_token`).
+
+Admin mutations apply live: key changes reconcile running pools and token
+changes invalidate the auth cache. Keys matching an environment key show
+`source: "env"` and cannot be deleted (`409 env_managed_key`); disable them or
+remove the variable. Admin calls remain subject to the calling token's limits.
+
+The offline `trellisctl` writes SQLite directly and is not in the server image;
+stop the server first because SQLite has one writer. Newly added tokens work on
+first presentation without a restart because a cache miss reads the store;
+enabling, disabling, or removing an existing token applies after a restart or
+once the server's 60s cache entry expires. `trellisctl tokens list` shows ID,
+state, name, role, limits, `last_used_at`, and a masked token; it does not show
+`source`. It also refuses to disable or remove the last active admin or an
+environment-managed token.
 
 ### MCP and HTTP surfaces
 
-- `internal/mcp` registers five typed SDK tools (`search`, `extract_url`, `trellis_map`, `research`, `trellis_health`) with custom input schemas generated from the input structs then tightened with enums (`mode` without `social`, `intent`, `strategy`, `provider` derived from the provider registry, `time_range`, `search_depth`, `response_format`, extract `provider`, map `provider`/`providers`), preserving typed unmarshalling and SDK validation:
-  - `search` → `search.Aggregator.Search` (`strategy` includes `max`; no `sources` or X handle inputs).
-  - `extract_url` → `extract.Aggregator.Extract` (`max_total_chars`, `concise`, structured extraction).
-  - `trellis_map` → extract map discovery (`provider`/`providers` restricted to map-capable providers).
-  - `research` → `research.Aggregator.Research` (`cursor`, `page_size`; no social inputs and no MCP `synthesize` input because synthesis is unavailable; progress notifications via `req.Session.NotifyProgress` when the client supplies a progress token and the transport provides a session, e.g. stdio; stateless JSON HTTP has no progress stream).
-  - `trellis_health` → status snapshot.
-  Each returns Markdown `Content` and typed `structuredContent`. Markdown wraps external content blocks (search results, extract results, research web-source titles/URLs, citations, and research scraped pages with metadata/content/warnings/errors) in `<untrusted_web_content>...</untrusted_web_content>` under a preamble warning and escapes delimiter tags embedded in external metadata/content/answers/errors so the boundary cannot be forged; provider answers/notes render outside the delimiters under the same notice. Research page one renders all scraped pages allowed by page size, per-page provider/truncated/warnings, provider errors, partial evidence, and `N of Total` summaries; continuation pages render their slice metadata and pagination hints; 15k-rune Markdown truncation closes any open untrusted wrapper. Tool descriptions include when-to-use/when-to-use-another-tool guidance. Annotations: all read-only/destructive=false; search/extract/map/research open-world=true, health open-world=false; search/map/research idempotent=false (live/temporal), extract/health idempotent=true. Errors are wrapped with actionable hints and returned as `isError` results.
-  - Telemetry middleware (`server.AddReceivingMiddleware`) times `tools/call`, derives status (200 success / mapped HTTP-parity status for structured `IsError` codes: 400 validation, 429 rate/quota, 502 provider_error, 503 no_providers/synthesis_unavailable/unavailable, 504 timeout/canceled, 410 cursor_expired, 500 internal; 500 transport errors), best-effort `ProviderUsed` from structured fields, extracts error message/code and provider failure details (including partial-success `provider_errors`, per-URL `errors`, and failed `scraped_pages`), computes cost, and enqueues `telemetry.Event{Method:"MCP", Path:"/mcp", Tool, RequestID, TokenID,...}`. It emits one structured `slog` record for failed tools (`MCP tool failed`) and partial-success tools (`MCP tool completed with provider errors`) with request ID, tool, status, latency, error code/message, provider attribution, and provider failure details. `panicRecoveryMiddleware` logs `panic in MCP handler` with a stack trace and request ID before returning `internal_error`; failed research progress notifications log at debug.
-  - HTTP `/mcp` uses `NewStreamableHTTPHandler` with `Stateless: true`, `JSONResponse: true`, `PropagateRequestCancellation: true`, `MaxRequestBodyBytes`; `mcp-stdio` runs the same server over `StdioTransport`.
-- `internal/httpapi` routes `/healthz`, `/live`, `/v1/health`, `/v1/providers`, `/v1/route`, `/v1/search`, `/v1/extract`, `/v1/map`, `/v1/research` (GET + POST, `/v1/route` GET + POST), `/v1/me` (GET), `/v1/keys`, `/v1/keys/{id}`, `/v1/tokens`, `/v1/tokens/{id}`, `/v1/stats` (GET), `/v1/errors` (GET), and `/mcp`.
-  - **Request ID**: valid inbound `X-Request-ID` (`[A-Za-z0-9._-]{1,128}`) echoed, else `reqid.New()` (hex 128-bit); set as response header and stored in context.
-  - **Auth**: `/healthz` and `/live` always public; `/v1/me` handles its own optional-token identification (never enforces quotas or requires auth); admin paths always call `Guard.AuthorizeAdmin` regardless of `TRELLIS_REQUIRE_AUTH` (401 `unauthorized` / 403 `admin_required`; fail-closed 404 if admin wiring is absent), with admin mutations wrapped in cross-origin protection; all other paths call `tokenauth.Guard.Authorize` when configured, mapping failures to 401/429 with `WWW-Authenticate: Bearer` / `Retry-After`, logging a rejection telemetry event, or propagating `TokenID` into context.
-  - **Telemetry**: a capture `ResponseWriter` records status/bytes; handlers populate `ProviderUsed` in the context event (`search.Response.ProviderUsed`, extract unique result providers, research providers consulted, route explanation provider) and error metadata (`writeAPIError` records the sanitized message, stable error code, provider error count, and compact provider failure details; partial search/extract/research provider failures are recorded without marking the request failed); after the handler, latency/bytes/cost are computed and the event is enqueued. `/mcp` 2xx telemetry events are suppressed (MCP middleware records `tools/call` events; other successful 2xx MCP methods are not logged); `/mcp` errors and auth rejections are logged. Each failed or degraded HTTP request emits one structured `slog` record (`request failed` / `request completed with provider errors` / `panic serving request`) with request ID, method, path, status, latency, token ID, error code/message, provider attribution, provider failure details, and panic stack when applicable. Panic recovery still yields 500 and telemetry.
-  - Request bodies are read into pooled buffers with a hard size cap and decoded via `encoding/json/v2` (string-or-array fields use `provider.StringList`). Responses are hand-encoded into pooled buffers using `jsontext.AppendQuote`/`strconv.Append*` with explicit `Content-Length` and a single write, covering search, extract (`warnings`, `json`), research (`scraped_pages` provider/truncated/warnings, `provider_errors`, `evidence.partial`, `pagination.total`, `answer` only if populated), route explanation, health/providers, and errors. Query parsers cover the same fields for GET requests, including `max_total_chars`/`concise`, `cursor`/`page_size`/`synthesize` (HTTP keeps synthesize for 503 preflight; MCP schema omits it). Error mapping covers typed research validation (`ErrEmptyQuery`, `ErrUnsupportedMode`, `ErrInvalidStrategy`, `ErrSynthesizeWithCursor` → 400), `invalid_cursor` 400, `cursor_expired` 410, `synthesis_unavailable` 503, `AllFailedError` 502 before timeout substring checks, `context.Canceled` 504 `canceled`, and `context.DeadlineExceeded` 504 `timeout`. Tests assert semantic parity with `encoding/json/v2`.
+`internal/mcp` registers five typed tools: `search`, `extract_url`,
+`trellis_map`, `research`, and `trellis_health`. Input schemas are generated
+from the input structs and tightened with registry-derived enums (`mode` without
+`social`, `intent`, `strategy`, provider lists, `time_range`, `search_depth`,
+`response_format`), preserving typed unmarshalling and SDK validation. Tools
+return Markdown text and typed structured content.
+
+External material (search results, extracted content, map results, research
+sources and pages) is wrapped in `<untrusted_web_content>` delimiters under a
+never-follow-instructions preamble, with delimiter tags escaped inside metadata,
+content, answers, and errors. Research progress notifications use the SDK
+session when a progress token is supplied (stdio); stateless HTTP has no stream.
+Errors return `isError: true` with one concise text line and a structured object
+carrying code, hint, retryability, retry delay, and provider metadata. Telemetry
+logs one event per `tools/call` with REST-matching statuses and partial details.
+
+HTTP `/mcp` serves Streamable HTTP in stateless JSON-response mode with
+cancellation propagation and the body-size cap; `trellis mcp-stdio` runs the
+same server over stdio. See [mcp.md](mcp.md) and [api.md](api.md).
 
 ## Package responsibilities
 
 | Package | Responsibility |
 | --- | --- |
-| `cmd/trellis` | Server binary: default no-arg serve + `healthcheck`, `mcp-stdio`, `version`, `help` (runtime only; no admin commands), HTTP server timeouts, graceful shutdown |
-| `cmd/trellisctl` | Offline admin SQLite CLI (not in the server image): `keys`, `tokens`, `stats`, `errors`, `providers`, `version`, `help`; single-writer, changes apply on next server start |
-| `cmd/trellis-eval` | Offline provider bake-off CLI (JSONL cases → observations + report) |
-| `internal/app` | SQLite store open, env admin bootstrap, key pools, provider breakers, state restore/flush loop, token guard, admin manager, telemetry, aggregators, MCP + HTTP wiring |
-| `internal/admin` | Key/token management service: validation, secret-free DTOs, live key-pool reconciliation, auth cache invalidation, audit logging |
-| `internal/config` | Env parsing, defaults, validation for provider keys/base URLs/weights/costs/priority, admin token/token file, auth, limits, extract caps, storage/telemetry, cursor, research page size |
-| `internal/httpapi` | Router, request IDs, auth gate, admin API (`/v1/keys`, `/v1/tokens`, `/v1/stats`, `/v1/errors`, `/v1/me`), console shell/asset serving, telemetry capture, pooled body reads/GET parsing, error mapping, zero-alloc encoders |
-| `internal/mcp` | MCP server, enum input schemas, markdown formatters (untrusted framing/warnings/pagination), progress, actionable errors, telemetry middleware |
-| `internal/search` | Request model, priority planner/routing, strategies incl. `max`, sequential fallback, weighted fusion/dedupe/truncation, cancellation-aware cache, `Explain` |
-| `internal/extract` | URL validation, provider chain, quality gate, injection scanner, aggregate caps, concise mode, cache/singleflight, batch workers |
-| `internal/research` | Web search + scrape orchestration, budgets, citations, evidence, pagination cache/cursors, progress |
-| `internal/cursor` | HMAC-SHA256 signed base64url JSON cursor encode/decode with max age |
-| `internal/health` | Rolling health tracker, circuit breaker, snapshot/restore |
-| `internal/provider` | Contracts (`SearchQuery`, `SearchOutput`, `ExtractQuery`, `ExtractResult` incl. Warnings, `SearchResult`, `StatusProvider`, `HealthStatus`, `StringList`), `DoWithKeysOpts`, error classification, shared transport, URL/text helpers |
-| `internal/provider/*` | Epochal (`/v1/search`, `/v1/fetch`, `x-api-key`), Exa (`/search`, `/contents`, `/answer`), Firecrawl (`/v2/search`, `/v2/scrape`, `/v2/map`; official domain/category/format contracts), Parallel (`/v1/search` + `/v1/extract`, `x-api-key`), Tavily (`/search`, `/extract`, `/map`, Bearer), You.com (`/v1/search` + `/v1/extract`, `X-API-Key`), arXiv (keyless Atom search), Jina (Reader extraction, keyed or keyless), native (SSRF-safe fetch, HTML text extraction, domain allowlist, invisible stripping) |
-| `internal/keypool` | Key rotation, cooldowns, failure strikes, availability, state-change callback |
-| `internal/store` | SQLite v6 persistence (`api_keys`, `api_tokens` with role+source, `provider_state`, `request_log`), migrations, stats/breakdown/prune/error-log queries |
-| `internal/tokenauth` | Token extraction/lookup cache, role-aware admin authorization, sampled last-used writes, per-token RPM/daily quota guard |
-| `internal/telemetry` | Async batched request-log writer and informational cost estimation |
-| `internal/reqid` | Request ID generation and context propagation |
-| `internal/eval` | Evaluation data model, metric helpers, provider ranking, report computation, Markdown rendering |
-| `internal/cache` | 64-shard generic TTL cache |
+| `cmd/trellis` | Server: serve, `mcp-stdio`, `healthcheck`, `version`, `help`, HTTP timeouts, graceful shutdown. |
+| `cmd/trellisctl`, `cmd/trellis-eval` | Offline SQLite admin CLI and offline evaluation harness. |
+| `internal/app` | Composition root: store, bootstrap, pools, breakers, state loop, guard, admin, telemetry, aggregators, MCP and HTTP wiring. |
+| `internal/admin` | Key and token management, secret-free views, live pool reconciliation, auth cache invalidation, audit logging. |
+| `internal/config` | Environment parsing, defaults, and validation for providers, priority, auth, limits, extraction, storage, telemetry, cursor, research. |
+| `internal/httpapi`, `internal/webui` | Router, request IDs, auth gates, admin API, console shell and static handler, telemetry capture, parsing, error mapping, JSON encoding. |
+| `internal/mcp` | MCP server, enum schemas, Markdown formatting with untrusted framing, progress, typed errors, telemetry middleware. |
+| `internal/search` | Request model, planner, strategies, fusion, fuzzy dedupe, cache, route explanation. |
+| `internal/extract` | URL validation, provider chain, quality gate, injection analysis, aggregate caps, cache, batch workers, map. |
+| `internal/research` | Search and scrape orchestration, budgets, citations, evidence, pagination cache and cursors, progress. |
+| `internal/health` | Rolling health tracker, circuit breaker, snapshot and restore. |
+| `internal/provider` | Provider contracts, registry, key-pool HTTP machinery, error classification, retry and pacing, helpers. |
+| `internal/provider/*` | Provider adapters, including keyless arXiv and Jina, and the built-in native extractor. |
+| `internal/keypool` | Key rotation, per-key cooldowns, strikes, availability, state-change callbacks. |
+| `internal/store` | SQLite schema, migrations, keys, tokens, provider state, request-log queries and pruning. |
+| `internal/tokenauth` | Token extraction and lookup cache, role-aware admin authorization, quota guard, sampled last-used writes. |
+| `internal/telemetry` | Asynchronous batched request-log writer and informational cost estimation. |
+| `internal/cursor`, `reqid`, `cache`, `eval` | Signed cursor codec, request-ID generation and context propagation, sharded generic TTL cache, evaluation model and metrics. |
 
 ## Failure and security model
 
+The table summarizes main behaviors; the full contract is in
+[errors.md](errors.md).
+
 | Condition | Behavior |
 | --- | --- |
-| Invalid JSON / params / unknown provider / empty query / invalid cursor | `400` (`invalid_cursor` for bad cursor); MCP: tool error with hint |
-| Missing/invalid/disabled token (auth required) | `401 unauthorized` + `WWW-Authenticate: Bearer`; MCP HTTP same |
-| Token RPM / daily quota exceeded | `429 rate_limited` / `quota_exceeded` + `Retry-After` |
-| Admin API missing/invalid token or standard token | `401 unauthorized` + `WWW-Authenticate: Bearer`; `403 admin_required` (enforced even when `TRELLIS_REQUIRE_AUTH=false`) |
-| Admin API protection errors | `409 last_admin_token` / `cannot_modify_current_token` / `env_managed_key` / `env_managed_token`; `404 key_not_found` / `token_not_found`; `415 unsupported_media_type` |
-| Expired research cursor/cache | `410 cursor_expired`; MCP: tool error with hint |
-| Body exceeds `TRELLIS_MAX_BODY_BYTES` | `413` |
-| No search providers configured | `503 no_providers` with env hint |
-| Research synthesis requested (`synthesize=true`) | `503 synthesis_unavailable` (synthesis not configured); MCP: tool error with hint |
-| Some providers fail / partial extract URLs fail | `200` with results + `provider_errors` / `errors` |
-| All extract URLs fail | HTTP `502` with the same `{results:[],errors:[...]}` body; MCP `extract_url` returns an `isError` result listing the errors |
-| All providers fail | `502 provider_error`, not cached |
-| Research all legs failed | `502 provider_error` with `provider_errors` (MCP tool error) |
-| Research `mode=social` / invalid strategy / cursor+synthesize | `400 invalid_request` before any provider call |
-| Provider call returns zero results | treated as a typed `no_results` failure and fallback continues |
-| Outer timeout / caller canceled | `504 timeout` / `504 canceled` (MCP tool error) |
-| Circuit open | provider error `503 circuit open; retry after Ns`; route falls back to other providers |
-| Panic in handler | recovered, logged, `500 internal_error` |
+| Invalid JSON, params, unknown provider, empty query, invalid schema | `400 invalid_request` or `400 invalid_json`; MCP tool error with hint. |
+| Invalid or expired research cursor; unsupported research mode or strategy | `400 invalid_cursor`, `400 invalid_request`, or `410 cursor_expired`; validation happens before provider calls. |
+| Missing, invalid, or disabled token when auth is required; token quota exceeded | `401 unauthorized` with `WWW-Authenticate: Bearer`; `429 rate_limited` or `429 quota_exceeded` with `Retry-After`. |
+| Admin route without an active admin token | `401 unauthorized` when missing/invalid; `403 admin_required` for a standard token. |
+| Admin protection errors | `409 last_admin_token`, `cannot_modify_current_token`, `env_managed_key`, or `env_managed_token`; `404 key_not_found` or `token_not_found`; `415 unsupported_media_type`; `413 payload_too_large`. |
+| Body exceeds `TRELLIS_MAX_BODY_BYTES` | `413 payload_too_large`. |
+| No search, extraction, or map providers configured | `503 no_providers` with a configuration hint. |
+| Fresh research with `synthesize=true` | `503 synthesis_unavailable`; cursor plus `synthesize` is `400 invalid_request`. |
+| Some providers or extract URLs fail | `200` with results plus `provider_errors` or `errors`. |
+| Every provider or extract URL fails | `502 provider_error`, not cached; extract returns `results: []` and `errors` (MCP error result), map carries `attempts`, search and research carry `provider_errors`. Zero results is a typed `no_results` failure so fallback continues. |
+| Outer timeout or caller cancellation | `504 timeout` or `504 canceled`. |
+| Circuit open | Retryable `503 circuit open; retry after Ns`; routing falls back. |
+| Panic in an HTTP or MCP handler | Recovered and logged; HTTP `500 internal_error`, MCP internal error result. |
+| Native extractor target | Public addresses only by default: loopback, private, link-local, multicast, unspecified, CGNAT, and reserved ranges blocked after DNS; validated IP dialed directly; proxies off; 5 redirects; 4 MiB cap; optional allowlist enforced per hop. |
+| Prompt injection in external content | Native strips invisible format/control characters; extraction scans and labels in `warnings` without echoing matches; MCP wraps external blocks in escaped `<untrusted_web_content>` delimiters under a warning. |
+| Secrets | Provider keys live in key pools, headers, and `api_keys` (plaintext, `0600` file, personal threat model); client tokens appear in full only at creation and are masked elsewhere; logs and error bodies never include keys and redact the active key; prefer `TRELLIS_ADMIN_TOKEN_FILE` over inline environment values visible to container inspect. |
 
-Native extraction's built-in safe client blocks loopback, private, link-local (including 169.254.169.254), multicast, unspecified, and CGNAT `100.64.0.0/10` addresses after DNS resolution; dials the validated IP directly (no rebinding); proxies disabled for this transport; redirects capped at 5 and limited to http/https; URLs with credentials rejected; body capped at 4 MiB; empty/unsupported content types rejected. When callers inject a custom `Config.Client`, that client's transport/proxy protections apply instead (and an allowlist-wrapped custom client defaults to a 10-redirect cap unless it supplies its own `CheckRedirect`). `TRELLIS_ALLOW_PRIVATE_IPS=true` opts into private targets for local development/tests (built-in client). `TRELLIS_NATIVE_ALLOWED_DOMAINS` optionally restricts native fetches/redirects to an explicit domain allowlist (`example.com` includes subdomains; `*.example.com` excludes the apex).
+## Adding a provider
 
-Prompt-injection posture: native extraction strips Unicode format/control characters; extracted text is scanned for injection phrasing and labeled in `warnings` without echoing matches; MCP markdown wraps external result/page blocks in `<untrusted_web_content>` tags with a never-follow-instructions preamble and escapes delimiter tags embedded in external metadata/content/answers/errors.
-
-Secrets: provider keys live in key pools, request headers, and SQLite (`api_keys.key`, plaintext with personal-use threat model, DB file mode `0600`); client tokens live in `api_tokens.token` and are shown in full only once at creation (listings mask). The bootstrap admin token comes from `TRELLIS_ADMIN_TOKEN` or a whitespace-trimmed `TRELLIS_ADMIN_TOKEN_FILE`; prefer the file/mounted-secret form because environment values are visible via container inspect. Error bodies are truncated and redact the active key; health endpoints, admin API responses (`/v1/keys`, `/v1/tokens` mask or omit raw values), the console, and offline `trellisctl` listings expose only counts/statuses/masked secrets; logs never print keys or tokens.
-
-## Known deviations from mysearch
-
-- MCP HTTP is stateless with JSON responses (no sessions, SSE, or server-initiated progress over HTTP); stdio supports progress notifications through the SDK session when a client sends a progress token.
-- Storage is local SQLite (`internal/store`: keys, tokens, provider snapshots, request_log) managed via the console and admin-token-authorized JSON API, with an optional offline `trellisctl` binary, instead of Cloudflare D1 + KeyPoolDO; there is no separate admin dashboard UI, PBKDF2/admin password auth, Analytics Engine, or cron credit sync. An env-managed admin token bootstraps admin access. Health scores and circuit breakers are now persisted via `provider_state` snapshots (restored at startup and refreshed every `TRELLIS_STATE_FLUSH_INTERVAL`), unlike mysearch's per-isolate state.
-- Request logs/usage stats are derived from SQLite `request_log` (`GET /v1/stats`, `GET /v1/errors`, console Stats/Request errors views, and offline `trellisctl stats|errors`) rather than D1/DO admin endpoints.
-- No CONNECT outbound proxy node registry; Go's standard transport can use `HTTP_PROXY`/`HTTPS_PROXY` if needed.
-- Search cursor pagination is omitted (the search cursor path is effectively unreachable in mysearch); research has signed scraped-page pagination (120s page cache).
-- Research synthesis and the NEWAPI/xAI synthesis providers were removed in the lineup slim-down; `synthesize=true` returns `503 synthesis_unavailable`.
-- Extraction orders configured hosted extractors first (Firecrawl/Parallel/You.com/Exa/Epochal/Tavily/Jina) and keeps Trellis's keyless SSRF-safe `native` provider as last-resort fallback; mysearch starts at Firecrawl and has no native fallback.
-- Search results keep `results` as the array key (with snake_case fields) rather than mysearch's camelCase `items`; tool names follow mysearch (`search`, `extract_url`, `research`, `trellis_health` instead of `mysearch_health`).
-
-
-## Gap-closure extensions (2026-12)
-
-- **Provider lineup**: the final registry is `epochal`, `exa`, `firecrawl`, `parallel`, `tavily`, `you`, `arxiv` (keyless, opt-in), `jina` (keyed or opt-in keyless extraction), and `native` (built-in extraction). Firecrawl `/v2/extract` is retired upstream (410); synchronous `/v2/scrape` JSON-schema extraction and `/v2/map` URL discovery are supported instead, and async crawl/agent endpoints are intentionally omitted. Native extraction cannot execute JavaScript. Removed providers (`apify`, `brave`, `brightdata`, `kagi`, `linkup`, `newapi`, `nimble`, `perplexity`, `pubmed`, `searxng`, `semantic_scholar`, `serper`, `serpapi`, `xai`) have no adapters; their env vars are ignored and priority entries are skipped with a startup warning.
-- **Extract priority and schema/map**: `TRELLIS_EXTRACT_PRIORITY` is an allowlist controlling the hosted extractor chain, with keyless `native` always appended last as a last-resort fallback (default `firecrawl,parallel,you,exa,epochal,tavily,jina`; unlisted hosted extractors are not used with a startup warning). Registry `ExtractCaps` hard-gates `schema`/`prompt`/`json` to capable providers (Firecrawl) with a 400 capability error when none is configured; Firecrawl returns raw `json` (also exposed as `results[].json`) with a cache key that includes schema/prompt/depth. `max_total_chars` bounds both content and JSON without ever invalidating JSON. `extract.Aggregator.Map` iterates map providers in registry order (`firecrawl`, `tavily`), filters to target host scope, and is exposed as `GET/POST /v1/map` and MCP `trellis_map`.
-- **Single priority planner and capability gates**: all strategies (`auto`, `fast`, `balanced`, `verify`, `deep`, `max`, explicit plural, `Explain`) use `Options.Priority` or `provider.SearchPriority()`; the legacy route table and hedged execution were removed. arXiv is excluded from automatic fallback/blends/max unless explicitly requested or sole. Answers are requested only from `SearchCaps.Answer` providers and the first non-empty answer wins; `include_content` is propagated to capable legs across blends. Fusion always runs unbounded fuse → fuzzy dedupe → truncate. Zero-result provider calls are typed `no_results` failures; partial-failure responses are not cached; cache lookup is cancellation-aware via `singleflight.DoChan`.
-- **Provider resilience**: `provider.DoWithKeysOpts` adds per-pool token-bucket pacing plus per-name concurrency semaphores (with `AcquireSlot` for keyless providers); pacing and concurrency scale with the pool's key count (capped at 8× and 64 concurrent) because provider limits are per key, not per egress IP. Only terminal cooldowns explicitly returned by providers (such as Epochal's 403 geo block) are provider-wide; 429/434 rate limits and 402/432/433 credit exhaustion cool only the selected key and rotate to the next key. `TeamCooldown` remains an opt-in DoOptions flag for pools whose keys genuinely share one team/account limit, and bundled adapters leave it off. Exa `403 TEAM_BLOCKED` is handled as a key auth failure. Exponential backoff with positive jitter applies to 5xx/504/transport/read retries without striking keys; only credential/auth faults strike keys. `jina-keyless` uses burst 1 at 20 RPM. Health readiness (`healthy`) is false when any provider has an open circuit or quota exhaustion. Pacing state is scoped per key pool so provider instances and parallel tests are isolated.
-- **Typed errors and observability**: `ErrorInfo` and `HTTPError` carry `upstream_code`, `request_id`, `param`, and `docs_url`; ClassifyError uses typed sentinel errors (`ErrNoKeys`, `ErrRateLimited`, `ErrQuotaExhausted`, `ErrCircuitOpen`, `ErrUpstreamUnavailable`) before body-string fallbacks. HTTP error envelopes include request_id/param/docs_url/upstream_code and set `Retry-After` from positive retry delays; MCP tool errors expose the same fields. `trellis_health` statuses carry last-error/rate-limit/quota details from `health.Tracker.RecordProviderError`. Store schema v6 adds `api_tokens.source` (v5 `role`, v4 `provider_error_details`, v3 error fields); `error` stores a sanitized human-readable message. Failed/degraded requests and MCP tool calls emit structured failure logs with request IDs and panic stacks; provider retry/key-rotation/cooldown/circuit events and search/extract/map fallback attempt failures log at debug/warn. Failed/degraded requests are surfaced via structured logs, console Stats/Request errors views (`/v1/stats`, `/v1/errors`), and offline `trellisctl stats|errors` (error-code, rate-limit, and provider-error breakdowns plus recent rows with messages and provider details). Corrupt persisted health/breaker snapshots are skipped with a warning, and application/server close failures are logged and surfaced.
-- **Eval coverage**: committed `benchmarks/cases.jsonl`, offline `-observations` replay, `-extract-cases` extraction evaluation, optional `-judge-model` OpenAI-compatible judge, and per-policy 95% NDCG confidence intervals; see `docs/evaluation.md`.
+1. Add an adapter package under `internal/provider/<name>` exposing `Name()` and
+   supported interfaces (`Search`, `Extract`, `Map`). Use `provider.NewHTTPClient()`
+   and `provider.DoWithKeysOpts` with `DoOptions` for the breaker, key quota,
+   terminal rate limits, and cooldown defaults; keyed providers get a
+   `*keypool.Pool`, keyless ones use `provider.AcquireSlot`.
+2. Implement `provider.StatusProvider` (`Capabilities`, `AvailableKeys`,
+   `CircuitState`) for health, route explanation, and MCP enums.
+3. Add a registry entry in `internal/provider/registry.go` with env prefix,
+   capabilities, and default ranks; registry metadata drives validation, MCP
+   enums, health, and priority.
+4. Add config handling in `internal/config` for key, base URL, weight, and cost
+   variables, plus a flag if it is opt-in or keyless.
+5. Wire it in `internal/app.New`: prepare its key pool, pass the shared client
+   and `breakerFor(name)`, add its status entry, and append it to extractors
+   when it extracts. Map providers come from `provider.MapProviders()`.
+6. Extend routing only for provider-specific search behavior such as query
+   derivation or answer/content support; blends and `max` pick up configured
+   search providers automatically, and HTTP encoders and MCP tools need no
+   changes when the adapter uses the shared provider types.
