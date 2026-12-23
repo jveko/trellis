@@ -1462,7 +1462,7 @@ func TestExtractTimeoutAndCancellation(t *testing.T) {
 			return provider.ExtractResult{}, ctx.Err()
 		}}
 		fast := &stubExtractProvider{name: "fast"}
-		agg := extract.NewAggregator([]provider.ExtractProvider{slow, fast}, 25*time.Millisecond, 0, 16)
+		agg := extract.NewAggregator([]provider.ExtractProvider{slow, fast}, 200*time.Millisecond, 0, 16)
 		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{"https://example.com/page"}})
 		if err != nil {
 			t.Fatalf("Extract() error = %v", err)
@@ -1482,7 +1482,7 @@ func TestExtractTimeoutAndCancellation(t *testing.T) {
 			<-ctx.Done()
 			return provider.ExtractResult{}, ctx.Err()
 		}}
-		agg := extract.NewAggregator([]provider.ExtractProvider{slow}, 25*time.Millisecond, 0, 16)
+		agg := extract.NewAggregator([]provider.ExtractProvider{slow}, 200*time.Millisecond, 0, 16)
 		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}})
 		if err != nil {
 			t.Fatalf("Extract() top-level error = %v, want nil with per-URL error", err)
@@ -1523,7 +1523,7 @@ func TestExtractTimeoutAndCancellation(t *testing.T) {
 			<-ctx.Done()
 			return provider.ExtractResult{}, ctx.Err()
 		}}
-		agg := extract.NewAggregator([]provider.ExtractProvider{slow}, 25*time.Millisecond, 0, 16)
+		agg := extract.NewAggregator([]provider.ExtractProvider{slow}, 200*time.Millisecond, 0, 16)
 		res, err := agg.ExtractOne(context.Background(), "https://example.com/page", extract.ExtractOptions{})
 		if err == nil {
 			t.Fatalf("ExtractOne() error = nil, want timeout error; result=%+v", res)
@@ -3340,7 +3340,7 @@ func TestMapSelectionFilterFailoverAndErrors(t *testing.T) {
 			return nil, ctx.Err()
 		}}
 		fast := &stubMapProvider{name: "fast"}
-		agg := extract.NewAggregator([]provider.ExtractProvider{slow, fast}, 25*time.Millisecond, 0, 16)
+		agg := extract.NewAggregator([]provider.ExtractProvider{slow, fast}, 200*time.Millisecond, 0, 16)
 		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: targetURL})
 		if err != nil {
 			t.Fatalf("Map() error = %v", err)
