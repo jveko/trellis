@@ -236,7 +236,7 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.MaxBodyBytes, err = parseInt64(getenv, "TRELLIS_MAX_BODY_BYTES", 1<<20); err != nil {
 		return Config{}, err
 	}
-	if cfg.TokenRPMLimit, err = parseInt(getenv, "TRELLIS_TOKEN_RPM", 60, 1); err != nil {
+	if cfg.TokenRPMLimit, err = parseInt(getenv, "TRELLIS_TOKEN_RPM", 60, 0); err != nil {
 		return Config{}, err
 	}
 	if cfg.TokenDailyLimit, err = parseInt(getenv, "TRELLIS_TOKEN_DAILY_LIMIT", 0, 0); err != nil {

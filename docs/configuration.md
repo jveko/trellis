@@ -52,7 +52,7 @@ it. The server itself does not use it.
 | `TRELLIS_ADMIN_TOKEN` | unset | Admin token value; mutually exclusive with the file form |
 | `TRELLIS_ADMIN_TOKEN_FILE` | unset | Path to a file containing the admin token |
 | `TRELLIS_REQUIRE_AUTH` | `false` | Require a valid token on `/v1/*` and `/mcp` |
-| `TRELLIS_TOKEN_RPM` | `60` | Default per-token requests per minute; minimum 1 |
+| `TRELLIS_TOKEN_RPM` | `60` | Default per-token requests per minute; `0` disables the default RPM limit |
 | `TRELLIS_TOKEN_DAILY_LIMIT` | `0` | Default per-token daily limit; `0` means unlimited |
 
 See [Authentication and tokens](#authentication-and-tokens) for exact behavior.
@@ -320,9 +320,9 @@ The environment token is declarative and reconciled on every boot:
 ### Roles, quotas, and protections
 
 Tokens have role `standard` or `admin`. Limits are per token: `rpm_limit` and `daily_limit`. A
-limit of `0` falls back to `TRELLIS_TOKEN_RPM` or `TRELLIS_TOKEN_DAILY_LIMIT`; a daily limit of `0`
-is unlimited. RPM windows reset each UTC minute and daily windows reset at UTC midnight. Exceeding
-them returns `429` with `rate_limited` or `quota_exceeded`.
+limit of `0` falls back to `TRELLIS_TOKEN_RPM` or `TRELLIS_TOKEN_DAILY_LIMIT`; a server default of
+`0` disables that limit (unlimited). RPM windows reset each UTC minute and daily windows reset at
+UTC midnight. Exceeding them returns `429` with `rate_limited` or `quota_exceeded`.
 
 - **Source:** the admin API and console report tokens and keys as `env` or `managed`. Env-sourced
   admin tokens cannot be disabled or deleted through the admin API (`409 env_managed_token`);

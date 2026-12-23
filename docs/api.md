@@ -629,7 +629,8 @@ field of the `201` response; store it immediately.
 `name` is required, at most 64 runes, and contains no control characters.
 `role` defaults to `standard`; `admin` grants access to admin routes.
 `rpm_limit` and `daily_limit` accept 0–1,000,000, where 0 falls back to the
-server defaults `TRELLIS_TOKEN_RPM` and `TRELLIS_TOKEN_DAILY_LIMIT`. Tokens
+server defaults `TRELLIS_TOKEN_RPM` and `TRELLIS_TOKEN_DAILY_LIMIT` (a server
+default of `0` disables that limit). Tokens
 created through the API use `source: "managed"`; the declarative bootstrap
 admin token has `source: "env"` and cannot be disabled or deleted
 (`409 env_managed_token`). The last active admin token cannot be disabled or

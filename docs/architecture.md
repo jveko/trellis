@@ -330,8 +330,9 @@ Tokens use a `tok-` prefix followed by 43 characters of unpadded base64url
 admin endpoints). Tokens are read from `Authorization: Bearer`, `X-API-Key`, or
 `X-MCP-Token`. Lookups cache for 60s with a 5s negative cache. Fixed-minute RPM
 and UTC-day daily counters are checked and incremented atomically; rejected
-requests do not increment them. Defaults are `TRELLIS_TOKEN_RPM` (60) and
-`TRELLIS_TOKEN_DAILY_LIMIT` (0, unlimited), overridable per token. Allowed
+requests do not increment them. Defaults are `TRELLIS_TOKEN_RPM` (60; 0 disables
+the default RPM limit) and `TRELLIS_TOKEN_DAILY_LIMIT` (0, unlimited), overridable per token.
+Allowed
 authentications update `last_used_at` at most once per token per minute per
 process, best effort. Other authenticated requests perform no database writes.
 

@@ -572,7 +572,6 @@ func TestInvalidEnvValuesNameEnvVar(t *testing.T) {
 		{"TRELLIS_CACHE_CAPACITY", "-5"},
 		{"TRELLIS_MAX_BODY_BYTES", "0"},
 		{"TRELLIS_MAX_BODY_BYTES", "-1"},
-		{"TRELLIS_TOKEN_RPM", "0"},
 		{"TRELLIS_TOKEN_RPM", "-1"},
 		{"TRELLIS_TOKEN_DAILY_LIMIT", "-1"},
 		{"TRELLIS_EXTRACT_MAX_TOTAL_CHARS", "999"},
@@ -594,6 +593,17 @@ func TestInvalidEnvValuesNameEnvVar(t *testing.T) {
 				t.Fatalf("error = %q, want to name %s", err, tc.env)
 			}
 		})
+	}
+}
+
+func TestTokenRPMZeroDisablesDefaultLimit(t *testing.T) {
+	t.Parallel()
+	cfg, err := config.Load(fakeEnv(map[string]string{"TRELLIS_TOKEN_RPM": "0"}))
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil for TRELLIS_TOKEN_RPM=0", err)
+	}
+	if cfg.TokenRPMLimit != 0 {
+		t.Fatalf("TokenRPMLimit = %d, want 0", cfg.TokenRPMLimit)
 	}
 }
 
