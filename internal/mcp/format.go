@@ -89,6 +89,19 @@ func formatSearchMarkdown(resp *search.Response, responseFormat string) string {
 		}
 		writeUntrustedWebContent(&b, block.String())
 	}
+	if len(resp.Citations) > 0 {
+		fmt.Fprintf(&b, "\n**Citations:** %d\n", len(resp.Citations))
+		var block strings.Builder
+		for i := 0; i < len(resp.Citations) && i < 20; i++ {
+			c := &resp.Citations[i]
+			title := c.Title
+			if title == "" {
+				title = c.URL
+			}
+			fmt.Fprintf(&block, "%d. [%s](%s)\n", i+1, escapeUntrustedDelimiters(title), escapeUntrustedDelimiters(c.URL))
+		}
+		writeUntrustedWebContent(&b, block.String())
+	}
 	if len(resp.ProviderErrors) > 0 {
 		b.WriteString("\n**Provider errors:**\n")
 		for _, pe := range resp.ProviderErrors {
@@ -218,7 +231,7 @@ func formatResearchPageOne(b *strings.Builder, resp *research.Response) {
 	b.WriteString(untrustedWebNotice)
 	b.WriteString("\n")
 	if resp.Answer != "" {
-		fmt.Fprintf(b, "**Synthesis:** %s\n", escapeUntrustedDelimiters(resp.Answer))
+		fmt.Fprintf(b, "**Answer:** %s\n", escapeUntrustedDelimiters(resp.Answer))
 	}
 	fmt.Fprintf(b, "**Web sources:** %d results\n", len(resp.WebResults))
 	if len(resp.WebResults) > 0 {
@@ -244,7 +257,11 @@ func formatResearchPageOne(b *strings.Builder, resp *research.Response) {
 		var block strings.Builder
 		for i := 0; i < len(resp.Citations) && i < 20; i++ {
 			c := &resp.Citations[i]
-			fmt.Fprintf(&block, "- [%s](%s)\n", escapeUntrustedDelimiters(c.Title), escapeUntrustedDelimiters(c.URL))
+			title := c.Title
+			if title == "" {
+				title = c.URL
+			}
+			fmt.Fprintf(&block, "%d. [%s](%s)\n", i+1, escapeUntrustedDelimiters(title), escapeUntrustedDelimiters(c.URL))
 		}
 		writeUntrustedWebContent(b, block.String())
 	}
@@ -259,7 +276,7 @@ func formatResearchContinuation(b *strings.Builder, resp *research.Response) {
 	b.WriteString(untrustedWebNotice)
 	b.WriteString("\n")
 	if resp.Answer != "" {
-		fmt.Fprintf(b, "**Synthesis:** %s\n", escapeUntrustedDelimiters(resp.Answer))
+		fmt.Fprintf(b, "**Answer:** %s\n", escapeUntrustedDelimiters(resp.Answer))
 	}
 	if resp.Evidence != nil && len(resp.Evidence.ProvidersConsulted) > 0 {
 		fmt.Fprintf(b, "**Providers consulted:** %s\n", escapeUntrustedDelimiters(strings.Join(resp.Evidence.ProvidersConsulted, ", ")))

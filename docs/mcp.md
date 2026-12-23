@@ -235,8 +235,9 @@ Typical tool-error codes are:
 Authentication and quota failures for `POST /mcp` happen at the HTTP layer
 before tool dispatch: `401 unauthorized` and `429 rate_limited` or
 `quota_exceeded` with `Retry-After`. Stdio MCP does not enforce token auth.
-Schema/argument validation failures are rejected by the tool schema layer;
-semantic validation failures from handlers return `invalid_request`.
+Schema/argument validation failures are rejected by the tool schema layer and
+returned as typed `invalid_request` tool errors, matching semantic validation
+failures from handlers.
 
 Partial successes return `isError: false` and keep structured failure details:
 search `provider_errors[]`, extract `errors[]` alongside `results[]`,

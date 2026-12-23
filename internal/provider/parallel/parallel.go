@@ -739,9 +739,10 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 		if msg == "" {
 			msg = strings.TrimSpace(warning.Type)
 		}
-		if msg != "" {
-			warnings = append(warnings, provider.RedactKey(msg, usedKey))
+		if msg == "" || strings.Contains(strings.ToLower(msg), "neither objective nor search_queries") {
+			continue
 		}
+		warnings = append(warnings, provider.RedactKey(msg, usedKey))
 	}
 	for _, terr := range resp.Errors {
 		if chosen != nil && (terr.URL == resultURL || terr.URL == chosen.URL) {

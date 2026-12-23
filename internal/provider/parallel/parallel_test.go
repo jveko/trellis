@@ -1200,7 +1200,7 @@ func TestExtractRequestShapeAndMapping(t *testing.T) {
 			name:          "default max chars selects matching URL",
 			maxChars:      0,
 			wantMax:       8000,
-			response:      `{"results":[{"url":"https://other.example.com/","title":"Other","full_content":"other"},{"url":"https://example.com/page","title":"Matching","publish_date":"2026-02-01","excerpts":["ex"],"full_content":"  full body  "}],"warnings":[{"type":"warning","message":"w1"}]}`,
+			response:      `{"results":[{"url":"https://other.example.com/","title":"Other","full_content":"other"},{"url":"https://example.com/page","title":"Matching","publish_date":"2026-02-01","excerpts":["ex"],"full_content":"  full body  "}],"warnings":[{"type":"warning","message":"w1"},{"type":"warning","message":"Neither objective nor search_queries were provided, provide at least one to increase the relevance of excerpts."}]}`,
 			wantURL:       rawURL,
 			wantTitle:     "Matching",
 			wantContent:   "full body",

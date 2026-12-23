@@ -566,7 +566,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Costs:      cfg.ProviderCosts,
 		Logger:     logger,
 	})
-	mcpHandler := http.NewCrossOriginProtection().Handler(sdk.NewStreamableHTTPHandler(
+	mcpHandler := http.NewCrossOriginProtection().Handler(trellismcp.WrapHTTPHandler(sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return mcpServer },
 		&sdk.StreamableHTTPOptions{
 			Stateless:                    true,
@@ -574,7 +574,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			PropagateRequestCancellation: true,
 			MaxRequestBodyBytes:          cfg.MaxBodyBytes,
 		},
-	))
+	), cfg.MaxBodyBytes))
 
 	handler := httpapi.New(httpapi.Options{
 		Searcher:       searchAgg,

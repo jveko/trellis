@@ -202,6 +202,7 @@ func NewServer(opts Options) *sdk.Server {
 		Name: "extract_url",
 		Description: "Extract clean readable content from one or more URLs using a fallback chain of hosted extractors first (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Jina), with native HTML extraction as the last resort. " +
 			"Supports prompt, extraction_depth, and schema for structured JSON extraction; returns markdown-style content, title, description, language, provider, optional json, truncation flag, warnings, and per-URL errors. " +
+			"Provide one or more URLs with the url or urls argument; pass formats as an array via formats (for example [\"markdown\"]). " +
 			"To discover URLs for a site instead, use trellis_map. " +
 			"Do not use extract_url to discover pages or answer questions across the web — use search instead; do not use extract_url for multi-source investigations — use research instead. " +
 			"Per-URL failures include code, message, hint, retryable, retry_after_seconds, and attempts; all-URL failure returns isError=true with the same structured errors.",
@@ -395,8 +396,53 @@ func NewServer(opts Options) *sdk.Server {
 	if opts.Telemetry != nil || opts.Logger != nil {
 		server.AddReceivingMiddleware(telemetryMiddleware(opts.Telemetry, opts.Logger, opts.Costs))
 	}
+	server.AddReceivingMiddleware(schemaValidationMiddleware())
 
 	return server
+}
+
+// schemaValidationMiddleware converts SDK JSON-schema argument validation
+// failures into the documented typed tool error so clients can classify
+// schema and handler validation failures consistently.
+func schemaValidationMiddleware() sdk.Middleware {
+	return func(next sdk.MethodHandler) sdk.MethodHandler {
+		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
+			res, err := next(ctx, method, req)
+			if method != telemetryMethodToolsCall || err != nil {
+				return res, err
+			}
+			result, ok := res.(*sdk.CallToolResult)
+			if !ok || result == nil || !result.IsError || result.StructuredContent != nil {
+				return res, nil
+			}
+			raw := callToolResultErrorText(result)
+			const prefix = `validating "arguments":`
+			if !strings.HasPrefix(raw, prefix) {
+				return res, nil
+			}
+			detail := strings.TrimSpace(strings.TrimPrefix(raw, prefix))
+			detail = strings.TrimSpace(strings.TrimPrefix(detail, "validating root:"))
+			if detail == "" {
+				detail = "invalid arguments"
+			}
+			te := ToolError{
+				Code:    "invalid_request",
+				Message: "invalid arguments: " + detail,
+				Hint:    "call tools/list for the input schema; check required fields, allowed values, and extra properties",
+			}
+			fixed := &sdk.CallToolResult{
+				IsError:           true,
+				Content:           []sdk.Content{&sdk.TextContent{Text: toolErrorMessage(te)}},
+				StructuredContent: toolErrorPayload{Error: te},
+			}
+			if cause := result.GetError(); cause != nil {
+				fixed.SetError(cause)
+			} else {
+				fixed.SetError(errors.New(te.Message))
+			}
+			return fixed, nil
+		}
+	}
 }
 
 func panicRecoveryMiddleware(logger *slog.Logger) sdk.Middleware {
