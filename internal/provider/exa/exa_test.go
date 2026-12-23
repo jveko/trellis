@@ -541,8 +541,17 @@ func TestSearchAnswerSoftFail(t *testing.T) {
 			gotAnswerAuth := answerAuth
 			gotAnswerBody := answerBody
 			mu.Unlock()
-			if !reflect.DeepEqual(gotPaths, []string{"/search", "/answer"}) {
-				t.Fatalf("request paths = %v, want [/search /answer]", gotPaths)
+			searchPaths, answerPaths := 0, 0
+			for _, path := range gotPaths {
+				switch path {
+				case "/search":
+					searchPaths++
+				case "/answer":
+					answerPaths++
+				}
+			}
+			if searchPaths != 1 || answerPaths != 1 || len(gotPaths) != 2 {
+				t.Fatalf("request paths = %v, want one /search and one /answer", gotPaths)
 			}
 			if gotAnswerRequests != 1 {
 				t.Fatalf("/answer requests = %d, want 1", gotAnswerRequests)
@@ -563,6 +572,40 @@ func TestSearchAnswerSoftFail(t *testing.T) {
 				t.Fatalf("Results = %+v, want search results preserved", out.Results)
 			}
 		})
+	}
+}
+
+func TestSearchRequestsAnswerConcurrently(t *testing.T) {
+	t.Parallel()
+	answerStarted := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/answer" {
+			close(answerStarted)
+			_, _ = io.WriteString(w, `{"answer":"parallel answer","citations":[]}`)
+			return
+		}
+		select {
+		case <-answerStarted:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, `{"results":[{"title":"T","url":"https://t.test","text":"body"}]}`)
+	}))
+	defer srv.Close()
+
+	p := exa.New(exa.Config{APIKeys: []string{"exa-key"}, BaseURL: srv.URL, Client: srv.Client()})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := p.Search(ctx, provider.SearchQuery{Query: "q", IncludeAnswer: true})
+	if err != nil {
+		t.Fatalf("Search() error = %v, want concurrent answer and search success", err)
+	}
+	if out.Answer != "parallel answer" {
+		t.Fatalf("Answer = %q, want parallel answer", out.Answer)
+	}
+	if len(out.Results) != 1 || out.Results[0].URL != "https://t.test" {
+		t.Fatalf("Results = %+v, want search results", out.Results)
 	}
 }
 
@@ -1736,17 +1779,12 @@ func TestSearchAnswerSharesPoolPacingSlot(t *testing.T) {
 	provider.SetProviderPacingForTest("exa", 0.001, 1, 8)
 
 	var (
-		mu             sync.Mutex
-		searchRequests int
-		answerRequests int
+		mu       sync.Mutex
+		requests int
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		if r.URL.Path == "/answer" {
-			answerRequests++
-		} else {
-			searchRequests++
-		}
+		requests++
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/answer" {
@@ -1765,10 +1803,10 @@ func TestSearchAnswerSharesPoolPacingSlot(t *testing.T) {
 		t.Fatalf("Search() error = %v, want context.DeadlineExceeded while waiting for shared pacing token", err)
 	}
 	mu.Lock()
-	gotSearches, gotAnswers := searchRequests, answerRequests
+	gotRequests := requests
 	mu.Unlock()
-	if gotSearches != 1 || gotAnswers != 0 {
-		t.Fatalf("requests search=%d answer=%d, want 1/0 (answer must share the pool pacing bucket)", gotSearches, gotAnswers)
+	if gotRequests != 1 {
+		t.Fatalf("requests = %d, want 1 (search and answer must share the pool pacing bucket)", gotRequests)
 	}
 }
 

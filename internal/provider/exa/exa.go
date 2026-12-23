@@ -161,6 +161,7 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 			startPublishedDate = relative
 		}
 	}
+	userLocation := provider.CountryCode(q.Country)
 	payload := searchRequest{
 		Query:              q.Query,
 		NumResults:         numResults,
@@ -171,11 +172,27 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		ExcludeDomains:     q.ExcludeDomains,
 		StartPublishedDate: startPublishedDate,
 		EndPublishedDate:   exaPublishedDate(q.ToDate, true),
-		UserLocation:       provider.CountryCode(q.Country),
+		UserLocation:       userLocation,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return provider.SearchOutput{}, fmt.Errorf("exa: encode request: %w", err)
+	}
+	// /answer is independent of /search; run it alongside the search so the
+	// combined latency stays inside blend soft deadlines.
+	var (
+		answerCh     chan answerOutcome
+		cancelAnswer context.CancelFunc
+	)
+	if q.IncludeAnswer {
+		answerCtx, cancel := context.WithCancel(ctx)
+		cancelAnswer = cancel
+		defer cancel()
+		answerCh = make(chan answerOutcome, 1)
+		go func() {
+			answer, citations, err := p.answer(answerCtx, q.Query, userLocation)
+			answerCh <- answerOutcome{answer: answer, citations: citations, err: err}
+		}()
 	}
 	var resp searchResponse
 	err = provider.DoWithKeysOpts(ctx, p.Name(), p.client, p.keys, provider.DoOptions{
@@ -198,6 +215,10 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		return req, nil
 	}, &resp)
 	if err != nil {
+		if cancelAnswer != nil {
+			cancelAnswer()
+			<-answerCh
+		}
 		return provider.SearchOutput{}, err
 	}
 	results := make([]provider.SearchResult, 0, len(resp.Results))
@@ -232,15 +253,21 @@ func (p *Provider) Search(ctx context.Context, q provider.SearchQuery) (provider
 		Results:   results,
 		Citations: citations,
 	}
-	if q.IncludeAnswer {
-		answer, answerCitations, err := p.answer(ctx, q.Query, provider.CountryCode(q.Country))
-		if err != nil {
-			return provider.SearchOutput{}, err
+	if answerCh != nil {
+		outcome := <-answerCh
+		if outcome.err != nil {
+			return provider.SearchOutput{}, outcome.err
 		}
-		output.Answer = answer
-		output.Citations = appendUniqueCitations(output.Citations, answerCitations)
+		output.Answer = outcome.answer
+		output.Citations = appendUniqueCitations(output.Citations, outcome.citations)
 	}
 	return output, nil
+}
+
+type answerOutcome struct {
+	answer    string
+	citations []provider.Citation
+	err       error
 }
 
 func appendUniqueCitations(existing, extra []provider.Citation) []provider.Citation {
