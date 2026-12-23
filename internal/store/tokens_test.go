@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -539,5 +540,324 @@ func TestTokenStoreConcurrentAccess(t *testing.T) {
 		if _, ok := seenIDs[rec.ID]; !ok {
 			t.Fatalf("worker %d token id %d missing from ListTokens", i, rec.ID)
 		}
+	}
+}
+
+func testEnvAdminToken(seed byte) string {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = seed + byte(i)
+	}
+	return "tok-" + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func TestReconcileEnvAdminTokenCreatesAndIsIdempotent(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "env-admin.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	token := testEnvAdminToken(1)
+	res, err := st.ReconcileEnvAdminToken("  " + token + "\n")
+	if err != nil {
+		t.Fatalf("ReconcileEnvAdminToken() error = %v", err)
+	}
+	if !res.Created || res.Updated || res.Disabled != 0 {
+		t.Fatalf("ReconcileEnvAdminToken() result = %+v, want created only", res)
+	}
+	rec, err := st.TokenByValue(token)
+	if err != nil {
+		t.Fatalf("TokenByValue() error = %v", err)
+	}
+	if rec.Name != "env-admin" || rec.Role != store.TokenRoleAdmin || !rec.Active ||
+		rec.Source != "env" || rec.RPMLimit != 0 || rec.DailyLimit != 0 {
+		t.Fatalf("created env admin token = %+v", rec)
+	}
+	again, err := st.ReconcileEnvAdminToken(token)
+	if err != nil {
+		t.Fatalf("ReconcileEnvAdminToken(again) error = %v", err)
+	}
+	if again != (store.EnvAdminResult{}) {
+		t.Fatalf("ReconcileEnvAdminToken(again) = %+v, want no changes", again)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("reopen Open() error = %v", err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	}()
+	restart, err := reopened.ReconcileEnvAdminToken(token)
+	if err != nil {
+		t.Fatalf("ReconcileEnvAdminToken(restart) error = %v", err)
+	}
+	if restart != (store.EnvAdminResult{}) {
+		t.Fatalf("ReconcileEnvAdminToken(restart) = %+v, want no changes", restart)
+	}
+	got, err := reopened.TokenByValue(token)
+	if err != nil {
+		t.Fatalf("TokenByValue() after restart error = %v", err)
+	}
+	if !got.Active || got.Source != "env" || got.Role != store.TokenRoleAdmin {
+		t.Fatalf("env admin token after restart = %+v", got)
+	}
+}
+
+func TestReconcileEnvAdminTokenRotationDisablesOldEnvAdmin(t *testing.T) {
+	t.Parallel()
+	st := openMemory(t)
+	first := testEnvAdminToken(1)
+	second := testEnvAdminToken(2)
+	if res, err := st.ReconcileEnvAdminToken(first); err != nil || !res.Created {
+		t.Fatalf("ReconcileEnvAdminToken(first) = (%+v, %v), want created", res, err)
+	}
+	res, err := st.ReconcileEnvAdminToken(second)
+	if err != nil {
+		t.Fatalf("ReconcileEnvAdminToken(second) error = %v", err)
+	}
+	if !res.Created || res.Updated || res.Disabled != 1 {
+		t.Fatalf("ReconcileEnvAdminToken(second) = %+v, want created and 1 disabled", res)
+	}
+	old, err := st.TokenByValue(first)
+	if err != nil {
+		t.Fatalf("TokenByValue(first) error = %v", err)
+	}
+	if old.Active || old.Source != "env" || old.Role != store.TokenRoleAdmin {
+		t.Fatalf("old env admin token = %+v, want disabled env admin", old)
+	}
+	current, err := st.TokenByValue(second)
+	if err != nil {
+		t.Fatalf("TokenByValue(second) error = %v", err)
+	}
+	if !current.Active || current.Source != "env" || current.Role != store.TokenRoleAdmin {
+		t.Fatalf("new env admin token = %+v, want active env admin", current)
+	}
+	again, err := st.ReconcileEnvAdminToken(second)
+	if err != nil {
+		t.Fatalf("ReconcileEnvAdminToken(second again) error = %v", err)
+	}
+	if again != (store.EnvAdminResult{}) {
+		t.Fatalf("ReconcileEnvAdminToken(second again) = %+v, want no changes", again)
+	}
+}
+
+func TestReconcileEnvAdminTokenPromotesExistingToken(t *testing.T) {
+	t.Parallel()
+	st := openMemory(t)
+	standard, err := st.CreateTokenWithRole("existing-standard", store.TokenRoleStandard, 5, 6)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole(standard) error = %v", err)
+	}
+	res, err := st.ReconcileEnvAdminToken(standard.Token)
+	if err != nil {
+		t.Fatalf("ReconcileEnvAdminToken(standard) error = %v", err)
+	}
+	if res.Created || !res.Updated || res.Disabled != 0 {
+		t.Fatalf("ReconcileEnvAdminToken(standard) = %+v, want updated only", res)
+	}
+	got, err := st.TokenByValue(standard.Token)
+	if err != nil {
+		t.Fatalf("TokenByValue(standard) error = %v", err)
+	}
+	if got.ID != standard.ID || got.Name != "existing-standard" || got.Role != store.TokenRoleAdmin ||
+		!got.Active || got.Source != "env" || got.RPMLimit != 5 || got.DailyLimit != 6 {
+		t.Fatalf("promoted standard token = %+v", got)
+	}
+
+	inactive, err := st.CreateTokenWithRole("existing-inactive", store.TokenRoleStandard, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole(inactive) error = %v", err)
+	}
+	if _, err := st.SetTokenActive(inactive.ID, false); err != nil {
+		t.Fatalf("SetTokenActive(inactive, false) error = %v", err)
+	}
+	res, err = st.ReconcileEnvAdminToken(inactive.Token)
+	if err != nil {
+		t.Fatalf("ReconcileEnvAdminToken(inactive) error = %v", err)
+	}
+	if res.Created || !res.Updated || res.Disabled != 1 {
+		t.Fatalf("ReconcileEnvAdminToken(inactive) = %+v, want updated and previous env admin disabled", res)
+	}
+	promoted, err := st.TokenByValue(inactive.Token)
+	if err != nil {
+		t.Fatalf("TokenByValue(inactive) error = %v", err)
+	}
+	if promoted.Role != store.TokenRoleAdmin || !promoted.Active || promoted.Source != "env" {
+		t.Fatalf("promoted inactive token = %+v, want active env admin", promoted)
+	}
+	previous, err := st.TokenByValue(standard.Token)
+	if err != nil {
+		t.Fatalf("TokenByValue(standard after rotation) error = %v", err)
+	}
+	if previous.Active {
+		t.Fatalf("previous env admin token still active: %+v", previous)
+	}
+}
+
+func TestReconcileEnvAdminTokenEmptyTokenRemovesEnvAdmins(t *testing.T) {
+	t.Parallel()
+	st := openMemory(t)
+	if res, err := st.ReconcileEnvAdminToken(""); err != nil || res != (store.EnvAdminResult{}) {
+		t.Fatalf("ReconcileEnvAdminToken(empty on empty db) = (%+v, %v), want no-op", res, err)
+	}
+	envToken := testEnvAdminToken(3)
+	if res, err := st.ReconcileEnvAdminToken(envToken); err != nil || !res.Created {
+		t.Fatalf("ReconcileEnvAdminToken(env) = (%+v, %v), want created", res, err)
+	}
+	if res, err := st.ReconcileEnvAdminToken(""); err != nil || res.Disabled != 0 {
+		t.Fatalf("ReconcileEnvAdminToken(empty with only env admin) = (%+v, %v), want no-op", res, err)
+	}
+	envRec, err := st.TokenByValue(envToken)
+	if err != nil {
+		t.Fatalf("TokenByValue(env) error = %v", err)
+	}
+	if !envRec.Active {
+		t.Fatalf("env admin token was disabled without another admin: %+v", envRec)
+	}
+
+	managed, err := st.CreateTokenWithRole("managed-admin", store.TokenRoleAdmin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTokenWithRole(managed-admin) error = %v", err)
+	}
+	res, err := st.ReconcileEnvAdminToken("")
+	if err != nil {
+		t.Fatalf("ReconcileEnvAdminToken(empty with managed admin) error = %v", err)
+	}
+	if res.Created || res.Updated || res.Disabled != 1 {
+		t.Fatalf("ReconcileEnvAdminToken(empty with managed admin) = %+v, want 1 disabled", res)
+	}
+	envRec, err = st.TokenByValue(envToken)
+	if err != nil {
+		t.Fatalf("TokenByValue(env after removal) error = %v", err)
+	}
+	if envRec.Active {
+		t.Fatalf("env admin token still active after empty reconcile: %+v", envRec)
+	}
+	managedRec, err := st.TokenByValue(managed.Token)
+	if err != nil {
+		t.Fatalf("TokenByValue(managed) error = %v", err)
+	}
+	if !managedRec.Active {
+		t.Fatalf("managed admin token disabled by empty reconcile: %+v", managedRec)
+	}
+	if res, err := st.ReconcileEnvAdminToken(""); err != nil || res != (store.EnvAdminResult{}) {
+		t.Fatalf("ReconcileEnvAdminToken(empty again) = (%+v, %v), want no-op", res, err)
+	}
+}
+
+func TestEnvManagedTokenCannotBeDisabledOrDeleted(t *testing.T) {
+	t.Parallel()
+	st := openMemory(t)
+	envToken := testEnvAdminToken(4)
+	if _, err := st.ReconcileEnvAdminToken(envToken); err != nil {
+		t.Fatalf("ReconcileEnvAdminToken() error = %v", err)
+	}
+	envRec, err := st.TokenByValue(envToken)
+	if err != nil {
+		t.Fatalf("TokenByValue() error = %v", err)
+	}
+	if _, err := st.SetTokenActive(envRec.ID, false); !errors.Is(err, store.ErrEnvManagedToken) {
+		t.Fatalf("SetTokenActive(env, false) error = %v, want ErrEnvManagedToken", err)
+	}
+	if err := st.DeleteToken(envRec.ID); !errors.Is(err, store.ErrEnvManagedToken) {
+		t.Fatalf("DeleteToken(env) error = %v, want ErrEnvManagedToken", err)
+	}
+	if enabled, err := st.SetTokenActive(envRec.ID, true); err != nil || !enabled.Active {
+		t.Fatalf("SetTokenActive(env, true) = (%+v, %v), want enabled", enabled, err)
+	}
+	if _, err := st.CreateTokenWithRole("managed-admin", store.TokenRoleAdmin, 0, 0); err != nil {
+		t.Fatalf("CreateTokenWithRole(managed) error = %v", err)
+	}
+	if _, err := st.SetTokenActive(envRec.ID, false); !errors.Is(err, store.ErrEnvManagedToken) {
+		t.Fatalf("SetTokenActive(env, false) with another admin error = %v, want ErrEnvManagedToken", err)
+	}
+	if err := st.DeleteToken(envRec.ID); !errors.Is(err, store.ErrEnvManagedToken) {
+		t.Fatalf("DeleteToken(env) with another admin error = %v, want ErrEnvManagedToken", err)
+	}
+	got, err := st.TokenByValue(envToken)
+	if err != nil || !got.Active {
+		t.Fatalf("TokenByValue(env) after rejected calls = (%+v, %v), want active", got, err)
+	}
+}
+
+func TestMigrationV5AddsTokenSourceDefaultEmpty(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "v5.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open() error = %v", err)
+	}
+	ddl := []string{
+		`CREATE TABLE schema_migrations (
+			version INTEGER PRIMARY KEY,
+			applied_at INTEGER NOT NULL
+		)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, 1)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (3, 1)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (4, 1)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (5, 1)`,
+		`CREATE TABLE api_tokens (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			token TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL,
+			active INTEGER NOT NULL DEFAULT 1,
+			role TEXT NOT NULL DEFAULT 'standard',
+			rpm_limit INTEGER NOT NULL DEFAULT 0,
+			daily_limit INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			last_used_at INTEGER NOT NULL DEFAULT 0
+		)`,
+		`INSERT INTO api_tokens (token, name, active, role, rpm_limit, daily_limit, created_at, updated_at, last_used_at)
+			VALUES ('tok-legacy', 'legacy-admin', 1, 'admin', 0, 0, 1800000000000, 1800000000001, 0)`,
+	}
+	for _, stmt := range ddl {
+		if _, err := db.Exec(stmt); err != nil {
+			_ = db.Close()
+			t.Fatalf("setup v5 schema: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close() error = %v", err)
+	}
+
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("Open(v5 db) error = %v", err)
+	}
+	tokens, err := st.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens() after migration error = %v", err)
+	}
+	if len(tokens) != 1 || tokens[0].Source != "" {
+		t.Fatalf("ListTokens() after migration = %+v, want legacy token with empty source", tokens)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	verifyDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open(verify) error = %v", err)
+	}
+	defer func() {
+		if err := verifyDB.Close(); err != nil {
+			t.Errorf("verifyDB.Close() error = %v", err)
+		}
+	}()
+	var maxVersion int
+	if err := verifyDB.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&maxVersion); err != nil {
+		t.Fatalf("query max migration version: %v", err)
+	}
+	if maxVersion != 6 {
+		t.Fatalf("max schema version = %d, want 6", maxVersion)
 	}
 }

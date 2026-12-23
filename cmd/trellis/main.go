@@ -33,10 +33,10 @@ func main() {
 }
 
 func run(args []string) (retErr error) {
-	command := "serve"
+	command := ""
 	if len(args) > 0 {
 		switch args[0] {
-		case "serve", "mcp-stdio", "providers", "keys", "tokens", "stats", "errors", "version", "healthcheck", "help", "-h", "--help":
+		case "mcp-stdio", "version", "healthcheck", "help", "-h", "--help":
 			command = args[0]
 			args = args[1:]
 		default:
@@ -59,16 +59,6 @@ func run(args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	switch command {
-	case "keys":
-		return runKeys(cfg.DBPath, args)
-	case "tokens":
-		return runTokens(cfg.DBPath, cfg.TokenRPMLimit, cfg.TokenDailyLimit, args)
-	case "stats":
-		return runStats(cfg.DBPath, args)
-	case "errors":
-		return runErrors(cfg.DBPath, args)
-	}
 	logger := newLogger(cfg)
 	application, err := app.New(cfg, version, logger)
 	if err != nil {
@@ -84,40 +74,23 @@ func run(args []string) (retErr error) {
 	}()
 
 	switch command {
-	case "providers":
-		for _, p := range application.Health(context.Background()) {
-			_, _ = fmt.Fprintf(os.Stdout, "%-10s configured=%-5t status=%-16s keys=%d circuit=%s search=%-5t extract=%t\n",
-				p.Name, p.Configured, p.Status, p.AvailableKeys, p.CircuitState, p.Search, p.Extract)
-		}
-		return nil
 	case "mcp-stdio":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return application.RunMCPStdio(ctx)
-	case "serve":
-		return serve(cfg, application, logger, args)
+	case "":
+		return serve(cfg, application, logger)
 	default:
 		return fmt.Errorf("unknown command %q", command)
 	}
 }
 
-func serve(cfg config.Config, application *app.App, logger *slog.Logger, args []string) error {
-	addr := cfg.Addr
-	flags := flag.NewFlagSet("trellis serve", flag.ContinueOnError)
-	flags.SetOutput(os.Stderr)
-	flags.StringVar(&addr, "addr", addr, "listen address")
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
-	}
-
+func serve(cfg config.Config, application *app.App, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var listenConfig net.ListenConfig
-	listener, err := listenConfig.Listen(ctx, "tcp", addr)
+	listener, err := listenConfig.Listen(ctx, "tcp", cfg.Addr)
 	if err != nil {
 		return err
 	}
@@ -244,28 +217,22 @@ func usage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `Trellis aggregates web search and URL extraction providers for agents.
 
 Usage:
-  trellis serve [-addr :8080]     run the HTTP API, MCP endpoint, and web console
+  trellis                         run the HTTP API, MCP endpoint, and web console
   trellis mcp-stdio               run MCP over stdin/stdout
-  trellis providers               list provider health (no secrets)
-  trellis keys list [provider]    list SQLite-stored keys (masked)
-  trellis keys add <provider> <key|-> [label]
-  trellis keys enable <id>        enable a key (resets strikes/cooldown)
-  trellis keys disable <id>       disable a key
-  trellis keys remove <id>        delete a key
-  trellis tokens list             list API tokens (masked) with limits
-  trellis tokens add [--admin] [-rpm N] [-daily N] <name>
-  trellis tokens enable|disable|remove <id>
-  trellis stats [-since 24h] [-json]  request/latency/cost stats from SQLite
-  trellis errors [-since 24h] [-limit 20] [-status 5xx] [-code CODE] [-path PATH]
-                [-tool TOOL] [-provider NAME] [-json]  recent failed requests
   trellis healthcheck [-url URL] [-timeout 3s]  probe the HTTP health endpoint
   trellis version                 print the build version
   trellis help                    show this help
 
+Offline administration (keys, tokens, stats, errors, providers) lives in the
+separate trellisctl CLI, which is not shipped in the server container image.
+
 Environment:
   TRELLIS_DB_PATH                         SQLite database path (default trellis.db)
-  TRELLIS_ADDR, TRELLIS_LOG_LEVEL, TRELLIS_LOG_FORMAT, TRELLIS_ALLOW_PRIVATE_IPS
+  TRELLIS_ADDR                            listen address (default :8080)
+  TRELLIS_LOG_LEVEL, TRELLIS_LOG_FORMAT, TRELLIS_ALLOW_PRIVATE_IPS
   TRELLIS_SHUTDOWN_TIMEOUT                graceful shutdown timeout (default 5s)
+  TRELLIS_ADMIN_TOKEN                     static admin API token
+  TRELLIS_ADMIN_TOKEN_FILE                path to a file containing the admin token
   TRELLIS_HEALTHCHECK_URL                 default URL for trellis healthcheck
   TRELLIS_<NAME>_API_KEY    single key (default; NAME=EPOCHAL, EXA, FIRECRAWL, PARALLEL,
                             TAVILY, YOU, JINA)

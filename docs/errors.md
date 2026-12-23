@@ -153,7 +153,8 @@ The circuit breaker likewise opens only on transport errors and `5xx` except
 
 ## Admin API errors
 
-`/v1/keys`, `/v1/keys/{id}`, `/v1/tokens`, and `/v1/tokens/{id}` always require
+`/v1/keys`, `/v1/keys/{id}`, `/v1/tokens`, `/v1/tokens/{id}`, `/v1/stats`, and
+`/v1/errors` always require
 an active `admin` token, even when `TRELLIS_REQUIRE_AUTH=false`: missing or
 invalid tokens return `401 unauthorized` (+ `WWW-Authenticate: Bearer`), and a
 valid `standard` token returns `403 admin_required`. Admin calls share the
@@ -162,6 +163,10 @@ token's RPM/daily limits (`429 rate_limited` / `quota_exceeded` with
 mutations are wrapped in cross-origin protection, and every admin response is
 `Cache-Control: no-store`. Admin errors use the standard envelope (`error` =
 `code`, `status`, `request_id`) without `docs_url`/`hint` unless noted.
+`GET /v1/stats` and `GET /v1/errors` back the console's admin-only Stats and
+Request errors views (and the optional offline `trellisctl stats|errors` reads
+the same SQLite data); `since` defaults to `24h`, and `/v1/errors` accepts
+`limit` 1–1000 and `status` as an exact 100–599 code or `4xx`/`5xx`.
 
 `GET /v1/me` never enforces rate/daily limits: an anonymous request (even when
 auth is required) returns `200` with `{authenticated:false, role:"",
@@ -182,6 +187,7 @@ can_manage:false, auth_required:...}`; a supplied invalid/inactive token returns
 | `unsupported_media_type` | 415 | POST/PATCH `Content-Type` is not `application/json` |
 | `duplicate_key` | 409 | The same key already exists for that provider |
 | `env_managed_key` | 409 | Key matches an environment-provided key; remove the env var or disable the key instead of deleting it |
+| `env_managed_token` | 409 | Token is env-managed (`source:"env"`); change or remove `TRELLIS_ADMIN_TOKEN`/`TRELLIS_ADMIN_TOKEN_FILE` and restart instead of disabling/deleting it |
 | `key_not_found` | 404 | No stored key with that ID |
 | `token_not_found` | 404 | No token with that ID |
 | `last_admin_token` | 409 | Disabling/deleting would leave no active admin token |

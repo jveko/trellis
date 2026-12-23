@@ -82,6 +82,7 @@ jobs:
           name: trellis-binaries
           path: |
             bin/trellis
+            bin/trellisctl
             bin/trellis-eval
           retention-days: 7
           if-no-files-found: error

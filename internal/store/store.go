@@ -21,7 +21,7 @@ var (
 	ErrKeyNotFound  = errors.New("key not found")
 )
 
-const schemaVersion = 5
+const schemaVersion = 6
 
 // KeyRecord is one persisted provider API key with its rotation state.
 type KeyRecord struct {
@@ -276,6 +276,21 @@ func (s *Store) migrate() error {
 		}
 		if _, err := tx.ExecContext(context.Background(), `INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?)`, nowMillis()); err != nil {
 			return fmt.Errorf("record schema version 5: %w", err)
+		}
+	}
+	if version < 6 {
+		exists, err := tableColumnExists(tx, "api_tokens", "source")
+		if err != nil {
+			return fmt.Errorf("inspect api_tokens column source: %w", err)
+		}
+		if !exists {
+			if _, err := tx.ExecContext(context.Background(),
+				`ALTER TABLE api_tokens ADD COLUMN source TEXT NOT NULL DEFAULT ''`); err != nil {
+				return fmt.Errorf("add api_tokens column source: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(context.Background(), `INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?)`, nowMillis()); err != nil {
+			return fmt.Errorf("record schema version 6: %w", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {

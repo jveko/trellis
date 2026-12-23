@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { api, asApiError } from "../api";
 import { useAuth } from "../auth";
-import { CopyButton } from "./CopyButton";
+import { EnvTokenSetup } from "./EnvTokenGuidance";
 import { SecretInput } from "./SecretInput";
 
 type AdminUnlockDialogProps = {
@@ -11,8 +11,6 @@ type AdminUnlockDialogProps = {
   onClose: () => void;
   onUnlocked?: () => void;
 };
-
-const ADMIN_COMMAND = "trellis tokens add --admin console";
 
 export function AdminUnlockDialog({ open, onClose, onUnlocked }: AdminUnlockDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -81,7 +79,7 @@ export function AdminUnlockDialog({ open, onClose, onUnlocked }: AdminUnlockDial
       if (requestRef.current !== requestId) return;
       if (!result.can_manage) {
         setError(
-          "This token is valid but does not have admin access. Create an admin token with trellis tokens add --admin console.",
+          "This token is valid but does not have admin access. Unlock with the token from TRELLIS_ADMIN_TOKEN, or an admin token created in the console.",
         );
         setSubmitting(false);
         inputRef.current?.focus();
@@ -197,11 +195,10 @@ export function AdminUnlockDialog({ open, onClose, onUnlocked }: AdminUnlockDial
 
         <div className="modal__body">
           <div className="modal__section">
-            <span className="modal__label">Create an admin token</span>
-            <div className="endpoint-row">
-              <code>{ADMIN_COMMAND}</code>
-              <CopyButton value={ADMIN_COMMAND} label="Copy admin token command" />
-            </div>
+            <span className="modal__label">Configure an admin token</span>
+            <p className="modal__help">
+              <EnvTokenSetup />
+            </p>
             <p className="modal__help">
               Admin tokens can manage provider keys and API tokens. Standard tokens keep working for
               search, extract, research, map, and route.

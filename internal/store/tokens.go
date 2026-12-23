@@ -17,6 +17,7 @@ var (
 	ErrTokenDuplicate   = errors.New("token already exists")
 	ErrInvalidTokenRole = errors.New("invalid token role")
 	ErrLastAdminToken   = errors.New("cannot disable or delete the last active admin token")
+	ErrEnvManagedToken  = errors.New("environment-managed token cannot be disabled or deleted")
 )
 
 // Token roles. Standard tokens may use API routes; admin tokens may also
@@ -38,9 +39,10 @@ type TokenRecord struct {
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
 	LastUsedAt time.Time
+	Source     string
 }
 
-const tokenColumns = `id, token, name, active, role, rpm_limit, daily_limit, created_at, updated_at, last_used_at`
+const tokenColumns = `id, token, name, active, role, rpm_limit, daily_limit, created_at, updated_at, last_used_at, source`
 
 // CreateToken creates an active standard-role API token with a
 // cryptographically random value. The name is required and limits must not be
@@ -113,6 +115,9 @@ func (s *Store) SetTokenActive(id int64, active bool) (TokenRecord, error) {
 	if err != nil {
 		return TokenRecord{}, err
 	}
+	if !active && record.Source == "env" {
+		return TokenRecord{}, ErrEnvManagedToken
+	}
 	if !active && record.Role == TokenRoleAdmin && record.Active {
 		if err := ensureAdminRemains(tx); err != nil {
 			return TokenRecord{}, err
@@ -149,6 +154,9 @@ func (s *Store) DeleteToken(id int64) error {
 	if err != nil {
 		return err
 	}
+	if record.Source == "env" {
+		return ErrEnvManagedToken
+	}
 	if record.Role == TokenRoleAdmin && record.Active {
 		if err := ensureAdminRemains(tx); err != nil {
 			return err
@@ -165,6 +173,88 @@ func (s *Store) DeleteToken(id int64) error {
 		return fmt.Errorf("commit token delete: %w", err)
 	}
 	return nil
+}
+
+// EnvAdminResult reports what ReconcileEnvAdminToken changed.
+type EnvAdminResult struct {
+	Created  bool
+	Updated  bool
+	Disabled int
+}
+
+// ReconcileEnvAdminToken ensures the environment-provided admin token is the
+// single active env-sourced admin token. An empty token disables env-sourced
+// admin tokens only when another non-env active admin remains.
+func (s *Store) ReconcileEnvAdminToken(token string) (EnvAdminResult, error) {
+	token = strings.TrimSpace(token)
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return EnvAdminResult{}, fmt.Errorf("begin env admin reconcile: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := nowMillis()
+	var result EnvAdminResult
+	if token != "" {
+		var id int64
+		err := tx.QueryRowContext(context.Background(),
+			`SELECT id FROM api_tokens WHERE token = ?`, token).Scan(&id)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			_, err = tx.ExecContext(context.Background(), `INSERT INTO api_tokens
+				(token, name, active, role, rpm_limit, daily_limit, created_at, updated_at, last_used_at, source)
+				VALUES (?, 'env-admin', 1, ?, 0, 0, ?, ?, 0, 'env')`,
+				token, TokenRoleAdmin, now, now)
+			if err != nil {
+				return EnvAdminResult{}, fmt.Errorf("insert env admin token: %w", err)
+			}
+			result.Created = true
+		case err != nil:
+			return EnvAdminResult{}, fmt.Errorf("look up env admin token: %w", err)
+		default:
+			res, err := tx.ExecContext(context.Background(), `UPDATE api_tokens
+				SET active = 1, role = ?, source = 'env', updated_at = ?
+				WHERE id = ? AND (active <> 1 OR role <> ? OR source <> 'env')`,
+				TokenRoleAdmin, now, id, TokenRoleAdmin)
+			if err != nil {
+				return EnvAdminResult{}, fmt.Errorf("promote env admin token: %w", err)
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				result.Updated = true
+			}
+		}
+		res, err := tx.ExecContext(context.Background(), `UPDATE api_tokens
+			SET active = 0, updated_at = ?
+			WHERE active = 1 AND role = ? AND source = 'env' AND token <> ?`,
+			now, TokenRoleAdmin, token)
+		if err != nil {
+			return EnvAdminResult{}, fmt.Errorf("disable stale env admin tokens: %w", err)
+		}
+		disabled, _ := res.RowsAffected()
+		result.Disabled = int(disabled)
+	} else {
+		var others int
+		if err := tx.QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM api_tokens WHERE role = ? AND active = 1 AND source <> 'env'`,
+			TokenRoleAdmin).Scan(&others); err != nil {
+			return EnvAdminResult{}, fmt.Errorf("count non-env admin tokens: %w", err)
+		}
+		if others > 0 {
+			res, err := tx.ExecContext(context.Background(), `UPDATE api_tokens
+				SET active = 0, updated_at = ?
+				WHERE active = 1 AND role = ? AND source = 'env'`,
+				now, TokenRoleAdmin)
+			if err != nil {
+				return EnvAdminResult{}, fmt.Errorf("disable env admin tokens: %w", err)
+			}
+			disabled, _ := res.RowsAffected()
+			result.Disabled = int(disabled)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return EnvAdminResult{}, fmt.Errorf("commit env admin reconcile: %w", err)
+	}
+	return result, nil
 }
 
 // TouchToken updates a token's last-used timestamp. Missing tokens are
@@ -255,7 +345,7 @@ func scanToken(row rowScanner) (TokenRecord, error) {
 		last    int64
 	)
 	if err := row.Scan(&record.ID, &record.Token, &record.Name, &active, &record.Role,
-		&record.RPMLimit, &record.DailyLimit, &created, &updated, &last); err != nil {
+		&record.RPMLimit, &record.DailyLimit, &created, &updated, &last, &record.Source); err != nil {
 		return TokenRecord{}, fmt.Errorf("scan token: %w", err)
 	}
 	record.Active = active != 0

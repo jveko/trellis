@@ -315,6 +315,7 @@ export type TokenView = {
   name: string;
   role: TokenRole;
   active: boolean;
+  source?: KeySource;
   rpm_limit: number;
   daily_limit: number;
   effective_rpm_limit: number;
@@ -333,3 +334,53 @@ export type CreateTokenRequest = {
   daily_limit?: number;
 };
 export type CreateTokenResponse = { token: string; token_meta: TokenView };
+
+export type RequestStat = {
+  dimension: string;
+  name: string;
+  requests: number;
+  errors: number;
+  avg_latency_ms: number;
+  p95_latency_ms: number;
+  total_cost_usd: number;
+  total_bytes: number;
+};
+
+export type StatsBreakdown = {
+  error_codes: Record<string, number>;
+  rate_limited_requests: number;
+  provider_errors: number;
+};
+
+export type StatsResponse = {
+  since: string;
+  stats: RequestStat[];
+  breakdown: StatsBreakdown;
+};
+
+export type RequestLogEntry = {
+  id: number;
+  timestamp: string;
+  request_id: string;
+  token_id: number;
+  method: string;
+  path: string;
+  tool: string;
+  provider_used: string;
+  status: number;
+  latency_ms: number;
+  bytes_out: number;
+  cost_usd: number;
+  error: string;
+  error_code: string;
+  rate_limited: boolean;
+  retry_after_seconds: number;
+  provider_errors: number;
+  provider_error_details: string;
+};
+
+export type ErrorsResponse = {
+  since: string;
+  limit: number;
+  entries: RequestLogEntry[];
+};

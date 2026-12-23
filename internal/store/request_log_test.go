@@ -602,8 +602,8 @@ func TestRequestLogV4MigrationPreservesRowsAndAddsDetails(t *testing.T) {
 	if err := verifyDB.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&maxVersion); err != nil {
 		t.Fatalf("query max schema version: %v", err)
 	}
-	if maxVersion != 5 {
-		t.Errorf("max schema version = %d, want 5", maxVersion)
+	if maxVersion != 6 {
+		t.Errorf("max schema version = %d, want 6", maxVersion)
 	}
 	var requestID, errorMsg, errorCode, details string
 	var rateLimited, retryAfter, providerErrors int

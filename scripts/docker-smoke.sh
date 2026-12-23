@@ -9,20 +9,32 @@ set -euo pipefail
 image="${1:-${IMAGE:-trellis:local}}"
 container=""
 volume=""
+auth_container=""
+auth_volume=""
 tmpdir=""
 
 cleanup() {
   local rc=$?
-  if [[ -n "${container}" ]]; then
-    if (( rc != 0 )); then
+  if (( rc != 0 )); then
+    if [[ -n "${container}" ]]; then
       echo "--- docker logs ${container} ---" >&2
       docker logs --tail 200 "${container}" >&2 || true
     fi
-    docker rm -f "${container}" >/dev/null 2>&1 || true
+    if [[ -n "${auth_container}" ]]; then
+      echo "--- docker logs ${auth_container} ---" >&2
+      docker logs --tail 200 "${auth_container}" >&2 || true
+    fi
   fi
-  if [[ -n "${volume}" ]]; then
-    docker volume rm -f "${volume}" >/dev/null 2>&1 || true
-  fi
+  for c in "${container}" "${auth_container}"; do
+    if [[ -n "${c}" ]]; then
+      docker rm -f "${c}" >/dev/null 2>&1 || true
+    fi
+  done
+  for v in "${volume}" "${auth_volume}"; do
+    if [[ -n "${v}" ]]; then
+      docker volume rm -f "${v}" >/dev/null 2>&1 || true
+    fi
+  done
   if [[ -n "${tmpdir}" ]]; then
     rm -rf "${tmpdir}" || true
   fi
@@ -70,6 +82,16 @@ suffix="$$-$(date +%s)"
 container="trellis-smoke-${suffix}"
 volume="trellis-smoke-data-${suffix}"
 base_url="http://127.0.0.1:${host_port}"
+
+free_port() {
+  python3 - <<'PY'
+import socket
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
+}
 
 # A named volume verifies the image's /data ownership; tmpfs /tmp plus a
 # read-only root filesystem matches the documented production hardening.
@@ -155,7 +177,91 @@ while (( SECONDS < deadline )); do
 done
 [[ "${health}" == "healthy" ]] || fail "container health did not become healthy within 60s (status=${health})"
 
+# Auth/bootstrap scenario: a second temp volume and container with required
+# auth and an env bootstrap admin token.
+auth_port="$(free_port)"
+[[ "${auth_port}" =~ ^[0-9]+$ ]] || fail "invalid auth host port: ${auth_port}"
+auth_base_url="http://127.0.0.1:${auth_port}"
+admin_token="$(python3 - <<'PY'
+import base64
+import os
+
+token = "tok-" + base64.urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("=")
+print(token)
+PY
+)"
+[[ "${admin_token}" =~ ^tok-[A-Za-z0-9_-]{43}$ ]] || fail "generated admin token has unexpected format"
+
+auth_container="trellis-smoke-auth-${suffix}"
+auth_volume="trellis-smoke-auth-data-${suffix}"
+docker volume create "${auth_volume}" >/dev/null
+docker run -d --name "${auth_container}" \
+  -p "127.0.0.1:${auth_port}:8080" \
+  --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+  -v "${auth_volume}:/data" \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --env TRELLIS_LOG_FORMAT=json \
+  --env TRELLIS_REQUIRE_AUTH=true \
+  --env TRELLIS_ADMIN_TOKEN="${admin_token}" \
+  "${image}" >/dev/null
+
+ready=0
+for _ in $(seq 1 40); do
+  state="$(docker inspect --format '{{.State.Status}}' "${auth_container}" 2>/dev/null || echo missing)"
+  [[ "${state}" == "running" ]] || fail "auth container stopped before becoming ready (state=${state})"
+  if fetch_200 "${auth_base_url}/healthz" "${tmpdir}/auth-healthz.json"; then
+    ready=1
+    break
+  fi
+  sleep 0.5
+done
+(( ready == 1 )) || fail "auth container /healthz did not return 200 within 20s"
+
+code="$(curl -sS --max-time 5 -o "${tmpdir}/auth-unauth.json" -w '%{http_code}' "${auth_base_url}/v1/health" 2>/dev/null || echo 000)"
+[[ "${code}" == "401" ]] || fail "unauthenticated /v1/health returned ${code}, want 401"
+
+code="$(curl -sS --max-time 5 -o "${tmpdir}/auth-admin-health.json" -w '%{http_code}' \
+  -H "Authorization: Bearer ${admin_token}" "${auth_base_url}/v1/health" 2>/dev/null || echo 000)"
+[[ "${code}" == "200" ]] || fail "admin-token /v1/health returned ${code}, want 200"
+
+code="$(curl -sS --max-time 5 -o "${tmpdir}/auth-create-token.json" -w '%{http_code}' \
+  -H "Authorization: Bearer ${admin_token}" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"smoke-standard"}' \
+  "${auth_base_url}/v1/tokens" 2>/dev/null || echo 000)"
+[[ "${code}" == "201" ]] || fail "POST /v1/tokens returned ${code}, want 201"
+standard_token="$(python3 -c '
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+token = data.get("token")
+if not isinstance(token, str) or not token.startswith("tok-"):
+    raise SystemExit(f"POST /v1/tokens did not return a plaintext token: {data!r}")
+print(token)
+' "${tmpdir}/auth-create-token.json")" || fail "POST /v1/tokens response validation failed"
+
+code="$(curl -sS --max-time 5 -o "${tmpdir}/auth-standard-health.json" -w '%{http_code}' \
+  -H "Authorization: Bearer ${standard_token}" "${auth_base_url}/v1/health" 2>/dev/null || echo 000)"
+[[ "${code}" == "200" ]] || fail "standard-token /v1/health returned ${code}, want 200"
+
+code="$(curl -sS --max-time 5 -o "${tmpdir}/auth-stats.json" -w '%{http_code}' \
+  -H "Authorization: Bearer ${admin_token}" "${auth_base_url}/v1/stats?since=24h" 2>/dev/null || echo 000)"
+[[ "${code}" == "200" ]] || fail "admin-token /v1/stats returned ${code}, want 200"
+
+code="$(curl -sS --max-time 5 -o "${tmpdir}/auth-errors.json" -w '%{http_code}' \
+  -H "Authorization: Bearer ${admin_token}" "${auth_base_url}/v1/errors?since=24h&limit=20" 2>/dev/null || echo 000)"
+[[ "${code}" == "200" ]] || fail "admin-token /v1/errors returned ${code}, want 200"
+
+fetch_200 "${auth_base_url}/" "${tmpdir}/auth-index.html" || fail "auth console shell / did not return 200"
+grep -q 'id="root"' "${tmpdir}/auth-index.html" || fail "auth console shell is missing its root mount"
+
+[[ "$(docker inspect --format '{{.State.Running}}' "${auth_container}")" == "true" ]] || fail "auth container is no longer running"
+
 size_bytes="$(docker image inspect --format '{{.Size}}' "${image}")"
 size_mb="$(python3 -c 'import sys; print(f"{int(sys.argv[1]) / 1e6:.1f}")' "${size_bytes}")"
 
-echo "docker-smoke: OK image=${image} size=${size_bytes} bytes (${size_mb} MB) port=${host_port} health=${health} providers=${provider_count}"
+echo "docker-smoke: OK image=${image} size=${size_bytes} bytes (${size_mb} MB) port=${host_port} auth_port=${auth_port} health=${health} providers=${provider_count}"

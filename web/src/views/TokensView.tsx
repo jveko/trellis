@@ -5,9 +5,10 @@ import { api, asApiError } from "../api";
 import { AdminUnlockDialog } from "../components/AdminUnlockDialog";
 import { StatusPill } from "../components/Badges";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { CopyButton } from "../components/CopyButton";
 import { CreateTokenDialog } from "../components/CreateTokenDialog";
+import { EnvTokenSetup } from "../components/EnvTokenGuidance";
 import { ErrorNotice } from "../components/ErrorNotice";
+import { RotateTokenDialog } from "../components/RotateTokenDialog";
 import {
   isCapabilityError,
   isForbiddenError,
@@ -17,8 +18,6 @@ import {
 } from "../queries";
 import type { TokenView } from "../types";
 import { formatInteger, formatTimestamp, pluralize, relativeTime } from "../utils";
-
-const ADMIN_COMMAND = "trellis tokens add --admin console";
 
 type PendingAction = "toggle" | "remove";
 
@@ -37,6 +36,7 @@ export function TokensView() {
   const [removeTarget, setRemoveTarget] = useState<TokenView | null>(null);
   const [removeError, setRemoveError] = useState("");
   const [removePending, setRemovePending] = useState(false);
+  const [rotateTarget, setRotateTarget] = useState<TokenView | null>(null);
   const mutationRef = useRef(0);
   const busyRef = useRef(false);
 
@@ -62,6 +62,7 @@ export function TokensView() {
       setRemoveTarget(null);
       setRemoveError("");
       setRemovePending(false);
+      setRotateTarget(null);
       setRowPending(null);
     }
   }, [showAdmin]);
@@ -119,6 +120,21 @@ export function TokensView() {
     setNotice("");
     setRemoveError("");
     setRemoveTarget(token);
+  }
+
+  function openRotate(token: TokenView) {
+    if (busyRef.current) return;
+    setActionError("");
+    setNotice("");
+    setRotateTarget(token);
+  }
+
+  function closeRotateDialog() {
+    setRotateTarget(null);
+  }
+
+  function handleRotated() {
+    setNotice("This browser is now using the replacement token. The previous token was revoked.");
   }
 
   function closeRemoveDialog() {
@@ -230,11 +246,10 @@ export function TokensView() {
               </div>
             </div>
             <div className="modal__section">
-              <span className="modal__label">Create an admin token</span>
-              <div className="endpoint-row">
-                <code>{ADMIN_COMMAND}</code>
-                <CopyButton value={ADMIN_COMMAND} label="Copy admin token command" />
-              </div>
+              <span className="modal__label">Configure an admin token</span>
+              <p className="modal__help">
+                <EnvTokenSetup short />
+              </p>
             </div>
             <div className="tokens-access__actions">
               <button
@@ -312,8 +327,7 @@ export function TokensView() {
                       <div className="callout__body">
                         <span className="callout__title">No API tokens yet.</span>
                         <span className="callout__detail">
-                          Use the Create token action above, or run{" "}
-                          <code>trellis tokens add &lt;name&gt;</code> in the CLI.
+                          Use the Create token action above to issue one.
                         </span>
                       </div>
                     </div>
@@ -342,6 +356,7 @@ export function TokensView() {
                             pendingAction={rowPending?.id === token.id ? rowPending.action : null}
                             onToggle={(next) => void toggleToken(next)}
                             onRemove={openRemove}
+                            onRotate={openRotate}
                           />
                         ))}
                       </tbody>
@@ -357,6 +372,12 @@ export function TokensView() {
             defaults={defaults}
             onClose={() => setCreateOpen(false)}
             onCreated={handleCreated}
+          />
+
+          <RotateTokenDialog
+            token={rotateTarget}
+            onClose={closeRotateDialog}
+            onRotated={handleRotated}
           />
 
           <ConfirmDialog
@@ -382,22 +403,27 @@ function TokenRow({
   pendingAction,
   onToggle,
   onRemove,
+  onRotate,
 }: {
   token: TokenView;
   activeAdminCount: number;
   pendingAction: PendingAction | null;
   onToggle: (token: TokenView) => void;
   onRemove: (token: TokenView) => void;
+  onRotate: (token: TokenView) => void;
 }) {
+  const envManaged = token.source === "env";
   const isLastActiveAdmin = token.active && token.role === "admin" && activeAdminCount <= 1;
   const selfLocked = token.is_current;
   const pending = pendingAction !== null;
-  const actionDisabled = selfLocked || isLastActiveAdmin || pending;
-  const disabledTitle = isLastActiveAdmin
-    ? "At least one active admin token is required."
-    : selfLocked
-      ? "You're using this token. Switch tokens to change it."
-      : undefined;
+  const actionDisabled = envManaged || selfLocked || isLastActiveAdmin || pending;
+  const disabledTitle = envManaged
+    ? "Managed by TRELLIS_ADMIN_TOKEN. Change or remove the environment variable instead."
+    : isLastActiveAdmin
+      ? "At least one active admin token is required."
+      : selfLocked
+        ? "You're using this token. Switch tokens to change it."
+        : undefined;
   const dailyLimit =
     token.effective_daily_limit === 0
       ? "Unlimited"
@@ -408,6 +434,11 @@ function TokenRow({
       <td data-label="Name">
         <div className="token-name">
           <strong className="token-name__text">{token.name}</strong>
+          {envManaged ? (
+            <span className="chip chip--outline" title="Managed by TRELLIS_ADMIN_TOKEN">
+              Env
+            </span>
+          ) : null}
           {token.is_current ? <span className="chip chip--accent">This token</span> : null}
         </div>
       </td>
@@ -449,6 +480,18 @@ function TokenRow({
       </td>
       <td data-label="Actions">
         <div className="token-actions">
+          {token.is_current && !envManaged ? (
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={() => onRotate(token)}
+              disabled={pending}
+              title="Create a replacement token with the same name, role, and limits."
+              aria-label={`Rotate token ${token.name}`}
+            >
+              Rotate
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn btn--secondary btn--sm"

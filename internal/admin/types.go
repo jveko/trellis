@@ -55,6 +55,7 @@ type TokenView struct {
 	Name                string  `json:"name"`
 	Role                string  `json:"role"`
 	Active              bool    `json:"active"`
+	Source              string  `json:"source"`
 	RPMLimit            int     `json:"rpm_limit"`
 	DailyLimit          int     `json:"daily_limit"`
 	EffectiveRPMLimit   int     `json:"effective_rpm_limit"`

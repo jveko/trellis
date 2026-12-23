@@ -13,10 +13,10 @@ import (
 
 func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: trellis tokens <list|add|enable|disable|remove>")
+		return fmt.Errorf("usage: trellisctl tokens <list|add|enable|disable|remove>")
 	}
 	if args[0] == "-h" || args[0] == "--help" {
-		_, _ = fmt.Fprintln(os.Stdout, "usage: trellis tokens <list|add|enable|disable|remove>")
+		_, _ = fmt.Fprintln(os.Stdout, "usage: trellisctl tokens <list|add|enable|disable|remove>")
 		return nil
 	}
 	subcommand := args[0]
@@ -31,7 +31,7 @@ func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error
 	switch subcommand {
 	case "list":
 		if len(rest) != 0 {
-			return fmt.Errorf("usage: trellis tokens list")
+			return fmt.Errorf("usage: trellisctl tokens list")
 		}
 		records, err := st.ListTokens()
 		if err != nil {
@@ -76,7 +76,7 @@ func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error
 			return err
 		}
 		if fs.NArg() != 1 {
-			return fmt.Errorf("usage: trellis tokens add [--admin] [-rpm N] [-daily N] <name>")
+			return fmt.Errorf("usage: trellisctl tokens add [--admin] [-rpm N] [-daily N] <name>")
 		}
 		if *rpm < 0 || *daily < 0 {
 			return fmt.Errorf("limits must not be negative")
@@ -92,13 +92,13 @@ func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error
 			}
 			return err
 		}
-		_, _ = fmt.Fprintf(os.Stdout, "created token %d (%s) role=%s\nrpm=%d daily=%d\n%s\nStore this token now; it will not be shown again in full. Restart `trellis serve` to apply.\n",
+		_, _ = fmt.Fprintf(os.Stdout, "created token %d (%s) role=%s\nrpm=%d daily=%d\n%s\nStore this token now; it will not be shown again in full. New tokens are usable on first presentation without a restart.\n",
 			record.ID, record.Name, record.Role, record.RPMLimit, record.DailyLimit, record.Token)
 		return nil
 
 	case "enable", "disable":
 		if len(rest) != 1 {
-			return fmt.Errorf("usage: trellis tokens %s <id>", subcommand)
+			return fmt.Errorf("usage: trellisctl tokens %s <id>", subcommand)
 		}
 		id, err := strconv.ParseInt(rest[0], 10, 64)
 		if err != nil {
@@ -109,6 +109,9 @@ func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error
 			if errors.Is(err, store.ErrTokenNotFound) {
 				return fmt.Errorf("token %d not found", id)
 			}
+			if errors.Is(err, store.ErrEnvManagedToken) {
+				return fmt.Errorf("token %d is env-managed; change or remove TRELLIS_ADMIN_TOKEN to %s it", id, subcommand)
+			}
 			if errors.Is(err, store.ErrLastAdminToken) {
 				return fmt.Errorf("cannot %s the last active admin token; create another admin token first", subcommand)
 			}
@@ -118,12 +121,12 @@ func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error
 		if record.Active {
 			state = "active"
 		}
-		_, _ = fmt.Fprintf(os.Stdout, "token %d (%s) is now %s; restart `trellis serve` to apply\n", record.ID, record.Name, state)
+		_, _ = fmt.Fprintf(os.Stdout, "token %d (%s) is now %s; restart the Trellis server to apply\n", record.ID, record.Name, state)
 		return nil
 
 	case "remove":
 		if len(rest) != 1 {
-			return fmt.Errorf("usage: trellis tokens remove <id>")
+			return fmt.Errorf("usage: trellisctl tokens remove <id>")
 		}
 		id, err := strconv.ParseInt(rest[0], 10, 64)
 		if err != nil {
@@ -133,12 +136,15 @@ func runTokens(dbPath string, defaultRPM, defaultDaily int, args []string) error
 			if errors.Is(err, store.ErrTokenNotFound) {
 				return fmt.Errorf("token %d not found", id)
 			}
+			if errors.Is(err, store.ErrEnvManagedToken) {
+				return fmt.Errorf("token %d is env-managed; change or remove TRELLIS_ADMIN_TOKEN to remove it", id)
+			}
 			if errors.Is(err, store.ErrLastAdminToken) {
 				return fmt.Errorf("cannot remove the last active admin token; create another admin token first")
 			}
 			return err
 		}
-		_, _ = fmt.Fprintf(os.Stdout, "removed token %d; restart `trellis serve` to apply\n", id)
+		_, _ = fmt.Fprintf(os.Stdout, "removed token %d; restart the Trellis server to apply\n", id)
 		return nil
 
 	default:

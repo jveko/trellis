@@ -21,6 +21,8 @@ const MapView = lazyRouteComponent(() => import("./views/MapView"), "MapView");
 const RouteView = lazyRouteComponent(() => import("./views/RouteView"), "RouteView");
 const ProvidersView = lazyRouteComponent(() => import("./views/ProvidersView"), "ProvidersView");
 const TokensView = lazyRouteComponent(() => import("./views/TokensView"), "TokensView");
+const StatsView = lazyRouteComponent(() => import("./views/StatsView"), "StatsView");
+const ErrorsView = lazyRouteComponent(() => import("./views/ErrorsView"), "ErrorsView");
 
 const rootRoute = createRootRoute({
   component: AppShell,
@@ -80,6 +82,18 @@ const tokensRoute = createRoute({
   component: TokensView,
 });
 
+const statsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/stats",
+  component: StatsView,
+});
+
+const errorsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/errors",
+  component: ErrorsView,
+});
+
 const routeTree = rootRoute.addChildren([
   indexRoute,
   searchRoute,
@@ -89,6 +103,8 @@ const routeTree = rootRoute.addChildren([
   routeExplanationRoute,
   providersRoute,
   tokensRoute,
+  statsRoute,
+  errorsRoute,
 ]);
 
 export const router = createRouter({

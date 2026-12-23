@@ -83,4 +83,3 @@ HEALTHCHECK --interval=30s --start-period=10s --timeout=3s --retries=3 \
   CMD ["/usr/local/bin/trellis", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/trellis"]
-CMD ["serve"]

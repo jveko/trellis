@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"math"
@@ -33,6 +34,7 @@ type Config struct {
 	KeyReenableAfter     time.Duration
 	DBPath               string
 	RequireAuth          bool
+	AdminToken           string
 	TokenRPMLimit        int
 	TokenDailyLimit      int
 	ExtractMaxTotalChars int
@@ -130,6 +132,11 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if v := strings.TrimSpace(getenv("TRELLIS_CURSOR_SECRET")); v != "" {
 		cfg.CursorSecret = v
+	}
+	if token, err := resolveAdminToken(getenv); err != nil {
+		return Config{}, err
+	} else {
+		cfg.AdminToken = token
 	}
 	if v := strings.TrimSpace(getenv("TRELLIS_NATIVE_ALLOWED_DOMAINS")); v != "" {
 		for part := range strings.SplitSeq(v, ",") {
@@ -279,6 +286,54 @@ func Load(getenv func(string) string) (Config, error) {
 		cfg.ProviderWeights[lower] = weight
 	}
 	return cfg, nil
+}
+
+// resolveAdminToken reads TRELLIS_ADMIN_TOKEN or TRELLIS_ADMIN_TOKEN_FILE,
+// validates the token shape, and never echoes the token in errors.
+func resolveAdminToken(getenv func(string) string) (string, error) {
+	const envName = "TRELLIS_ADMIN_TOKEN"
+	const fileEnvName = "TRELLIS_ADMIN_TOKEN_FILE"
+	fromEnv := strings.TrimSpace(getenv(envName))
+	filePath := strings.TrimSpace(getenv(fileEnvName))
+	if fromEnv != "" && filePath != "" {
+		return "", fmt.Errorf("%s and %s: set only one", envName, fileEnvName)
+	}
+	value := fromEnv
+	name := envName
+	if value == "" && filePath != "" {
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", fileEnvName, err)
+		}
+		value = strings.TrimSpace(string(data))
+		if value == "" {
+			return "", fmt.Errorf("%s: token file is empty", fileEnvName)
+		}
+		name = fileEnvName
+	}
+	if value == "" {
+		return "", nil
+	}
+	if !validAdminToken(value) {
+		return "", fmt.Errorf("%s: invalid admin token: must be \"tok-\" followed by base64url of 32 bytes", name)
+	}
+	return value, nil
+}
+
+func validAdminToken(token string) bool {
+	const prefix = "tok-"
+	if !strings.HasPrefix(token, prefix) {
+		return false
+	}
+	encoded := token[len(prefix):]
+	if len(encoded) != 43 {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(decoded) != 32 {
+		return false
+	}
+	return base64.RawURLEncoding.EncodeToString(decoded) == encoded
 }
 
 func parseDuration(getenv func(string) string, name string, def time.Duration, allowZero bool) (time.Duration, error) {

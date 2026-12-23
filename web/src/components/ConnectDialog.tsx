@@ -3,6 +3,7 @@ import { X } from "lucide-react";
 import type { UserRole } from "../types";
 import { buildCurl } from "../utils";
 import { CopyButton } from "./CopyButton";
+import { EnvTokenSetup } from "./EnvTokenGuidance";
 
 type TabId = "mcp" | "rest" | "access";
 
@@ -222,8 +223,8 @@ export function ConnectDialog({
             </div>
             {authRequired ? (
               <p className="modal__help">
-                Replace <code>&lt;token&gt;</code> with a value from <code>trellis tokens add</code>
-                .
+                Replace <code>&lt;token&gt;</code> with an API token created in the console under
+                API tokens, or the configured <code>TRELLIS_ADMIN_TOKEN</code>.
               </p>
             ) : (
               <p className="modal__help">
@@ -264,10 +265,8 @@ export function ConnectDialog({
                 </div>
                 <p className="modal__help">
                   The console stores the token in localStorage under <code>trellis.token</code>.
-                  Create or revoke tokens with <code>trellis tokens list</code> and{" "}
-                  <code>trellis tokens add</code> (use{" "}
-                  <code>trellis tokens add --admin &lt;name&gt;</code> for an admin token, or manage
-                  them in the console under API tokens).
+                  Create or revoke tokens in the console under API tokens. Need an admin token?{" "}
+                  <EnvTokenSetup short />
                 </p>
                 {hasToken ? (
                   <div>
@@ -319,9 +318,8 @@ export function ConnectDialog({
                       {role === "standard"
                         ? "The stored standard token can call the API but not manage keys or tokens. "
                         : ""}
-                      Key and token management still needs an admin token: create one with{" "}
-                      <code>trellis tokens add --admin console</code>, then unlock it on the
-                      Providers or API tokens page.
+                      Key and token management still needs an admin token. <EnvTokenSetup short />{" "}
+                      Then unlock it on the Providers or API tokens page.
                     </>
                   )}
                 </p>

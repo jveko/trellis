@@ -1,7 +1,10 @@
 package config_test
 
 import (
+	"encoding/base64"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -44,6 +47,7 @@ func TestLoadOverridesAllFields(t *testing.T) {
 		"TRELLIS_REQUEST_LOG_RETENTION":   "48h",
 		"TRELLIS_REQUEST_LOG_MAX_ROWS":    "500",
 		"TRELLIS_CURSOR_SECRET":           " cursor-secret ",
+		"TRELLIS_ADMIN_TOKEN":             " " + validAdminToken(9) + " ",
 		"TRELLIS_RESEARCH_PAGE_SIZE":      "10",
 		"TRELLIS_TAVILY_COST":             "0.01",
 		"TRELLIS_TAVILY_WEIGHT":           "1.5",
@@ -164,6 +168,9 @@ func TestLoadOverridesAllFields(t *testing.T) {
 	}
 	if cfg.CursorSecret != "cursor-secret" {
 		t.Fatalf("CursorSecret = %q, want cursor-secret", cfg.CursorSecret)
+	}
+	if cfg.AdminToken != validAdminToken(9) {
+		t.Fatalf("AdminToken = %q, want valid env admin token", cfg.AdminToken)
 	}
 	if cfg.ResearchPageSize != 10 {
 		t.Fatalf("ResearchPageSize = %d, want 10", cfg.ResearchPageSize)
@@ -721,4 +728,148 @@ func TestLoadRateLimitRetryBudget(t *testing.T) {
 	}); err == nil {
 		t.Fatal("Load() negative rate-limit retry budget error = nil, want error")
 	}
+}
+
+func validAdminToken(seed byte) string {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = seed + byte(i)
+	}
+	return "tok-" + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func TestAdminTokenFromEnv(t *testing.T) {
+	t.Parallel()
+	token := validAdminToken(1)
+	cfg, err := config.Load(fakeEnv(map[string]string{
+		"TRELLIS_ADMIN_TOKEN": "  " + token + "\n",
+	}))
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+	if cfg.AdminToken != token {
+		t.Fatalf("AdminToken = %q, want trimmed valid token", cfg.AdminToken)
+	}
+}
+
+func TestAdminTokenFromFileTrimsWhitespace(t *testing.T) {
+	t.Parallel()
+	token := validAdminToken(2)
+	path := filepath.Join(t.TempDir(), "admin-token")
+	if err := os.WriteFile(path, []byte("  "+token+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	cfg, err := config.Load(fakeEnv(map[string]string{
+		"TRELLIS_ADMIN_TOKEN_FILE": path,
+	}))
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+	if cfg.AdminToken != token {
+		t.Fatalf("AdminToken = %q, want token from file with whitespace trimmed", cfg.AdminToken)
+	}
+}
+
+func TestAdminTokenValidationRejectsInvalidValues(t *testing.T) {
+	t.Parallel()
+	valid := validAdminToken(3)
+	tests := []struct {
+		name  string
+		token string
+	}{
+		{name: "bad prefix", token: "bad-" + strings.TrimPrefix(valid, "tok-")},
+		{name: "missing prefix", token: strings.TrimPrefix(valid, "tok-")},
+		{name: "bad base64", token: "tok-" + strings.Repeat("!", 43)},
+		{name: "too short", token: "tok-" + base64.RawURLEncoding.EncodeToString(make([]byte, 31))},
+		{name: "too long", token: "tok-" + base64.RawURLEncoding.EncodeToString(make([]byte, 33))},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Load(fakeEnv(map[string]string{"TRELLIS_ADMIN_TOKEN": tc.token}))
+			if err == nil {
+				t.Fatalf("Load() error = nil for %s, want error", tc.name)
+			}
+			if !strings.Contains(err.Error(), "TRELLIS_ADMIN_TOKEN") {
+				t.Fatalf("error = %q, want to name TRELLIS_ADMIN_TOKEN", err)
+			}
+			if strings.Contains(err.Error(), tc.token) {
+				t.Fatalf("error = %q, leaked token value", err)
+			}
+		})
+	}
+}
+
+func TestAdminTokenBothEnvVarsRejected(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "admin-token")
+	if err := os.WriteFile(path, []byte(validAdminToken(4)), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	token := validAdminToken(5)
+	_, err := config.Load(fakeEnv(map[string]string{
+		"TRELLIS_ADMIN_TOKEN":      token,
+		"TRELLIS_ADMIN_TOKEN_FILE": path,
+	}))
+	if err == nil {
+		t.Fatal("Load() error = nil, want error when both env vars are set")
+	}
+	if !strings.Contains(err.Error(), "TRELLIS_ADMIN_TOKEN") || !strings.Contains(err.Error(), "TRELLIS_ADMIN_TOKEN_FILE") {
+		t.Fatalf("error = %q, want both env var names", err)
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("error = %q, leaked token value", err)
+	}
+}
+
+func TestAdminTokenFileErrors(t *testing.T) {
+	t.Parallel()
+	t.Run("missing file", func(t *testing.T) {
+		t.Parallel()
+		_, err := config.Load(fakeEnv(map[string]string{
+			"TRELLIS_ADMIN_TOKEN_FILE": filepath.Join(t.TempDir(), "does-not-exist"),
+		}))
+		if err == nil {
+			t.Fatal("Load() error = nil for missing token file, want error")
+		}
+		if !strings.Contains(err.Error(), "TRELLIS_ADMIN_TOKEN_FILE") {
+			t.Fatalf("error = %q, want to name TRELLIS_ADMIN_TOKEN_FILE", err)
+		}
+	})
+	t.Run("empty file", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "empty-token")
+		if err := os.WriteFile(path, []byte(" \n\t "), 0o600); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+		_, err := config.Load(fakeEnv(map[string]string{
+			"TRELLIS_ADMIN_TOKEN_FILE": path,
+		}))
+		if err == nil {
+			t.Fatal("Load() error = nil for empty token file, want error")
+		}
+		if !strings.Contains(err.Error(), "TRELLIS_ADMIN_TOKEN_FILE") {
+			t.Fatalf("error = %q, want to name TRELLIS_ADMIN_TOKEN_FILE", err)
+		}
+	})
+	t.Run("invalid file token", func(t *testing.T) {
+		t.Parallel()
+		secret := "not-a-valid-token"
+		path := filepath.Join(t.TempDir(), "bad-token")
+		if err := os.WriteFile(path, []byte(secret+"\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+		_, err := config.Load(fakeEnv(map[string]string{
+			"TRELLIS_ADMIN_TOKEN_FILE": path,
+		}))
+		if err == nil {
+			t.Fatal("Load() error = nil for invalid token file, want error")
+		}
+		if !strings.Contains(err.Error(), "TRELLIS_ADMIN_TOKEN_FILE") {
+			t.Fatalf("error = %q, want to name TRELLIS_ADMIN_TOKEN_FILE", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("error = %q, leaked token value", err)
+		}
+	})
 }

@@ -1055,3 +1055,54 @@ func TestAuditLogsExcludeSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenViewSourceManagedAndEnv(t *testing.T) {
+	mgr, st, _, _ := setupManager(t, nil)
+	ctx := context.Background()
+
+	created, err := mgr.CreateToken(ctx, 0, admin.TokenCreateRequest{Name: "managed-token"})
+	if err != nil {
+		t.Fatalf("CreateToken() error = %v", err)
+	}
+	if created.TokenMeta.Source != "managed" {
+		t.Fatalf("CreateToken() Source = %q, want managed", created.TokenMeta.Source)
+	}
+	list, err := mgr.ListTokens(0)
+	if err != nil {
+		t.Fatalf("ListTokens() error = %v", err)
+	}
+	if got := findTokenView(t, list, created.TokenMeta.ID); got.Source != "managed" {
+		t.Fatalf("ListTokens() managed Source = %q, want managed", got.Source)
+	}
+	if _, err := mgr.CreateToken(ctx, 0, admin.TokenCreateRequest{Name: "managed-admin", Role: "admin"}); err != nil {
+		t.Fatalf("CreateToken(admin) error = %v", err)
+	}
+
+	if _, err := st.ReconcileEnvAdminToken("tok-env-admin-for-test"); err != nil {
+		t.Fatalf("ReconcileEnvAdminToken() error = %v", err)
+	}
+	list, err = mgr.ListTokens(0)
+	if err != nil {
+		t.Fatalf("ListTokens() after reconcile error = %v", err)
+	}
+	var envView admin.TokenView
+	for _, view := range list.Tokens {
+		if view.Source == "env" {
+			envView = view
+			break
+		}
+	}
+	if envView.ID == 0 || envView.Name != "env-admin" || envView.Role != store.TokenRoleAdmin ||
+		!envView.Active || envView.Source != "env" {
+		t.Fatalf("env token view = %+v, want active env-sourced admin", envView)
+	}
+	if got := findTokenView(t, list, created.TokenMeta.ID); got.Source != "managed" || !got.Active {
+		t.Fatalf("managed token view after env reconcile = %+v, want active managed", got)
+	}
+	if _, err := mgr.SetTokenActive(ctx, 0, envView.ID, false); !errors.Is(err, store.ErrEnvManagedToken) {
+		t.Fatalf("SetTokenActive(env, false) error = %v, want ErrEnvManagedToken", err)
+	}
+	if err := mgr.DeleteToken(ctx, 0, envView.ID); !errors.Is(err, store.ErrEnvManagedToken) {
+		t.Fatalf("DeleteToken(env) error = %v, want ErrEnvManagedToken", err)
+	}
+}

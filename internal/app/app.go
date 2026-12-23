@@ -89,6 +89,15 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		}
 	}()
 
+	reconciled, err := st.ReconcileEnvAdminToken(cfg.AdminToken)
+	if err != nil {
+		return nil, fmt.Errorf("reconcile env admin token: %w", err)
+	}
+	if reconciled.Created || reconciled.Updated || reconciled.Disabled > 0 {
+		logger.Info("reconciled environment admin token",
+			"created", reconciled.Created, "updated", reconciled.Updated, "disabled", reconciled.Disabled)
+	}
+
 	if deleted, err := st.PruneRequestLogs(cfg.RequestLogRetention, cfg.RequestLogMaxRows); err != nil {
 		logger.Warn("prune request log failed", "error", err)
 	} else if deleted > 0 {
@@ -573,6 +582,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Researcher:     researchAgg,
 		Mapper:         mapAgg,
 		Admin:          manager,
+		RequestLogs:    st,
 		MCPHandler:     mcpHandler,
 		Health:         healthFn,
 		Auth:           authGuard,

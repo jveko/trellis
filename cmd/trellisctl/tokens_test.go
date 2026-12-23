@@ -1,6 +1,8 @@
 package main
 
 import (
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -87,4 +89,26 @@ func TestRunTokensAdminRoleAndLastAdminGuard(t *testing.T) {
 	if !strings.Contains(out, "now disabled") {
 		t.Fatalf("tokens disable output missing now disabled:\n%s", out)
 	}
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error = %v", err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	defer func() { _ = r.Close() }()
+
+	runErr := fn()
+	if err := w.Close(); err != nil {
+		t.Fatalf("close stdout pipe error = %v", err)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read stdout pipe error = %v", err)
+	}
+	return string(out), runErr
 }

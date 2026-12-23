@@ -21,6 +21,24 @@ builds:
       - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.buildDate={{.Date}}
     mod_timestamp: '{{ .CommitTimestamp }}'
 
+  - id: trellisctl
+    main: ./cmd/trellisctl
+    binary: trellisctl
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+      - -buildvcs=false
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.buildDate={{.Date}}
+    mod_timestamp: '{{ .CommitTimestamp }}'
+
   - id: trellis-eval
     main: ./cmd/trellis-eval
     binary: trellis-eval

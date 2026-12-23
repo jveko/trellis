@@ -23,7 +23,7 @@ var keyedProviders = func() map[string]struct{} {
 
 func runKeys(dbPath string, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: trellis keys <list|add|enable|disable|remove>")
+		return fmt.Errorf("usage: trellisctl keys <list|add|enable|disable|remove>")
 	}
 	subcommand := args[0]
 	rest := args[1:]
@@ -38,7 +38,7 @@ func runKeys(dbPath string, args []string) error {
 	case "list":
 		provider := ""
 		if len(rest) > 1 {
-			return fmt.Errorf("usage: trellis keys list [provider]")
+			return fmt.Errorf("usage: trellisctl keys list [provider]")
 		}
 		if len(rest) == 1 {
 			provider = rest[0]
@@ -71,7 +71,7 @@ func runKeys(dbPath string, args []string) error {
 
 	case "add":
 		if len(rest) < 2 || len(rest) > 3 {
-			return fmt.Errorf("usage: trellis keys add <provider> <key|-> [label]")
+			return fmt.Errorf("usage: trellisctl keys add <provider> <key|-> [label]")
 		}
 		providerName := strings.ToLower(strings.TrimSpace(rest[0]))
 		if _, ok := keyedProviders[providerName]; !ok {
@@ -96,13 +96,13 @@ func runKeys(dbPath string, args []string) error {
 			}
 			return err
 		}
-		_, _ = fmt.Fprintf(os.Stdout, "added key %d for %s (key=%s); restart `trellis serve` to apply\n",
+		_, _ = fmt.Fprintf(os.Stdout, "added key %d for %s (key=%s); restart the Trellis server to apply\n",
 			record.ID, record.Provider, maskKey(record.Key))
 		return nil
 
 	case "enable", "disable":
 		if len(rest) != 1 {
-			return fmt.Errorf("usage: trellis keys %s <id>", subcommand)
+			return fmt.Errorf("usage: trellisctl keys %s <id>", subcommand)
 		}
 		id, err := strconv.ParseInt(rest[0], 10, 64)
 		if err != nil {
@@ -119,13 +119,13 @@ func runKeys(dbPath string, args []string) error {
 		if record.Active {
 			state = "active"
 		}
-		_, _ = fmt.Fprintf(os.Stdout, "key %d (%s) is now %s; restart `trellis serve` to apply\n",
+		_, _ = fmt.Fprintf(os.Stdout, "key %d (%s) is now %s; restart the Trellis server to apply\n",
 			record.ID, record.Provider, state)
 		return nil
 
 	case "remove":
 		if len(rest) != 1 {
-			return fmt.Errorf("usage: trellis keys remove <id>")
+			return fmt.Errorf("usage: trellisctl keys remove <id>")
 		}
 		id, err := strconv.ParseInt(rest[0], 10, 64)
 		if err != nil {
@@ -137,7 +137,7 @@ func runKeys(dbPath string, args []string) error {
 			}
 			return err
 		}
-		_, _ = fmt.Fprintf(os.Stdout, "removed key %d; restart `trellis serve` to apply\n", id)
+		_, _ = fmt.Fprintf(os.Stdout, "removed key %d; restart the Trellis server to apply\n", id)
 		return nil
 
 	default:

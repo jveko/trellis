@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -4272,4 +4273,119 @@ func TestAppAdminTokenRevocationAndRole(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("second admin search status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
 	}
+}
+
+func testEnvAdminToken(seed byte) string {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = seed + byte(i)
+	}
+	return "tok-" + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func TestAppEnvAdminTokenGrantsAdminAccess(t *testing.T) {
+	t.Parallel()
+	token := testEnvAdminToken(7)
+	cfg := loadTestConfig(t, map[string]string{
+		"TRELLIS_REQUIRE_AUTH": "true",
+		"TRELLIS_ADMIN_TOKEN":  token,
+	})
+	application := newTestApp(t, cfg, "test")
+	handler := application.Handler()
+	headers := map[string]string{"Authorization": "Bearer " + token}
+
+	for _, path := range []string{"/v1/keys", "/v1/tokens"} {
+		rec := doJSONRequestWithHeaders(t, handler, http.MethodGet, path, nil, headers)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s with env admin token status = %d, want 200; body: %s", path, rec.Code, rec.Body.Bytes())
+		}
+	}
+	rec := doJSONRequestWithHeaders(t, handler, http.MethodGet, "/v1/tokens", nil, headers)
+	var list admin.TokenList
+	decodeJSON(t, rec.Body.Bytes(), &list)
+	if len(list.Tokens) != 1 {
+		t.Fatalf("ListTokens() = %+v, want one env admin token", list.Tokens)
+	}
+	got := list.Tokens[0]
+	if got.Name != "env-admin" || got.Role != store.TokenRoleAdmin || !got.Active || got.Source != "env" {
+		t.Fatalf("env admin token view = %+v", got)
+	}
+}
+
+func TestAppEnvAdminReconcileKeepsManagedAdmin(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "trellis.db")
+	firstEnv := testEnvAdminToken(1)
+	secondEnv := testEnvAdminToken(2)
+
+	cfgA := loadTestConfig(t, map[string]string{
+		"TRELLIS_DB_PATH":      dbPath,
+		"TRELLIS_REQUIRE_AUTH": "true",
+		"TRELLIS_ADMIN_TOKEN":  firstEnv,
+	})
+	appA, closeA := openApp(t, cfgA, "test")
+	handlerA := appA.Handler()
+	createRec := doJSONRequestWithHeaders(t, handlerA, http.MethodPost, "/v1/tokens",
+		map[string]any{"name": "ui-admin", "role": "admin"},
+		map[string]string{"Authorization": "Bearer " + firstEnv})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/tokens status = %d, want 201; body: %s", createRec.Code, createRec.Body.Bytes())
+	}
+	var created admin.TokenCreateResult
+	decodeJSON(t, createRec.Body.Bytes(), &created)
+	if created.Token == "" || created.TokenMeta.Role != store.TokenRoleAdmin || created.TokenMeta.Source != "managed" {
+		t.Fatalf("created token = %+v, want managed admin", created)
+	}
+	closeA()
+
+	cfgB := loadTestConfig(t, map[string]string{
+		"TRELLIS_DB_PATH":      dbPath,
+		"TRELLIS_REQUIRE_AUTH": "true",
+		"TRELLIS_ADMIN_TOKEN":  secondEnv,
+	})
+	appB, closeB := openApp(t, cfgB, "test")
+	defer closeB()
+	handlerB := appB.Handler()
+
+	managedHeaders := map[string]string{"Authorization": "Bearer " + created.Token}
+	if rec := doJSONRequestWithHeaders(t, handlerB, http.MethodGet, "/v1/keys", nil, managedHeaders); rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/keys with managed admin after env boot status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+	}
+	listRec := doJSONRequestWithHeaders(t, handlerB, http.MethodGet, "/v1/tokens", nil, managedHeaders)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/tokens with managed admin after env boot status = %d, want 200; body: %s", listRec.Code, listRec.Body.Bytes())
+	}
+	var list admin.TokenList
+	decodeJSON(t, listRec.Body.Bytes(), &list)
+	managed := findAppTokenView(t, list, created.TokenMeta.ID)
+	if managed.Source != "managed" || !managed.Active || managed.Role != store.TokenRoleAdmin {
+		t.Fatalf("managed admin after unrelated env boot = %+v, want active managed admin", managed)
+	}
+	activeEnv := 0
+	for _, view := range list.Tokens {
+		if view.Source == "env" && view.Active {
+			activeEnv++
+			if view.Name != "env-admin" || view.Role != store.TokenRoleAdmin {
+				t.Fatalf("active env token view = %+v", view)
+			}
+		}
+	}
+	if activeEnv != 1 {
+		t.Fatalf("active env admin tokens = %d, want 1 in %+v", activeEnv, list.Tokens)
+	}
+	oldHeaders := map[string]string{"Authorization": "Bearer " + firstEnv}
+	if rec := doJSONRequestWithHeaders(t, handlerB, http.MethodGet, "/v1/keys", nil, oldHeaders); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /v1/keys with rotated env token status = %d, want 401; body: %s", rec.Code, rec.Body.Bytes())
+	}
+}
+
+func findAppTokenView(t *testing.T, list admin.TokenList, id int64) admin.TokenView {
+	t.Helper()
+	for _, view := range list.Tokens {
+		if view.ID == id {
+			return view
+		}
+	}
+	t.Fatalf("token %d not found in %+v", id, list.Tokens)
+	return admin.TokenView{}
 }

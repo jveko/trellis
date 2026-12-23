@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CircleCheck, Plus, RefreshCw } from "lucide-react";
 import { AdminUnlockDialog } from "../components/AdminUnlockDialog";
 import { healthStatusLabel, healthStatusTone, StatusPill } from "../components/Badges";
+import { EnvTokenSetup } from "../components/EnvTokenGuidance";
 import { ErrorNotice } from "../components/ErrorNotice";
 import { ProviderKeysDialog } from "../components/ProviderKeysDialog";
 import { useCapabilityRecovery, useHealth, useKeysQuery, useMe } from "../queries";
@@ -117,7 +118,7 @@ export function ProvidersView() {
           <div className="callout__body">
             <span className="callout__title">Admin access is needed to manage provider keys.</span>
             <span className="callout__detail">
-              Create one with <code>trellis tokens add --admin console</code>, then unlock.
+              <EnvTokenSetup short />
             </span>
           </div>
           <button

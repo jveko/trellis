@@ -3,6 +3,7 @@ import type {
   CreateTokenRequest,
   CreateTokenResponse,
   ErrorPayload,
+  ErrorsResponse,
   ExtractRequest,
   ExtractResponse,
   HealthResponse,
@@ -16,6 +17,7 @@ import type {
   RouteExplanation,
   SearchRequest,
   SearchResponse,
+  StatsResponse,
   TokenView,
   TokensResponse,
 } from "./types";
@@ -194,8 +196,49 @@ export const api = {
         silentUnauthorized: true,
       }),
 
-    remove: (id: number) =>
-      request<void>(`/v1/tokens/${id}`, { method: "DELETE", silentUnauthorized: true }),
+    remove: (id: number, opts: { tokenOverride?: string } = {}) =>
+      request<void>(`/v1/tokens/${id}`, {
+        method: "DELETE",
+        silentUnauthorized: true,
+        tokenOverride: opts.tokenOverride,
+      }),
+  },
+
+  stats: (opts: { since?: string; signal?: AbortSignal } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.since) params.set("since", opts.since);
+    const query = params.toString();
+    return request<StatsResponse>(`/v1/stats${query ? `?${query}` : ""}`, {
+      silentUnauthorized: true,
+      signal: opts.signal,
+    });
+  },
+
+  errors: (
+    filters: {
+      since?: string;
+      limit?: number;
+      status?: string;
+      code?: string;
+      path?: string;
+      tool?: string;
+      provider?: string;
+      signal?: AbortSignal;
+    } = {},
+  ) => {
+    const params = new URLSearchParams();
+    if (filters.since) params.set("since", filters.since);
+    if (filters.limit !== undefined) params.set("limit", String(filters.limit));
+    if (filters.status) params.set("status", filters.status);
+    if (filters.code) params.set("code", filters.code);
+    if (filters.path) params.set("path", filters.path);
+    if (filters.tool) params.set("tool", filters.tool);
+    if (filters.provider) params.set("provider", filters.provider);
+    const query = params.toString();
+    return request<ErrorsResponse>(`/v1/errors${query ? `?${query}` : ""}`, {
+      silentUnauthorized: true,
+      signal: filters.signal,
+    });
   },
 
   search: (req: SearchRequest, signal?: AbortSignal) =>

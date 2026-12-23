@@ -11,7 +11,8 @@ ldflags="-s -w -X main.version=${version} -X main.commit=${commit} -X main.build
 mkdir -p bin
 
 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$ldflags" -o bin/trellis ./cmd/trellis
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$ldflags" -o bin/trellisctl ./cmd/trellisctl
 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$ldflags" -o bin/trellis-eval ./cmd/trellis-eval
 
 echo "built trellis ${version} (commit ${commit}, built ${build_date})"
-ls -lh bin/trellis bin/trellis-eval
+ls -lh bin/trellis bin/trellisctl bin/trellis-eval

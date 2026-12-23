@@ -3,7 +3,9 @@ import { Outlet, useRouter, useRouterState } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
+  BarChart3,
   BookOpenText,
+  CircleAlert,
   FileText,
   KeyRound,
   Menu,
@@ -32,7 +34,16 @@ import { AuthGate } from "./AuthGate";
 import { BrandLockup } from "./Brand";
 import { ConnectDialog } from "./ConnectDialog";
 
-type NavPath = "/search" | "/extract" | "/research" | "/map" | "/route" | "/providers" | "/tokens";
+type NavPath =
+  | "/search"
+  | "/extract"
+  | "/research"
+  | "/map"
+  | "/route"
+  | "/providers"
+  | "/tokens"
+  | "/stats"
+  | "/errors";
 
 type NavItem = {
   to: NavPath;
@@ -49,6 +60,8 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/route", label: "Route", icon: RouteIcon, section: "workspace" },
   { to: "/providers", label: "Providers", icon: Activity, section: "system" },
   { to: "/tokens", label: "API tokens", icon: ShieldCheck, section: "system" },
+  { to: "/stats", label: "Stats", icon: BarChart3, section: "system" },
+  { to: "/errors", label: "Errors", icon: CircleAlert, section: "system" },
 ];
 
 const TITLES: Record<string, string> = {
@@ -59,6 +72,8 @@ const TITLES: Record<string, string> = {
   "/route": "Route",
   "/providers": "Providers",
   "/tokens": "API tokens",
+  "/stats": "Request stats",
+  "/errors": "Error log",
 };
 
 const AUTH_FLAG_KEY = "trellis.auth-required";

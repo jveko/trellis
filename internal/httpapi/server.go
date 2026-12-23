@@ -76,6 +76,7 @@ type Options struct {
 	RouteExplainer RouteExplainer
 	Mapper         Mapper
 	Admin          Admin
+	RequestLogs    RequestLogReader
 	MCPHandler     http.Handler
 	Health         func(context.Context) []provider.HealthStatus
 	Auth           *tokenauth.Guard
@@ -103,7 +104,12 @@ func New(opts Options) *Server {
 
 func isAdminPath(path string) bool {
 	return path == "/v1/keys" || strings.HasPrefix(path, "/v1/keys/") ||
-		path == "/v1/tokens" || strings.HasPrefix(path, "/v1/tokens/")
+		path == "/v1/tokens" || strings.HasPrefix(path, "/v1/tokens/") ||
+		path == "/v1/stats" || path == "/v1/errors"
+}
+
+func isRequestLogPath(path string) bool {
+	return path == "/v1/stats" || path == "/v1/errors"
 }
 
 // isAdminMutation reports whether method mutates admin resources and therefore
@@ -167,7 +173,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if isAdminPath(path) {
 		cw.Header().Set("Cache-Control", "no-store")
-		if s.opts.Admin == nil || s.opts.Auth == nil {
+		depMissing := s.opts.Admin == nil
+		if isRequestLogPath(path) {
+			depMissing = s.opts.RequestLogs == nil
+		}
+		if depMissing || s.opts.Auth == nil {
 			writeError(r.Context(), cw, http.StatusNotFound, "not_found", "not found")
 			return
 		}

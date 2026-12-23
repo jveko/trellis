@@ -100,6 +100,18 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		default:
 			methodNotAllowed(ctx, w, "GET, POST")
 		}
+	case path == "/v1/stats":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(ctx, w, "GET")
+			return
+		}
+		s.handleStats(w, r)
+	case path == "/v1/errors":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(ctx, w, "GET")
+			return
+		}
+		s.handleErrors(w, r)
 	case strings.HasPrefix(path, "/v1/tokens/"):
 		id, ok := parseAdminID(strings.TrimPrefix(path, "/v1/tokens/"))
 		if !ok {
@@ -296,6 +308,8 @@ func (s *Server) writeAdminError(ctx context.Context, w http.ResponseWriter, err
 		writeError(ctx, w, http.StatusNotFound, "key_not_found", "key not found")
 	case errors.Is(err, admin.ErrEnvManagedKey):
 		writeError(ctx, w, http.StatusConflict, "env_managed_key", "this key is set by an environment variable; remove it from the environment or disable it")
+	case errors.Is(err, store.ErrEnvManagedToken):
+		writeError(ctx, w, http.StatusConflict, "env_managed_token", "this token is managed by the environment; change or remove TRELLIS_ADMIN_TOKEN and restart")
 	case errors.Is(err, store.ErrTokenNotFound):
 		writeError(ctx, w, http.StatusNotFound, "token_not_found", "token not found")
 	case errors.Is(err, store.ErrLastAdminToken):

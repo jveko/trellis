@@ -25,11 +25,11 @@ run = "bash -c 'cd web && [ -d node_modules ] || npm ci --no-audit --no-fund; np
 [tasks.build]
 description = "Build the web console and production binaries (trimmed, no debug info)"
 depends = ["ui:build"]
-run = "CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o bin/trellis ./cmd/trellis && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o bin/trellis-eval ./cmd/trellis-eval"
+run = "CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o bin/trellis ./cmd/trellis && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o bin/trellisctl ./cmd/trellisctl && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o bin/trellis-eval ./cmd/trellis-eval"
 
 [tasks.dev]
 description = "Run the server locally with race detector"
-run = "go run -race ./cmd/trellis serve"
+run = "go run -race ./cmd/trellis"
 
 [tasks.test]
 description = "Run all tests"

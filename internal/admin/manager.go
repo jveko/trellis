@@ -306,11 +306,16 @@ func (m *Manager) tokenView(rec store.TokenRecord, actor int64) TokenView {
 	if effectiveDaily == 0 {
 		effectiveDaily = m.defaultDaily
 	}
+	source := "managed"
+	if rec.Source == "env" {
+		source = "env"
+	}
 	return TokenView{
 		ID:                  rec.ID,
 		Name:                rec.Name,
 		Role:                rec.Role,
 		Active:              rec.Active,
+		Source:              source,
 		RPMLimit:            rec.RPMLimit,
 		DailyLimit:          rec.DailyLimit,
 		EffectiveRPMLimit:   effectiveRPM,

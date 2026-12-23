@@ -4,6 +4,7 @@ import { api, asApiError } from "../api";
 import type { Theme } from "../theme";
 import { BrandLockup, LatticeArt } from "./Brand";
 import { CopyButton } from "./CopyButton";
+import { EnvTokenSetup } from "./EnvTokenGuidance";
 
 type AuthGateProps = {
   onUnlock: (token: string) => void;
@@ -148,8 +149,7 @@ export function AuthGate({ onUnlock, theme, onToggleTheme }: AuthGateProps) {
 
           <div className="auth-hint">
             <p>
-              Create or manage tokens from the CLI: <code>trellis tokens add console</code> (use{" "}
-              <code>--admin</code> for key and token management).
+              Need a token? <EnvTokenSetup short />
             </p>
           </div>
 
