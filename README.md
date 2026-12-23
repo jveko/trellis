@@ -558,3 +558,7 @@ mise run pgo:build    # production build with default.pgo applied automatically
 6. Extend routing capability/blend lists in `internal/search/routing.go` only if the provider should participate in `balanced`/`verify`/`deep`/`max` (max automatically includes every configured search provider).
 
 `httpapi` and `mcp` encoders/tools require no changes for a new provider.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
