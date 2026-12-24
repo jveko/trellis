@@ -684,6 +684,16 @@ func extractRetryAfter(resp *extract.Response) int {
 	return retryAfter
 }
 
+const (
+	minResearchMaxPageChars  = 1
+	maxResearchMaxPageChars  = 50000
+	researchMaxPageCharsHint = "provide an integer from 1 to 50000"
+)
+
+func writeInvalidResearchMaxPageChars(ctx context.Context, w http.ResponseWriter, message string) {
+	writeErrorHintParam(ctx, w, http.StatusBadRequest, "invalid_request", message, researchMaxPageCharsHint, "max_page_chars")
+}
+
 func (s *Server) handleResearchPost(w http.ResponseWriter, r *http.Request) {
 	if s.opts.Researcher == nil {
 		writeError(r.Context(), w, http.StatusServiceUnavailable, "unavailable", "research is not configured")
@@ -699,6 +709,21 @@ func (s *Server) handleResearchPost(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(r.Context(), w, http.StatusBadRequest, "invalid_request", "failed to read request body")
 		return
+	}
+	var maxPageCharsProbe struct {
+		MaxPageChars jsontext.Value `json:"max_page_chars"`
+	}
+	if err := json.Unmarshal(body, &maxPageCharsProbe); err == nil &&
+		len(maxPageCharsProbe.MaxPageChars) > 0 && string(maxPageCharsProbe.MaxPageChars) != "null" {
+		var n int
+		if err := json.Unmarshal(maxPageCharsProbe.MaxPageChars, &n); err != nil {
+			writeInvalidResearchMaxPageChars(r.Context(), w, "max_page_chars must be an integer")
+			return
+		}
+		if n < minResearchMaxPageChars || n > maxResearchMaxPageChars {
+			writeInvalidResearchMaxPageChars(r.Context(), w, "max_page_chars must be between 1 and 50000")
+			return
+		}
 	}
 	var req research.Request
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -742,6 +767,18 @@ func (s *Server) handleResearchGet(w http.ResponseWriter, r *http.Request) {
 			*item.dst = n
 		}
 	}
+	if raw := q.Get("max_page_chars"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			writeInvalidResearchMaxPageChars(r.Context(), w, "max_page_chars must be an integer")
+			return
+		}
+		if n < minResearchMaxPageChars || n > maxResearchMaxPageChars {
+			writeInvalidResearchMaxPageChars(r.Context(), w, "max_page_chars must be between 1 and 50000")
+			return
+		}
+		req.MaxPageChars = n
+	}
 	synthesize, err := boolQuery(q, "synthesize", false)
 	if err != nil {
 		writeError(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -755,9 +792,10 @@ func (s *Server) doResearch(w http.ResponseWriter, r *http.Request, req research
 	resp, err := s.opts.Researcher.Research(r.Context(), req)
 	if err != nil {
 		var (
-			allFailed      *search.AllFailedError
-			unknownSearch  *search.UnknownProviderError
-			unknownExtract *extract.UnknownProviderError
+			allFailed           *search.AllFailedError
+			unknownSearch       *search.UnknownProviderError
+			unknownExtract      *extract.UnknownProviderError
+			invalidContinuation *research.InvalidContinuationError
 		)
 		switch {
 		case errors.Is(err, research.ErrInvalidCursor):
@@ -774,6 +812,8 @@ func (s *Server) doResearch(w http.ResponseWriter, r *http.Request, req research
 			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "use strategy=auto, fast, balanced, verify, or deep")
 		case errors.Is(err, research.ErrSynthesizeWithCursor):
 			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "start a new research request without a cursor or omit synthesize")
+		case errors.As(err, &invalidContinuation):
+			writeErrorHintParam(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), invalidContinuation.Hint(), invalidContinuation.Param)
 		case errors.As(err, &allFailed):
 			writeAPIError(r.Context(), w, http.StatusBadGateway, apiErrorEnvelope{
 				Code:              "provider_error",

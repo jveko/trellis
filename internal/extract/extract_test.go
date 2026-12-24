@@ -852,6 +852,173 @@ func TestExtractCappedShortContentQualityGate(t *testing.T) {
 	})
 }
 
+func TestExtractSoftNotFoundQualityGate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("short not-found shells rejected as not_found", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			title   string
+			content string
+		}{
+			{
+				name:    "title 404 not found",
+				title:   "404 Not Found",
+				content: "The page you requested could not be found. Check the URL and try again.",
+			},
+			{
+				name:    "title page not found",
+				title:   "Page not found · Example",
+				content: "Sorry, we couldn't find that page. Return to the homepage to keep browsing.",
+			},
+			{
+				name:    "content-only 404 shell",
+				content: "404 Not Found\n\nThe page you requested could not be found.",
+			},
+			{
+				name:    "content-only missing page shell",
+				content: "Oops! That page doesn't exist or is private. Try searching for something else instead.",
+			},
+			{
+				name:    "exact title shell with neutral body",
+				title:   "404 Not Found",
+				content: "The requested resource is not available at this address right now.",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				stub := &stubExtractProvider{name: "hosted", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+					return provider.ExtractResult{URL: "https://example.com/missing", Title: tc.title, Content: tc.content}, nil
+				}}
+				agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+				resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{"https://example.com/missing"}})
+				if err != nil {
+					t.Fatalf("Extract() error = %v", err)
+				}
+				if len(resp.Results) != 0 || len(resp.Errors) != 1 {
+					t.Fatalf("results=%+v errors=%+v, want one not_found error", resp.Results, resp.Errors)
+				}
+				ue := resp.Errors[0]
+				if ue.Code != provider.ErrorCodeNotFound || ue.Retryable {
+					t.Fatalf("error code = %s retryable=%v, want non-retryable not_found", ue.Code, ue.Retryable)
+				}
+				if !strings.Contains(ue.Error, "soft 404") || !strings.Contains(ue.Hint, "verify the URL") {
+					t.Fatalf("error=%q hint=%q, want soft 404 message and verify hint", ue.Error, ue.Hint)
+				}
+				if len(ue.Attempts) != 1 || ue.Attempts[0].Code != provider.ErrorCodeNotFound ||
+					!strings.Contains(ue.Attempts[0].Message, "soft 404") {
+					t.Fatalf("attempts = %+v, want one soft 404 not_found attempt", ue.Attempts)
+				}
+			})
+		}
+	})
+
+	t.Run("soft 404 tries the next provider", func(t *testing.T) {
+		t.Parallel()
+		shell := &stubExtractProvider{name: "first", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: "https://example.com/page", Title: "Page Not Found", Content: "The page you requested could not be found."}, nil
+		}}
+		good := &stubExtractProvider{name: "second", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: "https://example.com/page", Content: goodExtractContent}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{shell, good}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{"https://example.com/page"}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 || resp.Results[0].Provider != "second" {
+			t.Fatalf("results=%+v errors=%+v, want fallback result from second provider", resp.Results, resp.Errors)
+		}
+	})
+
+	t.Run("short documentation about HTTP 404 is not rejected", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			title   string
+			content string
+		}{
+			{
+				name:  "MDN-style title and substantive content",
+				title: "404 Not Found - HTTP | MDN",
+				content: strings.Repeat(
+					"The HTTP 404 Not Found status code indicates that the origin server did not find a current representation for the target resource. "+
+						"Servers return it when a client requests a path that has no mapped handler. ",
+					2),
+			},
+			{
+				name:  "404 errors explained title and substantive content",
+				title: "404 errors explained",
+				content: strings.Repeat(
+					"A 404 error means the server could not find the requested resource. "+
+						"Common causes include broken links, moved documents, and deleted content. ",
+					2),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				stub := &stubExtractProvider{name: "hosted", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+					return provider.ExtractResult{
+						URL:     "https://docs.example.com/404",
+						Title:   tc.title,
+						Content: tc.content,
+					}, nil
+				}}
+				agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+				resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{"https://docs.example.com/404"}})
+				if err != nil {
+					t.Fatalf("Extract() error = %v", err)
+				}
+				if len(resp.Errors) != 0 || len(resp.Results) != 1 || resp.Results[0].Content != tc.content {
+					t.Fatalf("results=%+v errors=%+v, want documentation accepted", resp.Results, resp.Errors)
+				}
+			})
+		}
+	})
+
+	t.Run("long HTTP 404 documentation is not rejected", func(t *testing.T) {
+		t.Parallel()
+		content := "404 Not Found\n\n" + strings.Repeat(
+			"The HTTP 404 Not Found status code indicates that the origin server did not find a current representation for the target resource. "+
+				"Servers and clients should treat this response as a missing resource, and documentation pages often explain it in detail. ",
+			20)
+		stub := &stubExtractProvider{name: "hosted", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{
+				URL:     "https://docs.example.com/http/404",
+				Title:   "HTTP 404 Not Found - HTTP | MDN",
+				Content: content,
+			}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{"https://docs.example.com/http/404"}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 || resp.Results[0].Content != content {
+			t.Fatalf("results=%+v errors=%+v, want long documentation accepted", resp.Results, resp.Errors)
+		}
+	})
+
+	t.Run("short documentation mentioning HTTP 404 is not rejected", func(t *testing.T) {
+		t.Parallel()
+		content := "HTTP 404 means the requested resource was not found on the server."
+		stub := &stubExtractProvider{name: "hosted", fn: func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: "https://docs.example.com/status", Title: "HTTP status codes", Content: content}, nil
+		}}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{"https://docs.example.com/status"}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 {
+			t.Fatalf("results=%+v errors=%+v, want short documentation accepted", resp.Results, resp.Errors)
+		}
+	})
+}
+
 func TestExtractTruncationMetadataAndTitleFallback(t *testing.T) {
 	t.Parallel()
 
@@ -2587,12 +2754,35 @@ func TestExtractCapabilityNegotiation(t *testing.T) {
 			t.Fatalf("native calls = %d, want 0", calls.Load())
 		}
 
-		explicit := extract.Request{URLs: []string{pageURL}, Provider: "native", Schema: schema}
-		_, err := agg.Extract(context.Background(), explicit)
-		var inv *extract.InvalidRequestError
-		if !errors.As(err, &inv) || !strings.Contains(inv.Message, `provider "native"`) ||
-			!strings.Contains(inv.Message, "schema") || !strings.Contains(inv.Hint(), "firecrawl") {
-			t.Fatalf("explicit error = %v, want actionable capability error", err)
+		explicitCases := []struct {
+			name      string
+			req       extract.Request
+			wantParam string
+		}{
+			{
+				name:      "schema",
+				req:       extract.Request{URLs: []string{pageURL}, Provider: "native", Schema: schema},
+				wantParam: "schema",
+			},
+			{
+				name:      "prompt",
+				req:       extract.Request{URLs: []string{pageURL}, Provider: "native", Prompt: "Summarize"},
+				wantParam: "prompt",
+			},
+			{
+				name:      "json format",
+				req:       extract.Request{URLs: []string{pageURL}, Provider: "native", Formats: provider.StringList{"json"}},
+				wantParam: "json",
+			},
+		}
+		for _, tc := range explicitCases {
+			_, err := agg.Extract(context.Background(), tc.req)
+			var inv *extract.InvalidRequestError
+			if !errors.As(err, &inv) || inv.Param != tc.wantParam ||
+				!strings.Contains(inv.Message, `provider "native"`) ||
+				!strings.Contains(inv.Message, tc.wantParam) || !strings.Contains(inv.Hint(), "firecrawl") {
+				t.Fatalf("%s explicit error = %v, want param %q capability error", tc.name, err, tc.wantParam)
+			}
 		}
 		var capErr *extract.CapabilityError
 		if _, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{Schema: schema}); !errors.As(err, &capErr) {
@@ -3010,6 +3200,23 @@ func TestMapSelectionFilterFailoverAndErrors(t *testing.T) {
 		}
 		if len(tavilyStub.Queries()) != 0 {
 			t.Fatalf("tavily calls = %d, want 0", len(tavilyStub.Queries()))
+		}
+
+		resp, err = agg.Map(context.Background(), extract.MapRequest{
+			URL:               targetURL,
+			Provider:          "tavily",
+			IncludeSubdomains: true,
+		})
+		if resp != nil {
+			t.Fatalf("explicit response = %+v, want nil", resp)
+		}
+		var inv *extract.InvalidRequestError
+		if !errors.As(err, &inv) || inv.Param != "include_subdomains" ||
+			!strings.Contains(inv.Message, "include_subdomains") || !strings.Contains(inv.Hint(), "firecrawl") {
+			t.Fatalf("explicit error = %v, want param include_subdomains capability error", err)
+		}
+		if len(tavilyStub.Queries()) != 0 {
+			t.Fatalf("tavily calls after explicit = %d, want 0", len(tavilyStub.Queries()))
 		}
 
 		firecrawlStub := &stubMapProvider{name: "firecrawl"}

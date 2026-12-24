@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
@@ -14,16 +15,47 @@ import (
 )
 
 var (
-	searchModeValues     = []string{"auto", "web", "news", "docs", "research", "github", "pdf"}
+	searchModeValues     = []string{"auto", "web", "news", "docs", "github", "pdf"}
+	researchModeValues   = []string{"auto", "web", "news", "docs", "research", "github", "pdf"}
 	searchIntentValues   = []string{"auto", "factual", "status", "comparison", "tutorial", "exploratory", "news", "resource"}
-	searchStrategyValues = []string{"auto", "fast", "balanced", "verify", "deep", "max"}
+	searchStrategyValues = []string{"auto", "fast", "balanced", "verify"}
 	timeRangeValues      = []string{"day", "week", "month", "year"}
-	searchDepthValues    = []string{"basic", "advanced", "fast", "ultra-fast", "auto", "lite", "deep", "deep-lite", "deep-reasoning", "instant"}
-	responseFormatValues = []string{"auto", "concise", "full"}
-	researchStrategyVals = []string{"auto", "fast", "balanced", "verify", "deep"}
+	researchStrategyVals = []string{"auto", "balanced", "verify"}
 	extractionDepthVals  = []string{"auto", "basic", "advanced", "deep"}
 	datePattern          = `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`
 )
+
+// stringOrArrayFieldsByTool identifies request fields published as a
+// string-or-array anyOf schema so validation errors can use truthful combined
+// wording instead of the first branch's string wording.
+var stringOrArrayFieldsByTool = map[string]map[string]struct{}{
+	"search": {
+		"providers":       {},
+		"include_domains": {},
+		"exclude_domains": {},
+	},
+	"extract_url": {
+		"urls":      {},
+		"formats":   {},
+		"providers": {},
+	},
+	"trellis_map": {
+		"providers": {},
+	},
+	"research": {
+		"include_domains": {},
+		"exclude_domains": {},
+	},
+}
+
+func isStringOrArrayField(tool, field string) bool {
+	fields, ok := stringOrArrayFieldsByTool[tool]
+	if !ok || field == "" {
+		return false
+	}
+	_, ok = fields[field]
+	return ok
+}
 
 func schemaFor[T any]() *jsonschema.Schema {
 	schema, err := jsonschema.ForType(reflect.TypeFor[T](), &jsonschema.ForOptions{})
@@ -78,6 +110,24 @@ func setMinLength(schema *jsonschema.Schema, field string, minimum int) {
 		panic(fmt.Sprintf("mcp: input schema missing property %q", field))
 	}
 	prop.MinLength = &minimum
+}
+
+func setMinItems(schema *jsonschema.Schema, field string, minimum int) {
+	prop, ok := schema.Properties[field]
+	if !ok {
+		panic(fmt.Sprintf("mcp: input schema missing property %q", field))
+	}
+	if prop.Items != nil || prop.Type == "array" {
+		prop.MinItems = &minimum
+		return
+	}
+	for _, branch := range prop.AnyOf {
+		if branch.Type == "array" {
+			branch.MinItems = &minimum
+			return
+		}
+	}
+	panic(fmt.Sprintf("mcp: input schema property %q is not an array or string-or-array", field))
 }
 
 func setBooleanType(schema *jsonschema.Schema, field string) {
@@ -163,32 +213,96 @@ func configuredProviders(names []string, configured func(string) bool) []string 
 	return out
 }
 
-func searchProviderValues(configured func(string) bool) []string {
-	return append([]string{"auto"}, configuredProviders(provider.SearchPriority(), configured)...)
+// effectiveProviderSets resolves the configured provider names in tool order.
+// A nil Options.ProviderSets falls back to registry priority filtered by
+// Configured, with native appended last for extract.
+func effectiveProviderSets(opts Options) ProviderSets {
+	if opts.ProviderSets == nil {
+		return ProviderSets{
+			Search:  configuredProviders(provider.SearchPriority(), opts.Configured),
+			Extract: append(configuredProviders(provider.ExtractPriority(), opts.Configured), "native"),
+			Map:     configuredProviders(provider.MapProviders(), opts.Configured),
+		}
+	}
+	sets := ProviderSets{
+		Search: append([]string{}, opts.ProviderSets.Search...),
+		Map:    append([]string{}, opts.ProviderSets.Map...),
+	}
+	for _, name := range opts.ProviderSets.Extract {
+		name = strings.TrimSpace(name)
+		if name == "" || strings.EqualFold(name, "native") {
+			continue
+		}
+		sets.Extract = append(sets.Extract, name)
+	}
+	sets.Extract = append(sets.Extract, "native")
+	return sets
 }
 
-func extractProviderValues(configured func(string) bool) []string {
-	return append(append([]string{"auto"}, configuredProviders(provider.ExtractPriority(), configured)...), "native")
+func searchProviderValues(sets ProviderSets) []string {
+	return append([]string{"auto"}, sets.Search...)
 }
 
-func extractProviderChainValues(configured func(string) bool) []string {
-	return append(configuredProviders(provider.ExtractPriority(), configured), "native")
+func extractProviderValues(sets ProviderSets) []string {
+	return append([]string{"auto"}, sets.Extract...)
 }
 
-func mapProviderValues(configured func(string) bool) []string {
-	return append([]string{"auto"}, configuredProviders(provider.MapProviders(), configured)...)
+func extractProviderChainValues(sets ProviderSets) []string {
+	return append([]string{}, sets.Extract...)
 }
 
-func buildSearchInputSchema(configured func(string) bool) *jsonschema.Schema {
+func mapProviderValues(sets ProviderSets) []string {
+	return append([]string{"auto"}, sets.Map...)
+}
+
+func setProviderExamples(schema *jsonschema.Schema, field string, names []string) {
+	switch {
+	case len(names) == 0:
+		return
+	case len(names) == 1:
+		setExamples(schema, field, names[0])
+	default:
+		setExamples(schema, field, []string{names[0], names[1]}, names[0])
+	}
+}
+
+func extractSupportsSchema(sets ProviderSets) bool {
+	for _, name := range sets.Extract {
+		info, ok := provider.ProviderInfoByName(name)
+		if ok && info.ExtractCaps.Schema {
+			return true
+		}
+	}
+	return false
+}
+
+// mapCapabilitySupport reports whether any effective configured map provider
+// supports the optional capabilities. Unknown provider names are treated as
+// capable so a custom provider is not rejected by schema metadata alone.
+func mapCapabilitySupport(sets ProviderSets) (subdomains, forceFresh bool) {
+	for _, name := range sets.Map {
+		info, ok := provider.ProviderInfoByName(name)
+		if !ok {
+			return true, true
+		}
+		if info.MapCaps.Subdomains {
+			subdomains = true
+		}
+		if info.MapCaps.ForceFresh {
+			forceFresh = true
+		}
+	}
+	return subdomains, forceFresh
+}
+
+func buildSearchInputSchema(sets ProviderSets) *jsonschema.Schema {
 	schema := schemaFor[searchInput]()
 	setEnum(schema, "mode", searchModeValues)
 	setEnum(schema, "intent", searchIntentValues)
 	setEnum(schema, "strategy", searchStrategyValues)
-	setEnum(schema, "provider", searchProviderValues(configured))
-	setStringOrArray(schema, "providers", configuredProviders(provider.SearchPriority(), configured), 20)
+	setEnum(schema, "provider", searchProviderValues(sets))
+	setStringOrArray(schema, "providers", sets.Search, 20)
 	setEnum(schema, "time_range", timeRangeValues)
-	setEnum(schema, "search_depth", searchDepthValues)
-	setEnum(schema, "response_format", responseFormatValues)
 	setBoundsRange(schema, "max_results", 1, search.MaxResultsLimit)
 	setPattern(schema, "from_date", datePattern)
 	setPattern(schema, "to_date", datePattern)
@@ -196,16 +310,17 @@ func buildSearchInputSchema(configured func(string) bool) *jsonschema.Schema {
 	setStringOrArray(schema, "exclude_domains", nil, 200)
 	setMinLength(schema, "query", 1)
 	setBooleanType(schema, "include_answer")
+	setDefault(schema, "mode", `"auto"`)
+	setDefault(schema, "intent", `"auto"`)
 	setDefault(schema, "strategy", `"auto"`)
+	setDefault(schema, "provider", `"auto"`)
 	setDefault(schema, "max_results", `5`)
-	setDefault(schema, "response_format", `"auto"`)
 	setExamples(schema, "query", "Go 1.27 release notes")
-	setExamples(schema, "providers", []string{"exa", "tavily"}, "exa")
+	setProviderExamples(schema, "providers", sets.Search)
 	setExamples(schema, "include_domains", []string{"go.dev"}, "go.dev")
 	setExamples(schema, "from_date", "2026-01-01")
 	setExamples(schema, "to_date", "2026-12-31")
 	setExamples(schema, "country", "us")
-	setExamples(schema, "search_depth", "advanced")
 	return schema
 }
 
@@ -221,19 +336,20 @@ func withToolErrorOutputSchema(success *jsonschema.Schema) *jsonschema.Schema {
 	}
 }
 
-func buildExtractInputSchema(configured func(string) bool) *jsonschema.Schema {
+func buildExtractInputSchema(sets ProviderSets) *jsonschema.Schema {
 	schema := schemaFor[extractURLInput]()
-	setEnum(schema, "provider", extractProviderValues(configured))
-	setStringOrArray(schema, "providers", extractProviderChainValues(configured), 20)
+	setEnum(schema, "provider", extractProviderValues(sets))
+	setStringOrArray(schema, "providers", extractProviderChainValues(sets), 20)
 	setEnum(schema, "extraction_depth", extractionDepthVals)
 	setStringOrArray(schema, "urls", nil, extract.MaxURLs)
+	setMinItems(schema, "urls", 1)
+	setMinLength(schema, "url", 1)
 	setStringOrArray(schema, "formats", nil, 10)
 	setBoundsRange(schema, "max_chars", 1, extract.MaxCharsLimit)
 	setBoundsRange(schema, "max_total_chars", 1, extract.MaxTotalCharsLimit)
 	setBooleanType(schema, "only_main_content")
 	setRequireAnyOf(schema, "url", "urls")
 	setDefault(schema, "only_main_content", `true`)
-	setDefault(schema, "max_chars", `8000`)
 	setExamples(schema, "url", "https://example.com")
 	setExamples(schema, "urls", []string{"https://example.com", "https://go.dev/doc/"}, "https://example.com")
 	setExamples(schema, "formats", []string{"markdown"}, "markdown")
@@ -271,12 +387,13 @@ func buildHealthOutputSchema() *jsonschema.Schema {
 	return withToolErrorOutputSchema(schemaFor[HealthResult]())
 }
 
-func buildMapInputSchema(configured func(string) bool) *jsonschema.Schema {
+func buildMapInputSchema(sets ProviderSets) *jsonschema.Schema {
 	schema := schemaFor[mapInput]()
-	setEnum(schema, "provider", mapProviderValues(configured))
-	setStringOrArray(schema, "providers", configuredProviders(provider.MapProviders(), configured), 10)
+	setEnum(schema, "provider", mapProviderValues(sets))
+	setStringOrArray(schema, "providers", sets.Map, 10)
 	setBoundsRange(schema, "max_results", 1, 100)
 	setMinLength(schema, "url", 1)
+	setDefault(schema, "provider", `"auto"`)
 	setDefault(schema, "max_results", `25`)
 	setExamples(schema, "url", "https://go.dev")
 	setExamples(schema, "query", "docs")
@@ -285,23 +402,27 @@ func buildMapInputSchema(configured func(string) bool) *jsonschema.Schema {
 
 func buildResearchInputSchema() *jsonschema.Schema {
 	schema := schemaFor[researchInput]()
-	setEnum(schema, "mode", searchModeValues)
+	setEnum(schema, "mode", researchModeValues)
 	setEnum(schema, "intent", searchIntentValues)
 	setEnum(schema, "strategy", researchStrategyVals)
 	setBoundsRange(schema, "web_max_results", 1, 20)
 	setBoundsRange(schema, "scrape_top_n", 1, 10)
 	setBoundsRange(schema, "page_size", 1, 10)
+	setBoundsRange(schema, "max_page_chars", 1, 50000)
 	setPattern(schema, "from_date", datePattern)
 	setPattern(schema, "to_date", datePattern)
 	setStringOrArray(schema, "include_domains", nil, 200)
 	setStringOrArray(schema, "exclude_domains", nil, 200)
+	setMinLength(schema, "query", 1)
 	setRequireAnyOf(schema, "query", "cursor")
 	setDefault(schema, "web_max_results", `5`)
 	setDefault(schema, "scrape_top_n", `1`)
+	setDefault(schema, "max_page_chars", `8000`)
 	setExamples(schema, "query", "Go 1.27 release notes")
 	setExamples(schema, "include_domains", []string{"go.dev"}, "go.dev")
 	setExamples(schema, "from_date", "2026-01-01")
 	setExamples(schema, "to_date", "2026-12-31")
 	setExamples(schema, "page_size", 2)
+	setExamples(schema, "max_page_chars", 8000)
 	return schema
 }

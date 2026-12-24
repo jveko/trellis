@@ -13,6 +13,9 @@ const (
 	lowQualityCutoff        = 0.3
 	substantiveContentRunes = 300
 	markerNearStartRunes    = 200
+	softNotFoundMaxRunes    = 800
+	softNotFoundTitleRunes  = 200
+	softNotFoundLeadRunes   = 240
 )
 
 // Quality describes how usable extracted page content is.
@@ -69,6 +72,72 @@ var antiBotPrefixes = [...]qualityMarker{
 	{"hcaptcha hcaptcha ", "captcha challenge page"},
 	{"captcha", "captcha challenge page"},
 	{"please verify", "verification challenge"},
+}
+
+// softNotFoundExactShells are short exact title/content shells that identify a
+// not-found page on their own. Substrings such as documentation titles like
+// "404 Not Found - HTTP | MDN" are not matched.
+var softNotFoundExactShells = [...]string{
+	"404",
+	"404 not found",
+	"404 error",
+	"error 404",
+	"not found",
+	"page not found",
+	"page doesn't exist",
+	"page does not exist",
+	"page cannot be found",
+	"page can't be found",
+	"page could not be found",
+	"page was not found",
+	"missing page",
+	"file not found",
+	"content not found",
+	"document not found",
+	"resource not found",
+}
+
+// softNotFoundLeadPhrases identify not-found error shells from the leading
+// content of a short page. Generic status-code mentions are excluded so
+// documentation about HTTP 404 is not treated as a missing page.
+var softNotFoundLeadPhrases = [...]string{
+	"page not found",
+	"page doesn't exist",
+	"page does not exist",
+	"page cannot be found",
+	"page can't be found",
+	"page could not be found",
+	"page was not found",
+	"page you are looking for",
+	"page you requested",
+	"page you were looking for",
+	"that page doesn't exist",
+	"that page does not exist",
+	"this page doesn't exist",
+	"this page does not exist",
+	"this page cannot be found",
+	"this page can't be found",
+	"this page could not be found",
+	"this page was not found",
+	"couldn't find that page",
+	"could not find that page",
+	"can't find that page",
+	"cannot find that page",
+	"couldn't find the page",
+	"could not find the page",
+	"can't find the page",
+	"cannot find the page",
+	"we couldn't find",
+	"we could not find",
+	"we can't find",
+	"we cannot find",
+	"the requested url was not found",
+	"requested page was not found",
+	"requested page could not be found",
+	"file not found",
+	"content not found",
+	"document not found",
+	"resource not found",
 }
 
 // weakMarkers are common phrases that also appear in ordinary documentation.
@@ -204,6 +273,48 @@ func checkGitHubBlobShell(rawURL, preview string) (Quality, bool) {
 		return Quality{Score: 0.1, Reason: "github blob page shell", IsAntiBot: false, IsEmpty: false}, true
 	}
 	return Quality{}, false
+}
+
+// isSoftNotFoundPage reports whether a short extracted page is a not-found
+// error shell. It requires a small page plus an exact shell title/content or a
+// strong missing-page phrase in the leading content, so substantive
+// documentation about HTTP 404 is not rejected by a title substring alone.
+func isSoftNotFoundPage(title, content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > softNotFoundMaxRunes {
+		return false
+	}
+	if isExactSoftNotFoundShell(title) || isExactSoftNotFoundShell(content) {
+		return true
+	}
+	lead := normalizedSoftNotFoundPreview(content, softNotFoundLeadRunes)
+	for _, phrase := range softNotFoundLeadPhrases {
+		if strings.Contains(lead, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExactSoftNotFoundShell(text string) bool {
+	normalized := strings.Trim(normalizedSoftNotFoundPreview(text, softNotFoundTitleRunes), " .!|:-–—")
+	if normalized == "" {
+		return false
+	}
+	for _, shell := range softNotFoundExactShells {
+		if normalized == shell {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizedSoftNotFoundPreview(raw string, limit int) string {
+	preview := normalizedPreview(raw, limit)
+	if strings.ContainsAny(preview, "\u2018\u2019") {
+		preview = strings.NewReplacer("\u2018", "'", "\u2019", "'").Replace(preview)
+	}
+	return preview
 }
 
 // normalizedPreview lowercases content, collapses whitespace runs to single

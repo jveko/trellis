@@ -968,7 +968,12 @@ func (a *Aggregator) selectMapProviders(providerName string, filter []string, re
 			return nil, nil, &UnknownProviderError{Name: key, Message: fmt.Sprintf("provider %q does not support map discovery", key)}
 		}
 		if eligible, missing := mapProviderEligible(mp.Name(), req); !eligible {
+			param := ""
+			if len(missing) > 0 {
+				param = missing[0]
+			}
 			return nil, nil, &InvalidRequestError{
+				Param:    param,
 				Message:  fmt.Sprintf("map provider %q does not support %s", mp.Name(), strings.Join(missing, "/")),
 				HintText: mapCapabilityHint(missing),
 			}
@@ -1237,7 +1242,12 @@ func (a *Aggregator) selectProviders(providerName string, filter []string, setti
 			return nil, nil, a.providerLookupError(key, "extract")
 		}
 		if eligible, missing := providerSupportsRequirements(p.Name(), reqs); !eligible {
+			param := ""
+			if len(missing) > 0 {
+				param = missing[0]
+			}
 			return nil, nil, &InvalidRequestError{
+				Param:    param,
 				Message:  fmt.Sprintf("extract provider %q does not support %s", p.Name(), capabilityRequirementLabel(missing)),
 				HintText: capabilityHint(missing),
 			}
@@ -1555,6 +1565,17 @@ func (a *Aggregator) runProviders(
 		targetURL := res.URL
 		if targetURL == "" {
 			targetURL = rawURL
+		}
+		if !hasJSON && isSoftNotFoundPage(res.Title, res.Content) {
+			info := provider.ErrorInfo{
+				Provider: name,
+				Code:     provider.ErrorCodeNotFound,
+				Message:  "soft 404 page rejected: extracted page reports not found",
+				Hint:     "verify the URL is correct or try another URL/provider; not-found error pages are rejected",
+			}
+			failures = append(failures, info)
+			logProviderAttemptFailure(a.logger, "extract", name, chainCtx, info, latency)
+			continue
 		}
 		if !hasJSON {
 			quality := AnalyzeQuality(res.Content, targetURL)

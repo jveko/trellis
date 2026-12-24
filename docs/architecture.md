@@ -189,7 +189,10 @@ markers score 0.05; lone weak markers do not reject long substantive content;
 GitHub blob shells score 0.1; under 50 runes scores 0.2. Rejected content
 (anti-bot, empty, score below 0.3) falls through without penalizing the key. If
 the caller set `max_chars` below 50, content shortened by that cap is accepted
-after the anti-bot and empty checks.
+after the anti-bot and empty checks. Short pages whose title or leading content
+is an obvious 404/not-found/error-page shell are rejected as per-URL `not_found`
+errors by a conservative detector that keeps long substantive documentation
+about HTTP 404 accepted.
 
 Accepted results get a title fallback from the first content line, rune-boundary
 truncation, and a prompt-injection scan over title, description, content, and
@@ -234,9 +237,17 @@ remain.
 `synthesize=true` returns `ErrSynthesizeWithCursor`; a blank fresh query returns
 `ErrEmptyQuery`; unsupported modes return `*ModeError`; unsupported strategies
 return `*StrategyError`; and fresh `synthesize=true` without a synthesizer
-returns `ErrSynthesisUnavailable`. Fresh defaults are 5 web results (1-20), 1
-scraped page (1-10), and page size from the request or
-`TRELLIS_RESEARCH_PAGE_SIZE` (default 5, clamped 1-10).
+returns `ErrSynthesisUnavailable`. Continuation requests accept only `cursor`
+and an optional matching `query`: a mismatched query or any other non-zero
+request field returns `research.InvalidContinuationError` with the offending
+parameter (mapped to `400 invalid_request` with `param`/hint by HTTP and
+`invalid_request` with `param` by MCP). Fresh defaults are 5 web results
+(1-20), 1 scraped page (1-10), page size from the request or
+`TRELLIS_RESEARCH_PAGE_SIZE` (default 5, clamped 1-10), and per-page cap
+`max_page_chars` (omitted defaults to 50000). REST rejects `max_page_chars`
+below 1 or above 50000 with `400 invalid_request` and `param: max_page_chars`;
+the MCP schema bounds it to 1-50000 and defaults it to 8000, and direct
+aggregator calls clamp out-of-range values to the 50000 cap.
 
 Fresh research runs under a 60s budget and reports progress steps 0-3. Phase
 one searches with `auto`, `fast`, and `deep` clamped to `balanced`, `verify`
@@ -249,10 +260,11 @@ request's domain filters and fills remaining slots up to `scrape_top_n` from
 web results, then checks the remaining budget after a 2s reserve. Under 5s left, it skips scraping, sets
 `evidence.partial=true`, and records `Scrape skipped: research time budget
 nearly exhausted` per target. Otherwise it extracts pages concurrently (at most
-4) through `ExtractOne` with `max_chars=50000` and `only_main_content=true`
-under the remaining budget. Pages carry provider, truncation, warnings, excerpt,
-and typed errors; timeouts or partial scrapes set `evidence.partial=true`. Web
-and provider-answer citations deduplicate by normalized URL.
+4) through `ExtractOne` with `max_chars` set to `max_page_chars` (default
+50000) and `only_main_content=true` under the remaining budget. Pages carry
+provider, truncation, warnings, excerpt, and typed errors; timeouts or partial
+scrapes set `evidence.partial=true`. Web and provider-answer citations
+deduplicate by normalized URL.
 
 When scraped pages exceed one page, the full response goes in a process-local
 page cache (120s TTL) under a canonical request key plus a random nonce. Page
@@ -384,30 +396,47 @@ environment-managed token.
 
 `internal/mcp` registers five typed tools: `search`, `extract_url`,
 `trellis_map`, `research`, and `trellis_health`. Input schemas are generated
-from the input structs and tightened with registry-derived enums (`mode` without
-`social`, `intent`, `strategy`, provider lists, `time_range`, `search_depth`,
-`response_format`), preserving typed unmarshalling and SDK validation. Provider
-enums are filtered to providers configured in the current deployment (`auto`
-and `native` remain where applicable). Tool descriptions and server
-instructions reflect deployment capabilities; without Firecrawl, structured
-extraction and schema-only map capabilities are noted as unavailable. Tools
-return Markdown text and typed structured content.
+from the input structs and tightened with explicit enums (`mode`, `intent`,
+`strategy`, `time_range`, provider lists) and bounds, preserving typed
+unmarshalling and SDK validation. MCP narrows the schema to effective choices:
+search omits `search_depth`, `response_format`, `mode=research`, and
+`strategy=deep`/`max`; research strategy is `auto`/`balanced`/`verify` and adds
+`max_page_chars` (MCP bounds 1-50000, default 8000); REST keeps its full
+request surface, including fast/deep research clamping, `max_page_chars`
+bounds rejection (`400 invalid_request`, `param: max_page_chars`), and
+omitted `max_page_chars` defaulting to the 50000 scrape cap.
 
-External material (search results, extracted content, map results, research
-sources and pages) is wrapped in `<untrusted_web_content>` delimiters under a
-never-follow-instructions preamble, with delimiter tags escaped inside metadata,
-content, answers, and errors. Research progress notifications use the SDK
-session when a progress token is supplied (stdio); stateless HTTP has no stream.
-Errors return `isError: true` with one concise text line and a structured object
-carrying code, hint, retryability, retry delay, and provider metadata; schema
-argument validation failures use concise single-line messages preserving `param`
-and `hint`, and deterministic codes including `invalid_request` add `Not
-retryable.` Telemetry logs one event per `tools/call` with REST-matching
-statuses and partial details.
+Provider enums, examples, capability notes, and unknown-provider hints come
+from effective configured provider sets supplied by `internal/app`: search and
+map in priority order, and extract filtered by `TRELLIS_EXTRACT_PRIORITY` with
+`native` always last (`auto` remains where routing applies). `internal/app`
+caches the MCP server by a fingerprint of those sets, and the HTTP handler
+factory obtains the server through the cache, so admin key add/enable/disable/
+remove refreshes tools/list metadata on the next request without a restart;
+stdio obtains its server at start. Tool descriptions and server instructions
+reflect deployment capabilities; when no effective extractor supports
+structured extraction or no configured map provider supports a capability, the
+relevant description notes it as unavailable. Tools return Markdown text and
+typed structured content.
 
 HTTP `/mcp` serves Streamable HTTP in stateless JSON-response mode with
 cancellation propagation and the body-size cap; `trellis mcp-stdio` runs the
 same server over stdio. See [mcp.md](mcp.md) and [api.md](api.md).
+
+External material (search results, extracted content, map results, research
+sources and pages, and search/research provider answers) is wrapped in
+`<untrusted_web_content>` delimiters under a never-follow-instructions preamble,
+with delimiter tags escaped inside metadata, content, answers, and errors.
+Research progress notifications use the SDK session when a progress token is
+supplied (stdio); stateless HTTP has no stream.
+Errors return `isError: true` with one concise text line and a structured object
+carrying code, hint, retryability, retry delay, and provider metadata; schema
+argument validation failures use concise single-line messages preserving `param`
+and `hint`; the text retry marker always matches `retryable` (`Retry after Ns.`,
+`Retryable.`, or `Not retryable.`), and `internal_error` is non-retryable.
+`extract_url` all-URL failures return the uniform typed error payload with
+`url_errors[]`. Telemetry logs one event per `tools/call` with REST-matching
+statuses and partial details.
 
 ## Package responsibilities
 
@@ -440,7 +469,7 @@ The table summarizes main behaviors; the full contract is in
 | Condition | Behavior |
 | --- | --- |
 | Invalid JSON, params, unknown provider, empty query, invalid schema shape, or private/localhost extract/map target | `400 invalid_request` or `400 invalid_json`; MCP tool error with hint and `param`; deterministic codes are not retryable. |
-| Invalid or expired research cursor; unsupported research mode or strategy | `400 invalid_cursor`, `400 invalid_request`, or `410 cursor_expired`; validation happens before provider calls. |
+| Invalid or expired research cursor, continuation field/query mismatch, or unsupported research mode/strategy | `400 invalid_cursor`, `400 invalid_request`, or `410 cursor_expired`; validation happens before provider calls. |
 | Missing, invalid, or disabled token when auth is required; token quota exceeded | `401 unauthorized` with `WWW-Authenticate: Bearer`; `429 rate_limited` or `429 quota_exceeded` with `Retry-After`. |
 | Admin route without an active admin token | `401 unauthorized` when missing/invalid; `403 admin_required` for a standard token. |
 | Admin protection errors | `409 last_admin_token`, `cannot_modify_current_token`, `env_managed_key`, or `env_managed_token`; `404 key_not_found` or `token_not_found`; `415 unsupported_media_type`; `413 payload_too_large`. |

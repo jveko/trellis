@@ -91,7 +91,11 @@ func (a *Aggregator) continueResearch(req Request) (*Response, error) {
 		return nil, ErrInvalidCursor
 	}
 	if query := strings.TrimSpace(req.Query); query != "" && query != payload.Query {
-		return nil, ErrInvalidCursor
+		return nil, &InvalidContinuationError{
+			Param:    "query",
+			Message:  "cursor does not match query",
+			HintText: continuationHint,
+		}
 	}
 	full, ok := a.pageCache.Get(payload.CacheKey)
 	if !ok || full == nil {

@@ -45,16 +45,18 @@ type providerEntry struct {
 	name    string
 	search  bool
 	extract bool
+	mapCap  bool
 	status  provider.StatusProvider
 }
 
 // App holds the wired Trellis service.
 type App struct {
 	handler      http.Handler
-	mcpServer    *sdk.Server
+	mcpCache     *mcpServerCache
 	healthFn     func(context.Context) []provider.HealthStatus
 	searchOrder  []string
 	extractOrder []string
+	mapOrder     []string
 	configured   func(string) bool
 	store        *store.Store
 	telemetry    *telemetry.Logger
@@ -154,6 +156,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			name:    info.Name,
 			search:  info.Search,
 			extract: info.Extract,
+			mapCap:  info.Map,
 		})
 	}
 	entry := func(name string) *providerEntry {
@@ -400,6 +403,24 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 			return true
 		}
 	}
+	// available reports whether a provider can currently serve requests:
+	// configured and, for keyed providers, with at least one active key. MCP
+	// provider sets use it so disabled keys remove a provider from schemas on
+	// the next request; health keeps reporting configured providers separately.
+	available := func(name string) bool {
+		if !configured(name) {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "native", "arxiv":
+			return true
+		case "jina":
+			return cfg.JinaKeyless || (pools["jina"] != nil && pools["jina"].Len() > 0)
+		default:
+			pool := pools[strings.ToLower(strings.TrimSpace(name))]
+			return pool != nil && pool.Len() > 0
+		}
+	}
 
 	allExtractors := []provider.ExtractProvider{
 		firecrawlExtract, parallelExtract, youExtract, exaExtract, epochalExtract, tavilyExtract, jinaExtract,
@@ -457,6 +478,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 				Configured: isConfigured,
 				Search:     e.search,
 				Extract:    e.extract,
+				Map:        e.mapCap,
 			}
 			if !isConfigured {
 				status.Status = provider.HealthNotConfigured
@@ -557,7 +579,10 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	})
 
 	tel := telemetry.NewLogger(st, 250*time.Millisecond, logger)
-	mcpServer := trellismcp.NewServer(trellismcp.Options{
+	searchOrder := orderedProviderNames(searchProviders, effectivePriority)
+	extractOrder := providerNames(extractProviders)
+	mapOrder := providerNames(mapProviders)
+	mcpCache := newMCPServerCache(trellismcp.Options{
 		Version:    version,
 		Searcher:   searchAgg,
 		Extractor:  extractAgg,
@@ -568,9 +593,15 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Costs:      cfg.ProviderCosts,
 		Logger:     logger,
 		Configured: configured,
+	}, func() trellismcp.ProviderSets {
+		return trellismcp.ProviderSets{
+			Search:  configuredProviderNames(searchOrder, available),
+			Extract: configuredProviderNames(extractOrder, available),
+			Map:     configuredProviderNames(mapOrder, available),
+		}
 	})
 	mcpHandler := http.NewCrossOriginProtection().Handler(trellismcp.WrapHTTPHandler(sdk.NewStreamableHTTPHandler(
-		func(*http.Request) *sdk.Server { return mcpServer },
+		func(*http.Request) *sdk.Server { return mcpCache.get() },
 		&sdk.StreamableHTTPOptions{
 			Stateless:                    true,
 			JSONResponse:                 true,
@@ -598,10 +629,11 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 
 	application := &App{
 		handler:      handler,
-		mcpServer:    mcpServer,
+		mcpCache:     mcpCache,
 		healthFn:     healthFn,
-		searchOrder:  orderedProviderNames(searchProviders, effectivePriority),
-		extractOrder: providerNames(extractProviders),
+		searchOrder:  searchOrder,
+		extractOrder: extractOrder,
+		mapOrder:     mapOrder,
 		configured:   configured,
 		store:        st,
 		telemetry:    tel,
@@ -707,13 +739,24 @@ func (a *App) Close() error {
 // Handler returns the combined REST + MCP HTTP handler.
 func (a *App) Handler() http.Handler { return a.handler }
 
-// MCPServer returns the MCP server for non-HTTP transports.
-func (a *App) MCPServer() *sdk.Server { return a.mcpServer }
+// MCPServer returns the MCP server for non-HTTP transports, rebuilt when the
+// effective configured provider sets change.
+func (a *App) MCPServer() *sdk.Server {
+	if a.mcpCache == nil {
+		return nil
+	}
+	return a.mcpCache.get()
+}
 
 // RunMCPStdio serves MCP over stdin/stdout until ctx is cancelled or the
-// transport closes.
+// transport closes. The server is fixed at start; configuration changes
+// require a restart.
 func (a *App) RunMCPStdio(ctx context.Context) error {
-	return a.mcpServer.Run(ctx, &sdk.StdioTransport{})
+	server := a.MCPServer()
+	if server == nil {
+		return errors.New("mcp server not configured")
+	}
+	return server.Run(ctx, &sdk.StdioTransport{})
 }
 
 // Health returns public provider statuses (never API keys).
@@ -728,9 +771,13 @@ func (a *App) SearchProviderNames() []string { return a.configuredNames(a.search
 func (a *App) ExtractProviderNames() []string { return a.configuredNames(a.extractOrder) }
 
 func (a *App) configuredNames(order []string) []string {
+	return configuredProviderNames(order, a.configured)
+}
+
+func configuredProviderNames(order []string, configured func(string) bool) []string {
 	names := make([]string, 0, len(order))
 	for _, name := range order {
-		if a.configured == nil || a.configured(name) {
+		if configured == nil || configured(name) {
 			names = append(names, name)
 		}
 	}

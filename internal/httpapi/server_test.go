@@ -55,6 +55,12 @@ func (f researchFunc) Research(ctx context.Context, req research.Request) (*rese
 	return f(ctx, req)
 }
 
+type researchExtractFunc func(context.Context, string, extract.ExtractOptions) (provider.ExtractResult, error)
+
+func (f researchExtractFunc) ExtractOne(ctx context.Context, url string, opts extract.ExtractOptions) (provider.ExtractResult, error) {
+	return f(ctx, url, opts)
+}
+
 type routeExplainerFunc func(context.Context, search.Request) (*search.RouteExplanation, error)
 
 func (f routeExplainerFunc) Explain(ctx context.Context, req search.Request) (*search.RouteExplanation, error) {
@@ -1506,6 +1512,7 @@ func TestResearchPost(t *testing.T) {
 					"to_date":"2025-02-01",
 					"cursor":"cursor-1",
 					"page_size":3,
+					"max_page_chars":1200,
 					"synthesize":true
 				}`,
 				want: research.Request{
@@ -1521,6 +1528,7 @@ func TestResearchPost(t *testing.T) {
 					ToDate:         "2025-02-01",
 					Cursor:         "cursor-1",
 					PageSize:       3,
+					MaxPageChars:   1200,
 					Synthesize:     true,
 				},
 			},
@@ -1588,6 +1596,39 @@ func TestResearchPost(t *testing.T) {
 			}
 			if called {
 				t.Errorf("body %q: researcher must not be called", body)
+			}
+		}
+	})
+
+	t.Run("invalid_max_page_chars", func(t *testing.T) {
+		cases := []struct {
+			body        string
+			wantMessage string
+		}{
+			{`{"query":"x","max_page_chars":"many"}`, "max_page_chars must be an integer"},
+			{`{"query":"x","max_page_chars":1.5}`, "max_page_chars must be an integer"},
+			{`{"query":"x","max_page_chars":true}`, "max_page_chars must be an integer"},
+			{`{"query":"x","max_page_chars":[100]}`, "max_page_chars must be an integer"},
+			{`{"query":"x","max_page_chars":0}`, "max_page_chars must be between 1 and 50000"},
+			{`{"query":"x","max_page_chars":-1}`, "max_page_chars must be between 1 and 50000"},
+			{`{"query":"x","max_page_chars":50001}`, "max_page_chars must be between 1 and 50000"},
+		}
+		for _, tc := range cases {
+			called := false
+			srv := New(Options{Researcher: researchFunc(func(context.Context, research.Request) (*research.Response, error) {
+				called = true
+				return &research.Response{}, nil
+			})})
+			rec := serve(t, srv, http.MethodPost, "/v1/research", strings.NewReader(tc.body))
+			eb := assertErrorResponse(t, rec, http.StatusBadRequest, "invalid_request")
+			if eb.Message != tc.wantMessage {
+				t.Errorf("body %q: message = %q, want %q", tc.body, eb.Message, tc.wantMessage)
+			}
+			if eb.Param != "max_page_chars" {
+				t.Errorf("body %q: param = %q, want max_page_chars", tc.body, eb.Param)
+			}
+			if called {
+				t.Errorf("body %q: researcher must not be called", tc.body)
 			}
 		}
 	})
@@ -1694,6 +1735,7 @@ func TestResearchGet(t *testing.T) {
 			"to_date":         {"2025-02-01"},
 			"cursor":          {"cursor-1"},
 			"page_size":       {"4"},
+			"max_page_chars":  {"1200"},
 			"synthesize":      {"true"},
 		}
 		rec := serve(t, srv, http.MethodGet, "/v1/research?"+values.Encode(), nil)
@@ -1712,6 +1754,7 @@ func TestResearchGet(t *testing.T) {
 			ToDate:         "2025-02-01",
 			Cursor:         "cursor-1",
 			PageSize:       4,
+			MaxPageChars:   1200,
 			Synthesize:     true,
 		}
 		if !reflect.DeepEqual(gotReq, want) {
@@ -1743,11 +1786,16 @@ func TestResearchGet(t *testing.T) {
 		cases := []struct {
 			query       string
 			wantMessage string
+			wantParam   string
 		}{
-			{"web_max_results=abc", "web_max_results must be an integer"},
-			{"scrape_top_n=abc", "scrape_top_n must be an integer"},
-			{"page_size=abc", "page_size must be an integer"},
-			{"synthesize=maybe", "synthesize must be a boolean"},
+			{"web_max_results=abc", "web_max_results must be an integer", ""},
+			{"scrape_top_n=abc", "scrape_top_n must be an integer", ""},
+			{"page_size=abc", "page_size must be an integer", ""},
+			{"max_page_chars=abc", "max_page_chars must be an integer", "max_page_chars"},
+			{"max_page_chars=0", "max_page_chars must be between 1 and 50000", "max_page_chars"},
+			{"max_page_chars=-5", "max_page_chars must be between 1 and 50000", "max_page_chars"},
+			{"max_page_chars=50001", "max_page_chars must be between 1 and 50000", "max_page_chars"},
+			{"synthesize=maybe", "synthesize must be a boolean", ""},
 		}
 		for _, tc := range cases {
 			t.Run(tc.query, func(t *testing.T) {
@@ -1763,12 +1811,69 @@ func TestResearchGet(t *testing.T) {
 				if eb.Message != tc.wantMessage {
 					t.Errorf("message = %q, want %q", eb.Message, tc.wantMessage)
 				}
+				if eb.Param != tc.wantParam {
+					t.Errorf("param = %q, want %q", eb.Param, tc.wantParam)
+				}
 				if called {
 					t.Error("researcher must not be called for invalid query parameters")
 				}
 			})
 		}
 	})
+}
+
+func TestResearchContinuationQueryMismatchHTTP(t *testing.T) {
+	t.Parallel()
+	const secret = "http-research-continuation-secret"
+	results := make([]provider.SearchResult, 7)
+	for i := range results {
+		url := fmt.Sprintf("https://pages.test/%02d", i+1)
+		results[i] = provider.SearchResult{Title: fmt.Sprintf("Page %d", i+1), URL: url, Snippet: "snippet"}
+	}
+	searchCalls := 0
+	searcher := searchFunc(func(_ context.Context, req search.Request) (*search.Response, error) {
+		searchCalls++
+		return &search.Response{Query: req.Query, ProviderUsed: "tavily", Results: results}, nil
+	})
+	extractor := researchExtractFunc(func(_ context.Context, url string, _ extract.ExtractOptions) (provider.ExtractResult, error) {
+		return provider.ExtractResult{
+			URL:     url,
+			Title:   "Page",
+			Content: "Scraped content for " + url + " " + strings.Repeat("body ", 20),
+		}, nil
+	})
+	agg := research.NewAggregatorWithOptions(searcher, extractor, research.Options{CursorSecret: secret})
+	srv := New(Options{Researcher: agg})
+
+	rec := serve(t, srv, http.MethodPost, "/v1/research", strings.NewReader(`{"query":"alpha","scrape_top_n":7}`))
+	assertJSONResponse(t, rec, http.StatusOK)
+	var first research.Response
+	decodeBody(t, rec.Body.Bytes(), &first)
+	if first.Pagination == nil || first.Pagination.Cursor == "" {
+		t.Fatalf("first response pagination = %+v, want cursor", first.Pagination)
+	}
+	cursorToken := first.Pagination.Cursor
+	if searchCalls != 1 {
+		t.Fatalf("search calls = %d, want 1", searchCalls)
+	}
+
+	rec = serve(t, srv, http.MethodPost, "/v1/research", strings.NewReader(`{"query":"beta","cursor":"`+cursorToken+`"}`))
+	eb := assertErrorResponse(t, rec, http.StatusBadRequest, "invalid_request")
+	if eb.Param != "query" {
+		t.Errorf("param = %q, want query", eb.Param)
+	}
+	if eb.Message != "cursor does not match query" {
+		t.Errorf("message = %q, want cursor does not match query", eb.Message)
+	}
+	if eb.Hint != "when paginating, send only cursor and optionally the matching query" {
+		t.Errorf("hint = %q, want continuation hint", eb.Hint)
+	}
+	if eb.Retryable {
+		t.Error("retryable = true, want false")
+	}
+	if searchCalls != 1 {
+		t.Errorf("search calls after invalid continuation = %d, want 1", searchCalls)
+	}
 }
 
 func TestResearchErrorMapping(t *testing.T) {
@@ -1785,6 +1890,7 @@ func TestResearchErrorMapping(t *testing.T) {
 		wantCode         string
 		messageSub       string
 		wantHint         string
+		wantParam        string
 		wantRetryable    bool
 		wantRetryAfter   int
 		wantProviderErrs []search.ProviderError
@@ -1859,6 +1965,26 @@ func TestResearchErrorMapping(t *testing.T) {
 			wantCode:      "invalid_request",
 			messageSub:    "cannot synthesize with cursor",
 			wantHint:      "start a new research request without a cursor or omit synthesize",
+			wantRetryable: false,
+		},
+		{
+			name:          "invalid_continuation_field",
+			err:           &research.InvalidContinuationError{Param: "mode", Message: "mode cannot be combined with cursor", HintText: "when paginating, send only cursor and optionally the matching query"},
+			wantStatus:    http.StatusBadRequest,
+			wantCode:      "invalid_request",
+			messageSub:    "mode cannot be combined with cursor",
+			wantHint:      "when paginating, send only cursor and optionally the matching query",
+			wantParam:     "mode",
+			wantRetryable: false,
+		},
+		{
+			name:          "wrapped_invalid_continuation_query",
+			err:           wrappedTestError{prefix: "continue", err: &research.InvalidContinuationError{Param: "query", Message: "cursor does not match query", HintText: "when paginating, send only cursor and optionally the matching query"}},
+			wantStatus:    http.StatusBadRequest,
+			wantCode:      "invalid_request",
+			messageSub:    "cursor does not match query",
+			wantHint:      "when paginating, send only cursor and optionally the matching query",
+			wantParam:     "query",
 			wantRetryable: false,
 		},
 		{
@@ -1951,6 +2077,9 @@ func TestResearchErrorMapping(t *testing.T) {
 			}
 			if eb.Hint != tc.wantHint {
 				t.Errorf("hint = %q, want %q", eb.Hint, tc.wantHint)
+			}
+			if eb.Param != tc.wantParam {
+				t.Errorf("param = %q, want %q", eb.Param, tc.wantParam)
 			}
 			if eb.Retryable != tc.wantRetryable {
 				t.Errorf("retryable = %v, want %v", eb.Retryable, tc.wantRetryable)
@@ -2769,6 +2898,7 @@ type parityHealthStatus struct {
 	CircuitState  string   `json:"circuit_state,omitempty"`
 	Search        *bool    `json:"search,omitempty"`
 	Extract       *bool    `json:"extract,omitempty"`
+	Map           *bool    `json:"map,omitempty"`
 }
 
 func toParityHealthStatus(s provider.HealthStatus) parityHealthStatus {
@@ -2787,6 +2917,9 @@ func toParityHealthStatus(s provider.HealthStatus) parityHealthStatus {
 	}
 	if s.Extract {
 		out.Extract = new(true)
+	}
+	if s.Map {
+		out.Map = new(true)
 	}
 	return out
 }
@@ -3403,8 +3536,8 @@ func TestEncoderParity(t *testing.T) {
 			{
 				name: "healthy_mixed",
 				statuses: []provider.HealthStatus{
-					{Name: "tavily", Configured: true, AvailableKeys: 2, Status: provider.HealthOK, HealthScore: 0.87, CircuitState: "closed", Search: true, Extract: true},
-					{Name: "firecrawl", Configured: false, Status: provider.HealthNotConfigured, Search: true, Extract: true},
+					{Name: "tavily", Configured: true, AvailableKeys: 2, Status: provider.HealthOK, HealthScore: 0.87, CircuitState: "closed", Search: true, Extract: true, Map: true},
+					{Name: "firecrawl", Configured: false, Status: provider.HealthNotConfigured, Search: true, Extract: true, Map: true},
 					{Name: "native", Configured: true, Status: provider.HealthOK, CircuitState: "half-open", Extract: true},
 				},
 			},

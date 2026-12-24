@@ -704,6 +704,9 @@ func appendHealthStatus(dst []byte, s *provider.HealthStatus) []byte {
 	if s.Extract {
 		dst = append(dst, `,"extract":true`...)
 	}
+	if s.Map {
+		dst = append(dst, `,"map":true`...)
+	}
 	if s.LastError != "" {
 		dst = append(dst, `,"last_error":`...)
 		dst = appendJSONString(dst, s.LastError)

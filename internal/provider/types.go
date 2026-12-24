@@ -261,6 +261,7 @@ type HealthStatus struct {
 	CircuitState     string     `json:"circuit_state,omitempty"`
 	Search           bool       `json:"search,omitempty"`
 	Extract          bool       `json:"extract,omitempty"`
+	Map              bool       `json:"map,omitempty"`
 	LastError        string     `json:"last_error,omitempty"`
 	LastErrorCode    string     `json:"last_error_code,omitempty"`
 	LastErrorAt      *time.Time `json:"last_error_at,omitempty"`

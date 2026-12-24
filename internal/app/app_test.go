@@ -715,6 +715,7 @@ type providerHealthSpec struct {
 	name    string
 	search  bool
 	extract bool
+	mapCap  bool
 }
 
 // allProviderHealthSpecs lists every provider health entry in the order the
@@ -722,9 +723,9 @@ type providerHealthSpec struct {
 var allProviderHealthSpecs = []providerHealthSpec{
 	{name: "epochal", search: true, extract: true},
 	{name: "exa", search: true, extract: true},
-	{name: "firecrawl", search: true, extract: true},
+	{name: "firecrawl", search: true, extract: true, mapCap: true},
 	{name: "parallel", search: true, extract: true},
-	{name: "tavily", search: true, extract: true},
+	{name: "tavily", search: true, extract: true, mapCap: true},
 	{name: "you", search: true, extract: true},
 	{name: "arxiv", search: true},
 	{name: "jina", extract: true},
@@ -743,7 +744,7 @@ func expectedNoProviderHealth() []provider.HealthStatus {
 		}
 		statuses = append(statuses, provider.HealthStatus{
 			Name: spec.name, Status: provider.HealthNotConfigured,
-			Search: spec.search, Extract: spec.extract,
+			Search: spec.search, Extract: spec.extract, Map: spec.mapCap,
 		})
 	}
 	return statuses
@@ -774,7 +775,7 @@ func expectedAllProviderHealth() []provider.HealthStatus {
 		}
 		statuses = append(statuses, provider.HealthStatus{
 			Name: spec.name, Configured: true, AvailableKeys: keys, Status: provider.HealthOK,
-			HealthScore: 1, CircuitState: "closed", Search: spec.search, Extract: spec.extract,
+			HealthScore: 1, CircuitState: "closed", Search: spec.search, Extract: spec.extract, Map: spec.mapCap,
 		})
 	}
 	return statuses

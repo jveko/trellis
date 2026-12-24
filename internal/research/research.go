@@ -67,6 +67,60 @@ func (e *StrategyError) Error() string {
 // Unwrap exposes ErrInvalidStrategy for errors.Is.
 func (e *StrategyError) Unwrap() error { return ErrInvalidStrategy }
 
+// InvalidContinuationError reports a continuation request that combines a
+// cursor with fields that only apply to fresh research calls.
+type InvalidContinuationError struct {
+	Param    string
+	Message  string
+	HintText string
+}
+
+func (e *InvalidContinuationError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// Hint returns the actionable next step for an invalid continuation request.
+func (e *InvalidContinuationError) Hint() string {
+	if e == nil {
+		return ""
+	}
+	return e.HintText
+}
+
+const continuationHint = "when paginating, send only cursor and optionally the matching query"
+
+func validateContinuationFields(req Request) error {
+	fields := []struct {
+		name string
+		set  bool
+	}{
+		{"web_max_results", req.WebMaxResults != 0},
+		{"scrape_top_n", req.ScrapeTopN != 0},
+		{"mode", req.Mode != ""},
+		{"intent", req.Intent != ""},
+		{"strategy", req.Strategy != ""},
+		{"include_domains", len(req.IncludeDomains) > 0},
+		{"exclude_domains", len(req.ExcludeDomains) > 0},
+		{"from_date", req.FromDate != ""},
+		{"to_date", req.ToDate != ""},
+		{"page_size", req.PageSize != 0},
+		{"max_page_chars", req.MaxPageChars != 0},
+	}
+	for _, field := range fields {
+		if field.set {
+			return &InvalidContinuationError{
+				Param:    field.name,
+				Message:  field.name + " cannot be combined with cursor",
+				HintText: continuationHint,
+			}
+		}
+	}
+	return nil
+}
+
 const (
 	defaultWebMaxResults = 5
 	maxWebResults        = 20
@@ -166,6 +220,7 @@ type Request struct {
 	ToDate         string              `json:"to_date,omitempty"`
 	Cursor         string              `json:"cursor,omitempty"`
 	PageSize       int                 `json:"page_size,omitempty"`
+	MaxPageChars   int                 `json:"max_page_chars,omitempty"`
 	Synthesize     bool                `json:"synthesize,omitempty"`
 	OnProgress     func(Progress)      `json:"-"`
 }
@@ -249,10 +304,7 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 		if req.Synthesize {
 			return nil, ErrSynthesizeWithCursor
 		}
-		if _, err := normalizeResearchMode(req.Mode); err != nil {
-			return nil, err
-		}
-		if _, err := normalizeResearchStrategy(req.Strategy); err != nil {
+		if err := validateContinuationFields(req); err != nil {
 			return nil, err
 		}
 		return a.continueResearch(req)
@@ -274,6 +326,7 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 	}
 
 	pageSize := a.resolvePageSize(req.PageSize)
+	maxPageChars := resolveMaxPageChars(req.MaxPageChars)
 
 	webMax := req.WebMaxResults
 	if webMax <= 0 {
@@ -386,7 +439,7 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 				scrapedPages[i] = ScrapedPage{URL: target, Error: scrapeSkippedError, ErrorCode: provider.ErrorCodeTimeout, ErrorHint: "reduce scrape_top_n or retry later", Retryable: true}
 			}
 		} else {
-			pages, scrapePartial, err := a.scrapeTargets(ctx, outerCtx, targets, remaining)
+			pages, scrapePartial, err := a.scrapeTargets(ctx, outerCtx, targets, remaining, maxPageChars)
 			if err != nil {
 				return nil, err
 			}
@@ -422,6 +475,7 @@ func (a *Aggregator) scrapeTargets(
 	ctx, outerCtx context.Context,
 	targets []string,
 	budget time.Duration,
+	maxPageChars int,
 ) ([]ScrapedPage, bool, error) {
 	scrapeCtx, cancel := context.WithTimeout(outerCtx, budget)
 	defer cancel()
@@ -440,7 +494,7 @@ func (a *Aggregator) scrapeTargets(
 				return
 			}
 			defer func() { <-sem }()
-			results <- scrapeResult{index: i, page: a.scrapeOne(ctx, outerCtx, scrapeCtx, target)}
+			results <- scrapeResult{index: i, page: a.scrapeOne(ctx, outerCtx, scrapeCtx, target, maxPageChars)}
 		}(i, target)
 	}
 
@@ -475,9 +529,9 @@ type scrapeResult struct {
 	page  ScrapedPage
 }
 
-func (a *Aggregator) scrapeOne(parentCtx, outerCtx, scrapeCtx context.Context, target string) ScrapedPage {
+func (a *Aggregator) scrapeOne(parentCtx, outerCtx, scrapeCtx context.Context, target string, maxPageChars int) ScrapedPage {
 	opts := extract.ExtractOptions{
-		MaxChars:        scrapeMaxChars,
+		MaxChars:        maxPageChars,
 		OnlyMainContent: new(true),
 	}
 	result, err := a.extractor.ExtractOne(scrapeCtx, target, opts)
@@ -807,6 +861,13 @@ func (a *Aggregator) resolvePageSize(requested int) int {
 		return clampPageSize(a.pageSize)
 	}
 	return defaultPageSize
+}
+
+func resolveMaxPageChars(requested int) int {
+	if requested <= 0 || requested > scrapeMaxChars {
+		return scrapeMaxChars
+	}
+	return requested
 }
 
 func clampPageSize(size int) int {

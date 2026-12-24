@@ -298,22 +298,32 @@ no_providers`, `504 timeout`).
   "health_score": 1,
   "circuit_state": "closed",
   "search": true,
-  "extract": true
+  "extract": true,
+  "map": true
 }
 ```
 
 `status` is `ok` (configured with ready keys, or a keyless provider),
 `no_healthy_keys` (configured but no key is currently available), or
-`not_configured`. Optional details include `last_error`, `last_error_code`,
-`last_error_at`, `rate_limited_at`, `quota_exhausted_at`, `last_status_code`,
-`total_requests`, `error_count`, and `rate_limit_count`. `circuit_state` is
-reported when the provider exposes breaker state.
+`not_configured`. Capability booleans are `search`, `extract`, and `map`
+(`map` is emitted when the provider supports map discovery, i.e. Firecrawl and
+Tavily). `native` is a built-in keyless extractor, so it is always configured
+and `ok` even with no provider keys. Optional details include `last_error`,
+`last_error_code`, `last_error_at`, `rate_limited_at`, `quota_exhausted_at`,
+`last_status_code`, `total_requests`, `error_count`, and `rate_limit_count`.
+`circuit_state` is reported when the provider exposes breaker state.
 
 `healthy` is true only when every provider status is `ok` or
 `not_configured`, no circuit is open, and no provider has a recorded quota
-exhaustion. Health and breaker snapshots persist to SQLite and restore at
-startup, so scores and open circuits survive restarts until they recover or
-are reset.
+exhaustion. Because `native` is configured and healthy, a zero-key deployment
+still reports `healthy: true`; search and map requests return `503
+no_providers` until keys are configured. Health and breaker snapshots persist
+to SQLite and restore at startup, so scores and open circuits survive restarts
+until they recover or are reset.
+
+MCP `trellis_health` returns these same provider statuses (including `map`)
+plus `configured_providers` and `capabilities`; see
+[mcp.md](mcp.md#health).
 
 ## Extract
 
@@ -520,6 +530,7 @@ parameters.
 | `synthesize` | `false` | Synthesis is not configured; `true` returns non-retryable `503 synthesis_unavailable` on fresh requests and `400 invalid_request` with a cursor |
 | `web_max_results` | `5` | Clamped 1–20 |
 | `scrape_top_n` | `1` | Clamped 1–10 |
+| `max_page_chars` | `50000` | Per-scraped-page content cap; non-integer values and values outside 1–50000 return `400 invalid_request` with `param: max_page_chars`. Omitted defaults to 50000. Truncated pages set `truncated: true`. |
 | `mode` | `auto` | `auto`, `web`, `news`, `docs`, `research`, `github`, `pdf`; `auto` becomes `web` for the web search leg |
 | `intent` | `auto` | Same values as search |
 | `strategy` | `auto` | `auto`, `fast`, `balanced`, `verify`, `deep`; `auto`, `fast`, and `deep` clamp to `balanced`; `max` and unknown values are rejected |
@@ -542,14 +553,16 @@ Research runs within a 60s outer budget:
    query parameters such as `utm_*`/`ref`. Web results are deduplicated by
    normalized URL.
 2. Up to `scrape_top_n` targets are extracted concurrently, up to 4 at a time,
-   with a 50,000-character cap, main-content extraction, and the strict quality
-   gate. Targets prefer URLs cited by the answer that pass the request's
-   domain filters, then fill remaining slots from the deduplicated web results.
-   Scraping reserves 2s of the budget and is skipped when less than 5s remain;
-   skipped pages carry typed timeout errors and `evidence.partial` is set.
+   with a per-page content cap of `max_page_chars` (default 50,000), main-content
+   extraction, and the strict quality gate. Targets prefer URLs cited by the
+   answer that pass the request's domain filters, then fill remaining slots from
+   the deduplicated web results. Scraping reserves 2s of the budget and is
+   skipped when less than 5s remain; skipped pages carry typed timeout errors
+   and `evidence.partial` is set.
 3. Each scraped page records `provider`, `truncated`, and `warnings`, or
    typed failure fields (`error`, `error_code`, `error_hint`, `retryable`,
-   `retry_after_seconds`). Web search failures appear in `provider_errors`.
+   `retry_after_seconds`). Page content is capped at `max_page_chars` and sets
+   `truncated: true` when cut. Web search failures appear in `provider_errors`.
    Skipped scrapes or a scrape-phase timeout set `evidence.partial=true` with
    a summary; individual page failures stay in `scraped_pages`.
 4. If the web search leg itself exceeds 60s, the request returns `504
@@ -600,14 +613,22 @@ Continuation responses repeat `query`, return `web_results: []`, the next
 `provider_errors`, and `pagination` with `page`, `page_size`, `has_more`,
 `total`, and the next `cursor` when more pages remain.
 
+Continuation requests accept only `cursor` and an optional `query` that matches
+the cursor's query. Supplying any other request field (`web_max_results`,
+`scrape_top_n`, `mode`, `intent`, `strategy`, `include_domains`,
+`exclude_domains`, `from_date`, `to_date`, `page_size`, `max_page_chars`, or
+`synthesize`) returns `400 invalid_request` with `param` naming that field and
+a continuation hint. A non-matching `query` returns `400 invalid_request` with
+`param: "query"`.
+
 The cursor is a short opaque 32-character token (a random ID with a truncated
 HMAC) referencing process-local pagination state bound to the original request
 basis (query, mode, intent, strategy, domain filters, date bounds,
-`web_max_results`, and `scrape_top_n`); it is valid for 120s. The full response
-and cursor state are held in process-local memory for 120s, so re-running the
-same query does not overwrite an earlier cursor's snapshot. Cursors and
-snapshots are lost on restart and are not shared between processes. A
-malformed, tampered, or mismatched cursor returns `400 invalid_cursor`; an
+`web_max_results`, `scrape_top_n`, and `max_page_chars`); it is valid for 120s.
+The full response and cursor state are held in process-local memory for 120s,
+so re-running the same query does not overwrite an earlier cursor's snapshot.
+Cursors and snapshots are lost on restart and are not shared between processes.
+A malformed, tampered, or wrong-secret cursor returns `400 invalid_cursor`; an
 expired cursor, evicted state, or missing snapshot returns `410
 cursor_expired`. `TRELLIS_CURSOR_SECRET` authenticates cursor tokens; when
 unset, a random per-process secret is generated.

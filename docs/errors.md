@@ -44,7 +44,7 @@ Fields:
 | `error` / `code` | Stable operation-level code (`provider_error`, `invalid_request`, `timeout`, `no_providers`, `synthesis_unavailable`, ...). `error` is the legacy alias. |
 | `message` | Human-readable, single-line explanation of what failed. |
 | `status` | HTTP status, matching the response. |
-| `retryable` | Always emitted. True only for transient failures (rate limits, provider failures derived from retryable attempts, and timeouts/cancellations where appropriate). Deterministic codes (`invalid_request`, `invalid_json`, `not_found`, `method_not_allowed`, `payload_too_large`, `invalid_cursor`, `cursor_expired`, `no_providers`, `synthesis_unavailable`, `unavailable`, and auth/admin validation codes) are always `false`, even when the HTTP status is `503` or `504`-like. |
+| `retryable` | Always emitted. True only for transient failures (rate limits, provider failures derived from retryable attempts, and timeouts/cancellations where appropriate). Deterministic codes (`invalid_request`, `invalid_json`, `not_found`, `method_not_allowed`, `payload_too_large`, `invalid_cursor`, `cursor_expired`, `no_providers`, `synthesis_unavailable`, `unavailable`, `internal_error`, and auth/admin validation codes) are always `false`, even when the HTTP status is `503` or `504`-like. |
 | `retry_after_seconds` | Optional earliest plausible retry delay: the minimum across provider failures with a positive delay. When present and positive, the response also sets the `Retry-After` header to the same integer seconds (without overwriting an existing header). |
 | `request_id` | Same value as the `X-Request-ID` response header (a valid inbound ID is echoed, otherwise generated). |
 | `param` | Optional request parameter associated with the failure when the provider names one. |
@@ -90,11 +90,18 @@ when the provider supplied them.
 
 `extract` per-URL `errors[]` add `url` and `attempts[]`, the typed
 `provider.ErrorInfo` list for every extractor tried. Each attempt can carry
-`upstream_code`, `request_id`, `param`, and `docs_url`. If no URL succeeds, the
-body also carries top-level envelope fields (`error`, `code`, `message`,
-`status`, `hint`, `retryable`, `retry_after_seconds`, `request_id`, and
-`docs_url`); that top-level `retryable` is true only when at least one per-URL
-error or attempt is retryable.
+`upstream_code`, `request_id`, `param`, and `docs_url`. On the REST endpoint, if
+no URL succeeds, the body also carries top-level envelope fields (`error`,
+`code`, `message`, `status`, `hint`, `retryable`, `retry_after_seconds`,
+`request_id`, and `docs_url`); that top-level `retryable` is true only when at
+least one per-URL error or attempt is retryable. MCP `extract_url` returns a
+uniform typed tool-error payload with `url_errors[]` in that case; see
+[MCP behavior](#mcp-behavior).
+
+Obvious soft-404/missing-page extractions are rejected by the extract quality
+gate: short pages whose title or leading content is a 404/not-found/error-page
+shell become per-URL `not_found` errors rather than content. The detector is
+conservative so long substantive documentation about HTTP 404 is not rejected.
 
 `extract` results include `json` as a raw JSON value, not a quoted string, when
 a schema or prompt extraction returns structured output.
@@ -272,27 +279,57 @@ token returns `401 unauthorized`. A valid token returns its `role` and
 - Partial results return `isError: false` with typed `provider_errors[]`,
   `errors[]`, or `scraped_pages[]`.
 - Expected failures return `isError: true` with:
-  - one concise text line: `Error [code]: message [providers: ...] Retry after
-    Ns. Not retryable. Upstream code: ... Param: ... Request ID: ... Docs: ...
-    Hint: ...` (metadata segments appear only when present; `Not retryable.`
-    appears for deterministic codes: `invalid_request`, `invalid_cursor`,
-    `cursor_expired`, `no_providers`, `synthesis_unavailable`, and
-    `unavailable`)
+  - one concise text line: `Error [code]: message [providers: ...] <retry
+    marker> Upstream code: ... Param: ... Request ID: ... Docs: ...
+    Hint: ...` (metadata segments appear only when present). The retry marker
+    always matches `retryable`: `Retry after Ns.` when retryable with a
+    positive delay, `Retryable.` when retryable without a delay, and `Not
+    retryable.` otherwise. Deterministic codes including `invalid_request`,
+    `invalid_cursor`, `cursor_expired`, `no_providers`, `not_found`,
+    `synthesis_unavailable`, `unavailable`, and `internal_error` are not
+    retryable; `internal_error` uses the hint `server error; do not retry
+    automatically; check logs and trellis_health`.
   - JSON Schema argument validation failures use concise single-line messages
     (no raw schema dumps) and preserve `param`, `hint`, and the structured
-    error object.
+    error object. Hints name the offending field or an allowed value and never
+    suggest calling `tools/list`; string-or-array fields report that the value
+    must be a string or an array of strings.
   - `structuredContent.error`: `{code,message,hint,retryable,
-    retry_after_seconds,provider_errors,attempts,upstream_code,request_id,
-    param,docs_url}`
-- `extract_url` all-URL failure keeps its `extract.Response` in
-  `structuredContent`, including typed `errors[]` and `attempts[]`.
+    retry_after_seconds,provider_errors,attempts,url_errors,upstream_code,
+    request_id,param,docs_url}`
+- `extract_url` all-URL failure returns the uniform typed error envelope:
+  `isError: true` with `structuredContent.error` carrying aggregate `code`
+  (`not_found` when every URL error is `not_found`, otherwise
+  `provider_error`), `message`, `hint`, `retryable` (true if any URL error is
+  retryable), `retry_after_seconds` (smallest positive delay), propagated
+  metadata, and `url_errors[]` with each per-URL `extract.URLError` (including
+  `attempts[]`). This payload validates against the published tool-error
+  output schema; Markdown still shows the per-URL failure summary.
 - `trellis_map` returns `extract.MapResponse` in `structuredContent`; failures
   return the typed error object above with `attempts[]` and provider metadata.
-- Provider enums in tool input schemas are filtered to providers configured in
-  the current deployment; `auto` and `native` remain where applicable.
+- Provider enums, examples, capability notes, and unknown-provider hints in
+  tool input schemas come from the effective configured provider sets: search
+  and map providers in priority order, and extract providers filtered by the
+  `TRELLIS_EXTRACT_PRIORITY` allowlist with `native` always last. `auto` and
+  `native` remain where applicable. Disabling or removing keys and the
+  extract allowlist therefore change the published values.
+- The effective sets are read live: admin key add/enable/disable/remove
+  refreshes tools/list metadata on the next HTTP `/mcp` request. Stdio obtains
+  the server at start and needs a restart to pick up configuration changes.
+- Research continuations accept only `cursor` and an optional matching
+  `query`; any other supplied field or a non-matching `query` returns
+  `invalid_request` with the offending `param` and a continuation hint.
+  Malformed, tampered, or wrong-secret cursors return `invalid_cursor`;
+  expired cursors or missing snapshots return `cursor_expired`.
+- Semantic validation errors carry `param` for the offending field (for
+  example `query`, `cursor`, `mode`, `strategy`, `provider`, `providers`,
+  `from_date`, `to_date`, `url`, `urls`, `max_page_chars`, or `synthesize`),
+  and date fields reject non-calendar and reversed ranges before provider I/O.
 - Tool descriptions state the error contract so agents inspect `code`, `hint`,
   `retryable`, `retry_after_seconds`, `upstream_code`, `request_id`, `param`,
-  and `docs_url` instead of parsing prose.
+  and `docs_url` instead of parsing prose. Timeout hints name only real
+  controls for that tool; `provider` + non-empty `providers` conflicts return
+  `invalid_request` with `param: providers`.
 
 MCP telemetry maps tool errors to statuses matching the REST mapping for log
 rows: 400 for validation, 429 for rate or quota errors, 502 for

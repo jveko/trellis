@@ -697,6 +697,106 @@ func TestResearchScrapeTargetsDedupeAndOrder(t *testing.T) {
 	}
 }
 
+type stubResearchExtractProvider struct {
+	name string
+	fn   func(context.Context, provider.ExtractQuery) (provider.ExtractResult, error)
+}
+
+func (s *stubResearchExtractProvider) Name() string { return s.name }
+
+func (s *stubResearchExtractProvider) Extract(ctx context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+	return s.fn(ctx, q)
+}
+
+func TestResearchMaxPageCharsCapsScrapedContent(t *testing.T) {
+	t.Parallel()
+	content := strings.Repeat("readable body content ", 20)
+	urls := makeURLs(1)
+	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
+		return webResultsResponse(urls...), nil
+	}}
+	ext := extract.NewAggregator([]provider.ExtractProvider{
+		&stubResearchExtractProvider{name: "hosted", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
+			return provider.ExtractResult{URL: q.URL, Title: "Page", Content: content}, nil
+		}},
+	}, time.Second, 0, 16)
+	agg := research.NewAggregator(searcher, ext)
+	resp, err := agg.Research(context.Background(), research.Request{
+		Query:        "q",
+		ScrapeTopN:   1,
+		MaxPageChars: 60,
+	})
+	if err != nil {
+		t.Fatalf("Research() error = %v", err)
+	}
+	if len(resp.ScrapedPages) != 1 {
+		t.Fatalf("scraped pages = %d, want 1", len(resp.ScrapedPages))
+	}
+	page := resp.ScrapedPages[0]
+	if page.Error != "" || !page.Truncated || utf8.RuneCountInString(page.Content) != 60 {
+		t.Fatalf("scraped page = %+v (content runes %d), want 60-rune truncated content",
+			page, utf8.RuneCountInString(page.Content))
+	}
+}
+
+func TestResearchMaxPageChars(t *testing.T) {
+	t.Parallel()
+	urls := makeURLs(2)
+	cases := []struct {
+		name      string
+		requested int
+		wantMax   int
+	}{
+		{"default when omitted", 0, 50000},
+		{"default when negative", -100, 50000},
+		{"custom cap", 1200, 1200},
+		{"custom cap at limit", 50000, 50000},
+		{"clamped above limit", 50001, 50000},
+		{"clamped far above limit", 200000, 50000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
+				return webResultsResponse(urls...), nil
+			}}
+			extractor := &stubExtractor{fn: func(_ context.Context, url string, opts extract.ExtractOptions) (provider.ExtractResult, error) {
+				return provider.ExtractResult{
+					URL:       url,
+					Title:     "Page",
+					Content:   goodScrapedContent(url),
+					Truncated: url == urls[0],
+				}, nil
+			}}
+			agg := research.NewAggregator(searcher, extractor)
+			resp, err := agg.Research(context.Background(), research.Request{
+				Query:        "q",
+				ScrapeTopN:   2,
+				MaxPageChars: tc.requested,
+			})
+			if err != nil {
+				t.Fatalf("Research() error = %v", err)
+			}
+			calls := extractor.Calls()
+			if len(calls) != 2 {
+				t.Fatalf("extractor calls = %d, want 2", len(calls))
+			}
+			for _, call := range calls {
+				if call.opts.MaxChars != tc.wantMax {
+					t.Fatalf("extract MaxChars = %d, want %d", call.opts.MaxChars, tc.wantMax)
+				}
+			}
+			if len(resp.ScrapedPages) != 2 {
+				t.Fatalf("scraped pages = %d, want 2", len(resp.ScrapedPages))
+			}
+			if !resp.ScrapedPages[0].Truncated || resp.ScrapedPages[1].Truncated {
+				t.Fatalf("truncated flags = [%v, %v], want [true, false] from provider result",
+					resp.ScrapedPages[0].Truncated, resp.ScrapedPages[1].Truncated)
+			}
+		})
+	}
+}
+
 func TestResearchScrapeConcurrencyAndErrors(t *testing.T) {
 	t.Parallel()
 	u1 := "https://site.test/one"
@@ -1323,9 +1423,12 @@ func TestResearchPartialScrapeTimeoutSummary(t *testing.T) {
 	})
 }
 
-func TestResearchPaginationCursorValidatesModeAndStrategy(t *testing.T) {
+func TestResearchPaginationContinuationValidation(t *testing.T) {
 	t.Parallel()
-	const secret = "research-cursor-validation-secret"
+	const (
+		secret = "research-cursor-validation-secret"
+		hint   = "when paginating, send only cursor and optionally the matching query"
+	)
 	urls := makeURLs(7)
 	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
 		return webResultsResponse(urls...), nil
@@ -1340,57 +1443,112 @@ func TestResearchPaginationCursorValidatesModeAndStrategy(t *testing.T) {
 		t.Fatalf("Pagination = %+v, want cursor", fresh.Pagination)
 	}
 	token := fresh.Pagination.Cursor
-	checks := []struct {
-		name string
-		req  research.Request
-		want error
-	}{
-		{
-			name: "invalid mode social",
-			req:  research.Request{Cursor: token, Mode: "social"},
-			want: research.ErrUnsupportedMode,
-		},
-		{
-			name: "invalid mode unknown",
-			req:  research.Request{Cursor: token, Mode: "instant"},
-			want: research.ErrUnsupportedMode,
-		},
-		{
-			name: "invalid strategy",
-			req:  research.Request{Cursor: token, Strategy: "bogus"},
-			want: research.ErrInvalidStrategy,
-		},
-		{
-			name: "synthesize rejection precedes validation",
-			req:  research.Request{Cursor: token, Synthesize: true, Mode: "social", Strategy: "bogus"},
-			want: research.ErrSynthesizeWithCursor,
-		},
+
+	assertContinuationErr := func(t *testing.T, req research.Request, wantParam, wantMessage string) {
+		t.Helper()
+		resp, err := agg.Research(context.Background(), req)
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		var contErr *research.InvalidContinuationError
+		if !errors.As(err, &contErr) {
+			t.Fatalf("error = %v (%T), want *research.InvalidContinuationError", err, err)
+		}
+		if contErr.Param != wantParam || contErr.Message != wantMessage ||
+			contErr.Error() != wantMessage || contErr.Hint() != hint {
+			t.Fatalf("InvalidContinuationError = %+v hint=%q, want param=%q message=%q hint=%q",
+				contErr, contErr.Hint(), wantParam, wantMessage, hint)
+		}
 	}
-	for _, tc := range checks {
+
+	fieldCases := []struct {
+		name string
+		mut  func(*research.Request)
+	}{
+		{"web_max_results", func(r *research.Request) { r.WebMaxResults = 3 }},
+		{"scrape_top_n", func(r *research.Request) { r.ScrapeTopN = 2 }},
+		{"mode", func(r *research.Request) { r.Mode = "news" }},
+		{"invalid mode", func(r *research.Request) { r.Mode = "social" }},
+		{"intent", func(r *research.Request) { r.Intent = "exploratory" }},
+		{"strategy", func(r *research.Request) { r.Strategy = "verify" }},
+		{"include_domains", func(r *research.Request) { r.IncludeDomains = provider.StringList{"a.example"} }},
+		{"exclude_domains", func(r *research.Request) { r.ExcludeDomains = provider.StringList{"b.example"} }},
+		{"from_date", func(r *research.Request) { r.FromDate = "2025-01-01" }},
+		{"to_date", func(r *research.Request) { r.ToDate = "2025-02-01" }},
+		{"page_size", func(r *research.Request) { r.PageSize = 2 }},
+		{"max_page_chars", func(r *research.Request) { r.MaxPageChars = 1200 }},
+	}
+	for _, tc := range fieldCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, err := agg.Research(context.Background(), tc.req)
-			if resp != nil {
-				t.Fatalf("response = %+v, want nil", resp)
+			req := research.Request{Cursor: token}
+			tc.mut(&req)
+			wantParam := tc.name
+			if tc.name == "invalid mode" {
+				wantParam = "mode"
 			}
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("error = %v, want %v", err, tc.want)
-			}
+			assertContinuationErr(t, req, wantParam, wantParam+" cannot be combined with cursor")
 		})
 	}
 
-	resp, err := agg.Research(context.Background(), research.Request{
-		Cursor:   token,
-		Mode:     "news",
-		Strategy: "verify",
+	t.Run("synthesize rejection precedes field validation", func(t *testing.T) {
+		resp, err := agg.Research(context.Background(), research.Request{
+			Cursor:     token,
+			Synthesize: true,
+			Mode:       "social",
+			Strategy:   "bogus",
+		})
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		if !errors.Is(err, research.ErrSynthesizeWithCursor) {
+			t.Fatalf("error = %v, want ErrSynthesizeWithCursor", err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("valid continuation error = %v", err)
+
+	t.Run("mismatched query rejected", func(t *testing.T) {
+		assertContinuationErr(t,
+			research.Request{Cursor: token, Query: "different query"},
+			"query", "cursor does not match query")
+	})
+
+	t.Run("mismatched query rejected before page cache lookup", func(t *testing.T) {
+		payload := decodeResearchCursor(t, secret, token)
+		payload.CacheKey = "missing-cache-key"
+		missingToken := encodeResearchCursor(t, secret, payload)
+		resp, err := agg.Research(context.Background(), research.Request{Cursor: missingToken, Query: "different query"})
+		if resp != nil {
+			t.Fatalf("response = %+v, want nil", resp)
+		}
+		var contErr *research.InvalidContinuationError
+		if !errors.As(err, &contErr) || contErr.Param != "query" {
+			t.Fatalf("error = %v (%T), want query InvalidContinuationError before cache lookup", err, err)
+		}
+		if resp, err := agg.Research(context.Background(), research.Request{Cursor: missingToken}); resp != nil || !errors.Is(err, research.ErrCursorExpired) {
+			t.Fatalf("cache-miss continuation = %+v, %v; want ErrCursorExpired", resp, err)
+		}
+	})
+
+	validCases := []struct {
+		name  string
+		query string
+	}{
+		{"cursor only", ""},
+		{"matching query", "q"},
+		{"trimmed matching query", "  q  "},
 	}
-	if resp == nil || len(resp.ScrapedPages) != 2 {
-		t.Fatalf("valid continuation = %+v, want 2 scraped pages", resp)
-	}
-	if got := pageURLs(resp.ScrapedPages); !strSliceEqual(got, urls[5:]) {
-		t.Fatalf("continuation URLs = %v, want %v", got, urls[5:])
+	for _, tc := range validCases {
+		t.Run("valid continuation "+tc.name, func(t *testing.T) {
+			resp, err := agg.Research(context.Background(), research.Request{Cursor: token, Query: tc.query})
+			if err != nil {
+				t.Fatalf("valid continuation error = %v", err)
+			}
+			if resp == nil || len(resp.ScrapedPages) != 2 {
+				t.Fatalf("valid continuation = %+v, want 2 scraped pages", resp)
+			}
+			if got := pageURLs(resp.ScrapedPages); !strSliceEqual(got, urls[5:]) {
+				t.Fatalf("continuation URLs = %v, want %v", got, urls[5:])
+			}
+		})
 	}
 	if len(searcher.Calls()) != 1 || len(extractor.Calls()) != 7 {
 		t.Fatalf("calls searcher=%d extractor=%d, want 1/7", len(searcher.Calls()), len(extractor.Calls()))
@@ -1688,7 +1846,15 @@ func TestResearchPaginationCursorErrors(t *testing.T) {
 		tampered[0] = 'A'
 	}
 	checkErr(t, research.Request{Cursor: string(tampered)}, research.ErrInvalidCursor)
-	checkErr(t, research.Request{Query: "different query", Cursor: token}, research.ErrInvalidCursor)
+
+	if resp, err := agg.Research(context.Background(), research.Request{Query: "different query", Cursor: token}); resp != nil {
+		t.Fatalf("query-mismatch response = %+v, want nil", resp)
+	} else {
+		var contErr *research.InvalidContinuationError
+		if !errors.As(err, &contErr) || contErr.Param != "query" || contErr.Message != "cursor does not match query" {
+			t.Fatalf("query-mismatch error = %v (%T), want query InvalidContinuationError", err, err)
+		}
+	}
 
 	badPageSize := payload
 	badPageSize.PageSize = 0
