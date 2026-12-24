@@ -434,6 +434,13 @@ func (p *Provider) mapResponse(
 	if strings.TrimSpace(content) == "" {
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}
 	}
+	if data.HTTPStatus == http.StatusNotFound || data.HTTPStatus == http.StatusGone {
+		return provider.ExtractResult{}, &provider.HTTPError{
+			Provider: p.Name(),
+			Status:   data.HTTPStatus,
+			Body:     fmt.Sprintf("target returned HTTP %d", data.HTTPStatus),
+		}
+	}
 	maxChars := q.MaxChars
 	if maxChars <= 0 {
 		maxChars = defaultMaxChars

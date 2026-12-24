@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -725,32 +726,30 @@ func TestEnvelopeErrorMapping(t *testing.T) {
 func TestExtractSoftTargetErrors(t *testing.T) {
 	t.Parallel()
 
-	t.Run("target 404 with content and warning succeeds", func(t *testing.T) {
+	t.Run("target 404 with content returns not_found error", func(t *testing.T) {
 		t.Parallel()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, `{"code":200,"status":20000,"data":{`+
-				`"httpStatus":404,`+
-				`"httpStatusText":"Not Found",`+
-				`"content":"soft 404 body",`+
-				`"warning":"target returned HTTP 404"}}`)
-		}))
-		defer srv.Close()
-		p := jina.New(jina.Config{APIKeys: []string{"jina-key"}, BaseURL: srv.URL, Client: srv.Client()})
-		out, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/missing"})
-		if err != nil {
-			t.Fatalf("Extract() error = %v, want soft target error to succeed", err)
-		}
-		if out.Content != "soft 404 body" {
-			t.Fatalf("Content = %q, want soft 404 body", out.Content)
-		}
-		if out.URL != "https://example.com/missing" {
-			t.Fatalf("URL = %q, want query URL fallback", out.URL)
-		}
-		if out.Provider != "jina" {
-			t.Fatalf("Provider = %q, want jina", out.Provider)
-		}
-		if len(out.Warnings) != 1 || out.Warnings[0] != "target returned HTTP 404" {
-			t.Fatalf("Warnings = %v, want [target returned HTTP 404]", out.Warnings)
+		for _, status := range []int{http.StatusNotFound, http.StatusGone} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, `{"code":200,"status":20000,"data":{`+
+					`"httpStatus":`+strconv.Itoa(status)+`,`+
+					`"httpStatusText":"Not Found",`+
+					`"content":"soft 404 body",`+
+					`"warning":"target returned HTTP 404"}}`)
+			}))
+			p := jina.New(jina.Config{APIKeys: []string{"jina-key"}, BaseURL: srv.URL, Client: srv.Client()})
+			out, err := p.Extract(context.Background(), provider.ExtractQuery{URL: "https://example.com/missing"})
+			srv.Close()
+			var httpErr *provider.HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("status %d: error = %v, want *provider.HTTPError", status, err)
+			}
+			if httpErr.Provider != "jina" || httpErr.Status != status || httpErr.Retryable ||
+				httpErr.Body != "target returned HTTP "+strconv.Itoa(status) {
+				t.Fatalf("status %d: HTTPError = %+v, want non-retryable target status %d", status, *httpErr, status)
+			}
+			if out.Content != "" {
+				t.Fatalf("status %d: Content = %q, want empty on target error", status, out.Content)
+			}
 		}
 	})
 
