@@ -885,6 +885,15 @@ func TestExtractSoftNotFoundQualityGate(t *testing.T) {
 				title:   "404 Not Found",
 				content: "The requested resource is not available at this address right now.",
 			},
+			{
+				name:    "go.dev style missing file shell",
+				title:   " - The Go Programming Language",
+				content: "# to, err := human()\n\nopen definitely-not-found: file does not exist\n\nTry searching instead.",
+			},
+			{
+				name:    "net/http default 404 shell",
+				content: "404 page not found",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

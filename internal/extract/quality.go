@@ -102,6 +102,9 @@ var softNotFoundExactShells = [...]string{
 // documentation about HTTP 404 is not treated as a missing page.
 var softNotFoundLeadPhrases = [...]string{
 	"page not found",
+	"404 page not found",
+	"file does not exist",
+	"no such file or directory",
 	"page doesn't exist",
 	"page does not exist",
 	"page cannot be found",
