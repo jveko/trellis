@@ -102,6 +102,10 @@ Obvious soft-404/missing-page extractions are rejected by the extract quality
 gate: short pages whose title or leading content is a 404/not-found/error-page
 shell become per-URL `not_found` errors rather than content. The detector is
 conservative so long substantive documentation about HTTP 404 is not rejected.
+When a selected extraction chain includes a provider that does not report target
+HTTP status itself (You.com), a bounded native HEAD status probe (confirmed by
+GET for 404/410) rejects missing targets as per-URL `not_found` before hosted
+extraction; probe errors and other statuses proceed normally.
 
 `extract` results include `json` as a raw JSON value, not a quoted string, when
 a schema or prompt extraction returns structured output.

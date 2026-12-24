@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -40,7 +41,13 @@ const (
 	maxWorkers     = 8
 	maxErrorRunes  = 256
 	maxTitleRunes  = 100
+
+	statusProbeTimeout = 4 * time.Second
 )
+
+type targetStatusProbe interface {
+	ProbeTargetStatus(ctx context.Context, rawURL string) (int, error)
+}
 
 // ErrNoProviders reports that no extract providers are configured.
 var ErrNoProviders = errors.New("no extract providers configured")
@@ -371,6 +378,7 @@ type Aggregator struct {
 	health                *health.Tracker
 	logger                *slog.Logger
 	allowPrivateIPs       bool
+	statusProbe           targetStatusProbe
 }
 
 // inflightChain tracks the shared provider chain for one singleflight key so
@@ -411,12 +419,16 @@ func NewAggregatorWithDefaults(provs []provider.ExtractProvider, timeout, cacheT
 	}
 	filtered := make([]provider.ExtractProvider, 0, len(provs))
 	byName := make(map[string]provider.ExtractProvider, len(provs))
+	var statusProbe targetStatusProbe
 	for _, p := range provs {
 		if p == nil {
 			continue
 		}
 		filtered = append(filtered, p)
 		byName[strings.ToLower(strings.TrimSpace(p.Name()))] = p
+		if sp, ok := p.(targetStatusProbe); ok {
+			statusProbe = sp
+		}
 	}
 	return &Aggregator{
 		providers:            filtered,
@@ -425,6 +437,7 @@ func NewAggregatorWithDefaults(provs []provider.ExtractProvider, timeout, cacheT
 		cacheTTL:             cacheTTL,
 		cache:                cache.New[*provider.ExtractResult](cacheCapacity),
 		defaultMaxTotalChars: defaultMaxTotalChars,
+		statusProbe:          statusProbe,
 	}
 }
 
@@ -1512,6 +1525,20 @@ func (a *Aggregator) runProviders(
 	settings extractSettings,
 	selected []provider.ExtractProvider,
 ) (*provider.ExtractResult, error) {
+	if a.statusProbe != nil && needsStatusProbe(selected) {
+		probeCtx, cancel := context.WithTimeout(chainCtx, statusProbeTimeout)
+		status, err := a.statusProbe.ProbeTargetStatus(probeCtx, rawURL)
+		cancel()
+		if err == nil && (status == http.StatusNotFound || status == http.StatusGone) {
+			info := provider.ErrorInfo{
+				Provider: "native",
+				Code:     provider.ErrorCodeNotFound,
+				Message:  fmt.Sprintf("target returned HTTP %d", status),
+				Hint:     "verify the URL; not-found pages are rejected before running hosted extractors",
+			}
+			return nil, newProviderFailures([]provider.ErrorInfo{info})
+		}
+	}
 	failures := make([]provider.ErrorInfo, 0, len(selected))
 	schemaRequested := len(settings.schema) > 0
 	for _, p := range selected {
@@ -1621,6 +1648,19 @@ func (a *Aggregator) runProviders(
 		return &res, nil
 	}
 	return nil, newProviderFailures(failures)
+}
+
+func needsStatusProbe(selected []provider.ExtractProvider) bool {
+	for _, p := range selected {
+		if p == nil || strings.EqualFold(strings.TrimSpace(p.Name()), "native") {
+			continue
+		}
+		if aware, ok := p.(provider.TargetStatusAware); ok && aware.ReportsTargetStatus() {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func cacheKey(rawURL string, settings extractSettings, names []string) string {

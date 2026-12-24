@@ -89,6 +89,10 @@ func New(cfg Config) *Provider {
 // Name returns the provider name.
 func (p *Provider) Name() string { return "parallel" }
 
+// ReportsTargetStatus reports that Parallel extraction errors reject target
+// HTTP error responses itself.
+func (p *Provider) ReportsTargetStatus() bool { return true }
+
 // Capabilities returns the product capabilities Parallel supports.
 func (p *Provider) Capabilities() provider.Capabilities {
 	return provider.Capabilities{

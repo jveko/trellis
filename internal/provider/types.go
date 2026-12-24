@@ -235,6 +235,14 @@ type ExtractProvider interface {
 	Extract(ctx context.Context, q ExtractQuery) (ExtractResult, error)
 }
 
+// TargetStatusAware is implemented by extract providers that reject target
+// HTTP 404/410 responses themselves during Extract. Chains containing a
+// provider without this signal run a native status probe before hosted
+// extraction so status-blind extractors cannot return error pages as content.
+type TargetStatusAware interface {
+	ReportsTargetStatus() bool
+}
+
 // StatusProvider exposes provider capabilities and live key/circuit status.
 // Providers implement it; test stubs may omit it.
 type StatusProvider interface {

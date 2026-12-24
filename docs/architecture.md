@@ -192,7 +192,10 @@ the caller set `max_chars` below 50, content shortened by that cap is accepted
 after the anti-bot and empty checks. Short pages whose title or leading content
 is an obvious 404/not-found/error-page shell are rejected as per-URL `not_found`
 errors by a conservative detector that keeps long substantive documentation
-about HTTP 404 accepted.
+about HTTP 404 accepted. Chains containing a provider that does not report
+target HTTP status itself (You.com) also run a bounded native HEAD status probe
+(confirmed with GET for 404/410) before hosted extraction, rejecting missing
+targets as `not_found`; status-aware providers skip extra probing.
 
 Accepted results get a title fallback from the first content line, rune-boundary
 truncation, and a prompt-injection scan over title, description, content, and

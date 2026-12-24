@@ -196,6 +196,10 @@ func (p *Provider) redirectCheck(
 // Name returns the provider name.
 func (p *Provider) Name() string { return "native" }
 
+// ReportsTargetStatus reports that native extraction rejects target non-2xx
+// responses itself.
+func (p *Provider) ReportsTargetStatus() bool { return true }
+
 // Capabilities returns the product capabilities the native extractor supports.
 func (p *Provider) Capabilities() provider.Capabilities {
 	return provider.Capabilities{provider.CapExtract}
@@ -358,6 +362,50 @@ func isPublicIP(ip net.IP) bool {
 		return false
 	}
 	return true
+}
+
+// ProbeTargetStatus performs a lightweight HEAD request using the same URL,
+// domain, redirect, and private-network policy as Extract. When HEAD reports a
+// missing target, it confirms with GET before returning the status so servers
+// that mishandle HEAD do not turn valid pages into not-found errors. Errors are
+// non-fatal to callers and mean the normal extraction chain should proceed.
+func (p *Provider) ProbeTargetStatus(ctx context.Context, rawURL string) (int, error) {
+	target, err := provider.ValidateURL(rawURL)
+	if err != nil {
+		return 0, fmt.Errorf("native: %w", err)
+	}
+	if err := p.checkAllowedURL(target); err != nil {
+		return 0, err
+	}
+	release, err := provider.AcquireSlot(ctx, p.Name())
+	if err != nil {
+		return 0, fmt.Errorf("native: acquire slot: %w", err)
+	}
+	defer release()
+	status, err := p.probeStatus(ctx, http.MethodHead, target)
+	if err != nil || (status != http.StatusNotFound && status != http.StatusGone) {
+		return status, err
+	}
+	confirmed, confirmErr := p.probeStatus(ctx, http.MethodGet, target)
+	if confirmErr != nil {
+		return 0, confirmErr
+	}
+	return confirmed, nil
+}
+
+func (p *Provider) probeStatus(ctx context.Context, method, target string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, method, target, nil)
+	if err != nil {
+		return 0, fmt.Errorf("native: build status request: %w", err)
+	}
+	req.Header.Set("User-Agent", p.userAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return 0, requestError(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	return resp.StatusCode, nil
 }
 
 // Extract fetches q.URL and returns readable text.

@@ -365,6 +365,14 @@ concurrently. Successful per-URL results are cached for
 `TRELLIS_EXTRACT_CACHE_TTL` (default 5m) unless `force_fresh=true`; identical
 in-flight requests share one execution.
 
+When a selected chain includes a target-status-blind extractor (You.com),
+Trellis runs a native HEAD status probe (bounded to 4s, same SSRF/domain/
+redirect policy as native extraction) before hosted extraction. A `404`/`410`
+is confirmed with GET and returned as a per-URL `not_found` error before any
+hosted provider is called. Probe errors, timeouts, and other statuses are
+ignored and the normal chain proceeds. Status-aware extractors (`firecrawl`,
+`parallel`, `exa`, `epochal`, `tavily`, `jina`, `native`) skip the probe.
+
 `TRELLIS_JINA_KEYLESS=true` enables keyless Jina Reader extraction. Native
 extraction strips invisible Unicode format/control characters from content and
 titles, and `TRELLIS_NATIVE_ALLOWED_DOMAINS` restricts native fetches and

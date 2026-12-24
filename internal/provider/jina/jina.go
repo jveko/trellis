@@ -89,6 +89,10 @@ func New(cfg Config) *Provider {
 // Name returns the provider name.
 func (p *Provider) Name() string { return "jina" }
 
+// ReportsTargetStatus reports that Jina target 404/410 status handling rejects
+// missing pages itself.
+func (p *Provider) ReportsTargetStatus() bool { return true }
+
 // Capabilities reports the provider's supported product capabilities.
 func (p *Provider) Capabilities() provider.Capabilities {
 	return provider.Capabilities{provider.CapExtract}

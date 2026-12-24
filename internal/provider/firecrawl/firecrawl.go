@@ -77,6 +77,10 @@ func New(cfg Config) *Provider {
 // Name returns the provider name.
 func (p *Provider) Name() string { return "firecrawl" }
 
+// ReportsTargetStatus reports that Firecrawl scrape metadata rejects target
+// HTTP error responses itself.
+func (p *Provider) ReportsTargetStatus() bool { return true }
+
 // Capabilities reports the provider's supported product capabilities.
 func (p *Provider) Capabilities() provider.Capabilities {
 	return provider.Capabilities{provider.CapSearch, provider.CapExtract, provider.CapMap}

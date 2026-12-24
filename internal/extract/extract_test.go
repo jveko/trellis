@@ -39,6 +39,12 @@ type stubExtractProvider struct {
 
 func (s *stubExtractProvider) Name() string { return s.name }
 
+type statusAwareStubExtractProvider struct {
+	stubExtractProvider
+}
+
+func (s *statusAwareStubExtractProvider) ReportsTargetStatus() bool { return true }
+
 func (s *stubExtractProvider) Extract(ctx context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
 	s.mu.Lock()
 	s.queries = append(s.queries, q)
@@ -848,6 +854,137 @@ func TestExtractCappedShortContentQualityGate(t *testing.T) {
 		got := resp.Results[0]
 		if got.Provider != "native" || got.Content == "" || utf8.RuneCountInString(got.Content) > 10 || !got.Truncated {
 			t.Fatalf("result = %+v, want capped truncated native content", got)
+		}
+	})
+}
+
+func TestExtractPreflightTargetStatus(t *testing.T) {
+	t.Parallel()
+
+	newServer := func(headStatus, getStatus int, headCalls, getCalls *atomic.Int32) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodHead:
+				headCalls.Add(1)
+				w.WriteHeader(headStatus)
+			case http.MethodGet:
+				getCalls.Add(1)
+				if getStatus != 0 && getStatus != http.StatusOK {
+					w.WriteHeader(getStatus)
+					return
+				}
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte(`<html><head><title>Page</title></head><body><article><p>Readable public page content for the native extractor.</p></article></body></html>`))
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}))
+	}
+
+	t.Run("404 rejected before hosted providers", func(t *testing.T) {
+		t.Parallel()
+		var headCalls, getCalls atomic.Int32
+		srv := newServer(http.StatusNotFound, http.StatusNotFound, &headCalls, &getCalls)
+		defer srv.Close()
+		hosted := &stubExtractProvider{name: "hosted"}
+		nativeProv := native.New(native.Config{AllowPrivateIPs: true, Client: srv.Client()})
+		agg := extract.NewAggregator([]provider.ExtractProvider{hosted, nativeProv}, time.Second, 0, 16)
+		agg.SetAllowPrivateIPs(true)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{srv.URL + "/missing"}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if hosted.CallCount() != 0 || headCalls.Load() != 1 || getCalls.Load() != 1 {
+			t.Fatalf("hosted calls=%d head=%d get=%d, want hosted 0 head 1 get 1", hosted.CallCount(), headCalls.Load(), getCalls.Load())
+		}
+		if len(resp.Results) != 0 || len(resp.Errors) != 1 || resp.Errors[0].Code != provider.ErrorCodeNotFound {
+			t.Fatalf("results=%+v errors=%+v, want one not_found error", resp.Results, resp.Errors)
+		}
+		if !strings.Contains(resp.Errors[0].Hint, "before running hosted extractors") {
+			t.Fatalf("hint = %q, want preflight rejection hint", resp.Errors[0].Hint)
+		}
+	})
+
+	t.Run("head 404 but get 200 proceeds", func(t *testing.T) {
+		t.Parallel()
+		var headCalls, getCalls atomic.Int32
+		srv := newServer(http.StatusNotFound, http.StatusOK, &headCalls, &getCalls)
+		defer srv.Close()
+		hosted := &stubExtractProvider{name: "hosted"}
+		nativeProv := native.New(native.Config{AllowPrivateIPs: true, Client: srv.Client()})
+		agg := extract.NewAggregator([]provider.ExtractProvider{hosted, nativeProv}, time.Second, 0, 16)
+		agg.SetAllowPrivateIPs(true)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{srv.URL + "/ok"}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if hosted.CallCount() != 1 || headCalls.Load() != 1 || getCalls.Load() != 1 {
+			t.Fatalf("hosted calls=%d head=%d get=%d, want hosted 1 head 1 get 1", hosted.CallCount(), headCalls.Load(), getCalls.Load())
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 || resp.Results[0].Provider != "hosted" {
+			t.Fatalf("results=%+v errors=%+v, want hosted result", resp.Results, resp.Errors)
+		}
+	})
+
+	t.Run("head 403 proceeds without get", func(t *testing.T) {
+		t.Parallel()
+		var headCalls, getCalls atomic.Int32
+		srv := newServer(http.StatusForbidden, http.StatusOK, &headCalls, &getCalls)
+		defer srv.Close()
+		hosted := &stubExtractProvider{name: "hosted"}
+		nativeProv := native.New(native.Config{AllowPrivateIPs: true, Client: srv.Client()})
+		agg := extract.NewAggregator([]provider.ExtractProvider{hosted, nativeProv}, time.Second, 0, 16)
+		agg.SetAllowPrivateIPs(true)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{srv.URL + "/blocked-head"}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if hosted.CallCount() != 1 || headCalls.Load() != 1 || getCalls.Load() != 0 {
+			t.Fatalf("hosted calls=%d head=%d get=%d, want hosted 1 head 1 get 0", hosted.CallCount(), headCalls.Load(), getCalls.Load())
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 {
+			t.Fatalf("results=%+v errors=%+v, want hosted result", resp.Results, resp.Errors)
+		}
+	})
+
+	t.Run("status-aware hosted provider skips preflight", func(t *testing.T) {
+		t.Parallel()
+		var headCalls, getCalls atomic.Int32
+		srv := newServer(http.StatusNotFound, http.StatusNotFound, &headCalls, &getCalls)
+		defer srv.Close()
+		hosted := &statusAwareStubExtractProvider{stubExtractProvider: stubExtractProvider{name: "hosted"}}
+		nativeProv := native.New(native.Config{AllowPrivateIPs: true, Client: srv.Client()})
+		agg := extract.NewAggregator([]provider.ExtractProvider{hosted, nativeProv}, time.Second, 0, 16)
+		agg.SetAllowPrivateIPs(true)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{srv.URL + "/status-aware"}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if hosted.CallCount() != 1 || headCalls.Load() != 0 || getCalls.Load() != 0 {
+			t.Fatalf("hosted calls=%d head=%d get=%d, want hosted 1 head 0 get 0", hosted.CallCount(), headCalls.Load(), getCalls.Load())
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 {
+			t.Fatalf("results=%+v errors=%+v, want hosted result", resp.Results, resp.Errors)
+		}
+	})
+
+	t.Run("native-only skips preflight", func(t *testing.T) {
+		t.Parallel()
+		var headCalls, getCalls atomic.Int32
+		srv := newServer(http.StatusOK, http.StatusOK, &headCalls, &getCalls)
+		defer srv.Close()
+		nativeProv := native.New(native.Config{AllowPrivateIPs: true, Client: srv.Client()})
+		agg := extract.NewAggregator([]provider.ExtractProvider{nativeProv}, time.Second, 0, 16)
+		agg.SetAllowPrivateIPs(true)
+		resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{srv.URL + "/native"}})
+		if err != nil {
+			t.Fatalf("Extract() error = %v", err)
+		}
+		if headCalls.Load() != 0 || getCalls.Load() != 1 {
+			t.Fatalf("head=%d get=%d, want head 0 get 1", headCalls.Load(), getCalls.Load())
+		}
+		if len(resp.Errors) != 0 || len(resp.Results) != 1 || resp.Results[0].Provider != "native" {
+			t.Fatalf("results=%+v errors=%+v, want native result", resp.Results, resp.Errors)
 		}
 	})
 }

@@ -188,6 +188,16 @@ become per-URL `not_found` errors instead of content. The detector is
 conservative, so long substantive documentation about HTTP 404 is still
 accepted.
 
+When a selected extraction chain includes a provider that does not report
+target HTTP status itself (You.com), Trellis first runs a bounded native
+status probe using the same URL, domain, redirect, and private-network policy
+as native extraction. A target `404` or `410` is confirmed with GET (so servers
+that mishandle HEAD are not rejected) and returned as a per-URL `not_found`
+error before any hosted extractor is called. Probe errors, timeouts, and other
+statuses are non-fatal and the normal chain proceeds. Chains made only of
+status-aware extractors (`firecrawl`, `parallel`, `exa`, `epochal`, `tavily`,
+`jina`, `native`) skip the probe.
+
 Markdown output renders `## Extracted:` blocks with title, description,
 language, provider attribution, content, structured JSON, warnings, and
 explicit truncation markers, plus an errors section for per-URL failures
@@ -458,7 +468,7 @@ Typical tool-error codes are:
 | --- | --- |
 | `invalid_request` | Missing/invalid fields, schema shape or scalar/array/null schema, unknown provider, `provider` combined with a non-empty `providers` list, selected provider lacks a requested capability, invalid or private/localhost URL target, invalid calendar date or reversed date range, invalid research continuation field/query mismatch, or invalid research mode/strategy |
 | `no_providers` | No configured provider can serve the request, or an extract/map provider is not configured |
-| `not_found` | Every URL in an `extract_url` request failed with `not_found` (including conservative soft-404 rejection) |
+| `not_found` | Every URL in an `extract_url` request failed with `not_found` (including target-status preflight and conservative soft-404 rejection) |
 | `provider_error` | Every consulted provider or extractor failed; includes `provider_errors[]`, `attempts[]`, or aggregate `url_errors[]` |
 | `timeout`, `canceled` | Deadline exceeded or request canceled |
 | `invalid_cursor` | Malformed, tampered, or wrong-secret cursor (a query mismatch with a valid cursor is `invalid_request` with `param: "query"`) |

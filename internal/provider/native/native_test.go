@@ -110,6 +110,64 @@ func TestSafeClientBlocksNonPublicAddresses(t *testing.T) {
 	}
 }
 
+func TestProbeTargetStatus(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		headStatus int
+		getStatus  int
+		wantStatus int
+		wantMethod []string
+	}{
+		{name: "head 404 confirmed by get", headStatus: http.StatusNotFound, getStatus: http.StatusNotFound, wantStatus: http.StatusNotFound, wantMethod: []string{http.MethodHead, http.MethodGet}},
+		{name: "head 404 but get succeeds", headStatus: http.StatusNotFound, getStatus: http.StatusOK, wantStatus: http.StatusOK, wantMethod: []string{http.MethodHead, http.MethodGet}},
+		{name: "head 200 stops", headStatus: http.StatusOK, wantStatus: http.StatusOK, wantMethod: []string{http.MethodHead}},
+		{name: "head 405 proceeds", headStatus: http.StatusMethodNotAllowed, wantStatus: http.StatusMethodNotAllowed, wantMethod: []string{http.MethodHead}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			methods := make(chan string, 4)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				methods <- r.Method
+				status := tc.headStatus
+				if r.Method == http.MethodGet {
+					status = tc.getStatus
+				}
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+			p := native.New(native.Config{AllowPrivateIPs: true, Client: srv.Client()})
+			got, err := p.ProbeTargetStatus(context.Background(), srv.URL+"/page")
+			if err != nil {
+				t.Fatalf("ProbeTargetStatus() error = %v", err)
+			}
+			if got != tc.wantStatus {
+				t.Fatalf("ProbeTargetStatus() status = %d, want %d", got, tc.wantStatus)
+			}
+			var seen []string
+			for len(methods) > 0 {
+				seen = append(seen, <-methods)
+			}
+			if len(seen) != len(tc.wantMethod) {
+				t.Fatalf("methods = %v, want %v", seen, tc.wantMethod)
+			}
+			for i := range seen {
+				if seen[i] != tc.wantMethod[i] {
+					t.Fatalf("methods = %v, want %v", seen, tc.wantMethod)
+				}
+			}
+		})
+	}
+
+	t.Run("private target rejected", func(t *testing.T) {
+		p := native.New(native.Config{})
+		if _, err := p.ProbeTargetStatus(context.Background(), "http://127.0.0.1/private"); err == nil {
+			t.Fatal("ProbeTargetStatus() error = nil, want private target rejection")
+		}
+	})
+}
+
 func TestAllowPrivateIPsExtractsHTTPServerPage(t *testing.T) {
 	t.Parallel()
 	srv := servePage(t, "text/html; charset=utf-8",
