@@ -97,8 +97,15 @@ func TestSafeClientBlocksNonPublicAddresses(t *testing.T) {
 	}
 	for _, target := range targets {
 		_, err := p.Extract(context.Background(), provider.ExtractQuery{URL: target, MaxChars: 100})
-		if !errors.Is(err, native.ErrBlockedAddress) {
-			t.Fatalf("Extract(%q) error = %v, want ErrBlockedAddress", target, err)
+		if !errors.Is(err, native.ErrBlockedAddress) || !errors.Is(err, provider.ErrBlockedAddress) {
+			t.Fatalf("Extract(%q) error = %v, want native and provider ErrBlockedAddress", target, err)
+		}
+		info := provider.ClassifyError(err)
+		if info.Code != provider.ErrorCodeInvalidRequest || info.Retryable ||
+			!strings.Contains(info.Message, "private") ||
+			!strings.Contains(info.Hint, "public http(s) URL") ||
+			!strings.Contains(info.Hint, "TRELLIS_ALLOW_PRIVATE_IPS") {
+			t.Fatalf("ClassifyError(%q) = %+v, want non-retryable invalid_request with private-target hint", target, info)
 		}
 	}
 }
@@ -945,8 +952,14 @@ func TestAllowedDomains(t *testing.T) {
 				}
 				return
 			}
-			if !errors.Is(err, native.ErrDomainNotAllowed) {
-				t.Fatalf("Extract(%q) error = %v, want ErrDomainNotAllowed", tc.target, err)
+			if !errors.Is(err, native.ErrDomainNotAllowed) || !errors.Is(err, provider.ErrDomainNotAllowed) {
+				t.Fatalf("Extract(%q) error = %v, want native and provider ErrDomainNotAllowed", tc.target, err)
+			}
+			info := provider.ClassifyError(err)
+			if info.Code != provider.ErrorCodeInvalidRequest || info.Retryable ||
+				!strings.Contains(info.Message, "domain") ||
+				!strings.Contains(info.Hint, "TRELLIS_NATIVE_ALLOWED_DOMAINS") {
+				t.Fatalf("ClassifyError(%q) = %+v, want non-retryable invalid_request with domain hint", tc.target, info)
 			}
 			if got := calls.Load(); got != 0 {
 				t.Fatalf("transport calls = %d, want 0 for disallowed domain", got)

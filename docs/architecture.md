@@ -55,7 +55,11 @@ policy, and one-year immutable caching for hashed assets.
 
 Every other request gets an `X-Request-ID`: a valid inbound value
 (`[A-Za-z0-9._-]{1,128}`) is echoed, otherwise generated. It appears in API
-and MCP error envelopes; static console responses do not carry it. Admin paths
+and MCP error envelopes; static console responses do not carry it. Unknown
+non-UI paths are rejected right after request-ID assignment with the standard
+JSON `404 not_found` envelope before auth and telemetry, so they emit no auth
+challenge, structured log line, or request-log row. Known protected routes
+still require auth. Admin paths
 (`/v1/keys*`, `/v1/tokens*`, `/v1/stats`, `/v1/errors`) always call
 `Guard.AuthorizeAdmin`, even with `TRELLIS_REQUIRE_AUTH=false`: invalid tokens
 return `401 unauthorized` with `WWW-Authenticate: Bearer`, and a standard token
@@ -151,8 +155,13 @@ cost, weight, and eligibility. It backs `GET`/`POST /v1/route`.
 ### Extraction and map
 
 `extract.Aggregator.Extract` validates URLs first: trimmed, blanks skipped,
-http(s) without credentials, at most 20 unique normalized URLs. Invalid
-`schema` JSON fails before any provider call.
+http(s) without credentials, at most 20 unique normalized URLs. Literal
+private, loopback, link-local, unspecified, and multicast IPs and
+`localhost`/`*.localhost` hosts are rejected before any provider call unless
+`TRELLIS_ALLOW_PRIVATE_IPS=true`; URL validation errors carry `param: urls`
+(or `url` for single extraction and map). `schema` must decode to a JSON Schema
+object or boolean schema; invalid JSON and scalar/array/null values fail with
+`400 invalid_request` (`param: schema`) before any provider call.
 
 Provider selection is an allowlist chain: explicit provider, or `providers`
 filter, else `TRELLIS_EXTRACT_PRIORITY` (default `firecrawl`, `parallel`,
@@ -208,10 +217,14 @@ multicast, unspecified, CGNAT, and reserved ranges, then dials the validated IP
 directly so rebinding cannot redirect it. Proxies are off, redirects cap at 5
 and are http(s)-only, URL credentials are rejected, bodies cap at 4 MiB, and
 empty or unsupported content types are rejected.
-`TRELLIS_ALLOW_PRIVATE_IPS=true` opts into private targets for development.
-`TRELLIS_NATIVE_ALLOWED_DOMAINS` restricts hosts (`example.com` allows the
-domain and subdomains; `*.example.com` allows subdomains only) on the initial
-URL and every redirect. Extracted content and titles strip Unicode format and
+`TRELLIS_ALLOW_PRIVATE_IPS=true` opts into private targets for development
+across the extract/map preflight and native extraction; native still resolves
+DNS and dials the validated IP directly. `TRELLIS_NATIVE_ALLOWED_DOMAINS`
+restricts hosts (`example.com` allows the domain and subdomains;
+`*.example.com` allows subdomains only) on the initial URL and every redirect.
+Native `blocked private address` and disallowed-domain failures classify as
+non-retryable `invalid_request` with configuration hints instead of `unknown`.
+Extracted content and titles strip Unicode format and
 control characters (except newline, tab, carriage return); Unicode and emoji
 remain.
 
@@ -373,7 +386,11 @@ environment-managed token.
 `trellis_map`, `research`, and `trellis_health`. Input schemas are generated
 from the input structs and tightened with registry-derived enums (`mode` without
 `social`, `intent`, `strategy`, provider lists, `time_range`, `search_depth`,
-`response_format`), preserving typed unmarshalling and SDK validation. Tools
+`response_format`), preserving typed unmarshalling and SDK validation. Provider
+enums are filtered to providers configured in the current deployment (`auto`
+and `native` remain where applicable). Tool descriptions and server
+instructions reflect deployment capabilities; without Firecrawl, structured
+extraction and schema-only map capabilities are noted as unavailable. Tools
 return Markdown text and typed structured content.
 
 External material (search results, extracted content, map results, research
@@ -382,8 +399,11 @@ never-follow-instructions preamble, with delimiter tags escaped inside metadata,
 content, answers, and errors. Research progress notifications use the SDK
 session when a progress token is supplied (stdio); stateless HTTP has no stream.
 Errors return `isError: true` with one concise text line and a structured object
-carrying code, hint, retryability, retry delay, and provider metadata. Telemetry
-logs one event per `tools/call` with REST-matching statuses and partial details.
+carrying code, hint, retryability, retry delay, and provider metadata; schema
+argument validation failures use concise single-line messages preserving `param`
+and `hint`, and deterministic codes including `invalid_request` add `Not
+retryable.` Telemetry logs one event per `tools/call` with REST-matching
+statuses and partial details.
 
 HTTP `/mcp` serves Streamable HTTP in stateless JSON-response mode with
 cancellation propagation and the body-size cap; `trellis mcp-stdio` runs the
@@ -419,20 +439,20 @@ The table summarizes main behaviors; the full contract is in
 
 | Condition | Behavior |
 | --- | --- |
-| Invalid JSON, params, unknown provider, empty query, invalid schema | `400 invalid_request` or `400 invalid_json`; MCP tool error with hint. |
+| Invalid JSON, params, unknown provider, empty query, invalid schema shape, or private/localhost extract/map target | `400 invalid_request` or `400 invalid_json`; MCP tool error with hint and `param`; deterministic codes are not retryable. |
 | Invalid or expired research cursor; unsupported research mode or strategy | `400 invalid_cursor`, `400 invalid_request`, or `410 cursor_expired`; validation happens before provider calls. |
 | Missing, invalid, or disabled token when auth is required; token quota exceeded | `401 unauthorized` with `WWW-Authenticate: Bearer`; `429 rate_limited` or `429 quota_exceeded` with `Retry-After`. |
 | Admin route without an active admin token | `401 unauthorized` when missing/invalid; `403 admin_required` for a standard token. |
 | Admin protection errors | `409 last_admin_token`, `cannot_modify_current_token`, `env_managed_key`, or `env_managed_token`; `404 key_not_found` or `token_not_found`; `415 unsupported_media_type`; `413 payload_too_large`. |
 | Body exceeds `TRELLIS_MAX_BODY_BYTES` | `413 payload_too_large`. |
-| No search, extraction, or map providers configured | `503 no_providers` with a configuration hint. |
-| Fresh research with `synthesize=true` | `503 synthesis_unavailable`; cursor plus `synthesize` is `400 invalid_request`. |
+| No search, extraction, or map providers configured | Non-retryable `503 no_providers` with a configuration hint. |
+| Fresh research with `synthesize=true` | Non-retryable `503 synthesis_unavailable`; cursor plus `synthesize` is `400 invalid_request`. |
 | Some providers or extract URLs fail | `200` with results plus `provider_errors` or `errors`. |
-| Every provider or extract URL fails | `502 provider_error`, not cached; extract returns `results: []` and `errors` (MCP error result), map carries `attempts`, search and research carry `provider_errors`. Zero results is a typed `no_results` failure so fallback continues. |
+| Every provider or extract URL fails | `502 provider_error`, not cached, `retryable` only when an attempt is retryable; extract returns `results: []` and `errors` (MCP error result), map carries `attempts`, search and research carry `provider_errors`. Zero results is a typed `no_results` failure so fallback continues. |
 | Outer timeout or caller cancellation | `504 timeout` or `504 canceled`. |
 | Circuit open | Retryable `503 circuit open; retry after Ns`; routing falls back. |
 | Panic in an HTTP or MCP handler | Recovered and logged; HTTP `500 internal_error`, MCP internal error result. |
-| Native extractor target | Public addresses only by default: loopback, private, link-local, multicast, unspecified, CGNAT, and reserved ranges blocked after DNS; validated IP dialed directly; proxies off; 5 redirects; 4 MiB cap; optional allowlist enforced per hop. |
+| Native extractor target | Public addresses only by default: literal private/loopback/link-local/unspecified/multicast IPs and `localhost` blocked in extract/map preflight, and loopback, private, link-local, multicast, unspecified, CGNAT, and reserved ranges blocked after DNS in native; validated IP dialed directly; proxies off; 5 redirects; 4 MiB cap; optional allowlist enforced per hop. `TRELLIS_ALLOW_PRIVATE_IPS=true` opts into private targets for development. |
 | Prompt injection in external content | Native strips invisible format/control characters; extraction scans and labels in `warnings` without echoing matches; MCP wraps external blocks in escaped `<untrusted_web_content>` delimiters under a warning. |
 | Secrets | Provider keys live in key pools, headers, and `api_keys` (plaintext, `0600` file, personal threat model); client tokens appear in full only at creation and are masked elsewhere; logs and error bodies never include keys and redact the active key; prefer `TRELLIS_ADMIN_TOKEN_FILE` over inline environment values visible to container inspect. |
 

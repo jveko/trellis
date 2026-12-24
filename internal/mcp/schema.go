@@ -38,6 +38,10 @@ func setEnum(schema *jsonschema.Schema, field string, values []string) {
 	if !ok {
 		panic(fmt.Sprintf("mcp: input schema missing property %q", field))
 	}
+	if len(values) == 0 {
+		prop.Enum = nil
+		return
+	}
 	prop.Enum = stringEnum(values)
 }
 
@@ -142,29 +146,46 @@ func stringEnum(values []string) []any {
 	return enum
 }
 
-func searchProviderValues() []string {
-	return append([]string{"auto"}, provider.SearchPriority()...)
+func providerConfigured(configured func(string) bool, name string) bool {
+	if configured == nil {
+		return true
+	}
+	return configured(name)
 }
 
-func extractProviderValues() []string {
-	return append(append([]string{"auto"}, provider.ExtractPriority()...), "native")
+func configuredProviders(names []string, configured func(string) bool) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if providerConfigured(configured, name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
-func extractProviderChainValues() []string {
-	return append(provider.ExtractPriority(), "native")
+func searchProviderValues(configured func(string) bool) []string {
+	return append([]string{"auto"}, configuredProviders(provider.SearchPriority(), configured)...)
 }
 
-func mapProviderValues() []string {
-	return append([]string{"auto"}, provider.MapProviders()...)
+func extractProviderValues(configured func(string) bool) []string {
+	return append(append([]string{"auto"}, configuredProviders(provider.ExtractPriority(), configured)...), "native")
 }
 
-func buildSearchInputSchema() *jsonschema.Schema {
+func extractProviderChainValues(configured func(string) bool) []string {
+	return append(configuredProviders(provider.ExtractPriority(), configured), "native")
+}
+
+func mapProviderValues(configured func(string) bool) []string {
+	return append([]string{"auto"}, configuredProviders(provider.MapProviders(), configured)...)
+}
+
+func buildSearchInputSchema(configured func(string) bool) *jsonschema.Schema {
 	schema := schemaFor[searchInput]()
 	setEnum(schema, "mode", searchModeValues)
 	setEnum(schema, "intent", searchIntentValues)
 	setEnum(schema, "strategy", searchStrategyValues)
-	setEnum(schema, "provider", searchProviderValues())
-	setStringOrArray(schema, "providers", provider.SearchPriority(), 20)
+	setEnum(schema, "provider", searchProviderValues(configured))
+	setStringOrArray(schema, "providers", configuredProviders(provider.SearchPriority(), configured), 20)
 	setEnum(schema, "time_range", timeRangeValues)
 	setEnum(schema, "search_depth", searchDepthValues)
 	setEnum(schema, "response_format", responseFormatValues)
@@ -200,10 +221,10 @@ func withToolErrorOutputSchema(success *jsonschema.Schema) *jsonschema.Schema {
 	}
 }
 
-func buildExtractInputSchema() *jsonschema.Schema {
+func buildExtractInputSchema(configured func(string) bool) *jsonschema.Schema {
 	schema := schemaFor[extractURLInput]()
-	setEnum(schema, "provider", extractProviderValues())
-	setStringOrArray(schema, "providers", extractProviderChainValues(), 20)
+	setEnum(schema, "provider", extractProviderValues(configured))
+	setStringOrArray(schema, "providers", extractProviderChainValues(configured), 20)
 	setEnum(schema, "extraction_depth", extractionDepthVals)
 	setStringOrArray(schema, "urls", nil, extract.MaxURLs)
 	setStringOrArray(schema, "formats", nil, 10)
@@ -250,10 +271,10 @@ func buildHealthOutputSchema() *jsonschema.Schema {
 	return withToolErrorOutputSchema(schemaFor[HealthResult]())
 }
 
-func buildMapInputSchema() *jsonschema.Schema {
+func buildMapInputSchema(configured func(string) bool) *jsonschema.Schema {
 	schema := schemaFor[mapInput]()
-	setEnum(schema, "provider", mapProviderValues())
-	setStringOrArray(schema, "providers", provider.MapProviders(), 10)
+	setEnum(schema, "provider", mapProviderValues(configured))
+	setStringOrArray(schema, "providers", configuredProviders(provider.MapProviders(), configured), 10)
 	setBoundsRange(schema, "max_results", 1, 100)
 	setMinLength(schema, "url", 1)
 	setDefault(schema, "max_results", `25`)

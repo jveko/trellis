@@ -43,6 +43,14 @@ var ErrBlockedAddress = errors.New("native: blocked private address")
 // allowlist.
 var ErrDomainNotAllowed = errors.New("native: domain not allowed")
 
+func blockedAddressError() error {
+	return fmt.Errorf("%w: %w", provider.ErrBlockedAddress, ErrBlockedAddress)
+}
+
+func domainNotAllowedError() error {
+	return fmt.Errorf("%w: %w", provider.ErrDomainNotAllowed, ErrDomainNotAllowed)
+}
+
 // Config configures a native extractor.
 type Config struct {
 	Client          *http.Client
@@ -153,7 +161,7 @@ func (p *Provider) checkAllowedHost(host string) error {
 	if p.domainAllowed(host) {
 		return nil
 	}
-	return ErrDomainNotAllowed
+	return domainNotAllowedError()
 }
 
 func (p *Provider) checkAllowedURL(raw string) error {
@@ -296,7 +304,7 @@ func (p *Provider) dialContext(ctx context.Context, network, addr string) (net.C
 		return nil, lastErr
 	}
 	if blocked {
-		return nil, ErrBlockedAddress
+		return nil, blockedAddressError()
 	}
 	return nil, errors.New("native: no addresses for host")
 }
@@ -1096,10 +1104,10 @@ func parseRetryAfter(value string) time.Duration {
 
 func requestError(err error) error {
 	if errors.Is(err, ErrBlockedAddress) {
-		return ErrBlockedAddress
+		return blockedAddressError()
 	}
 	if errors.Is(err, ErrDomainNotAllowed) {
-		return ErrDomainNotAllowed
+		return domainNotAllowedError()
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("native: %w", err)

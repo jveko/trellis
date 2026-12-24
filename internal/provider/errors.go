@@ -22,6 +22,8 @@ var (
 	ErrQuotaExhausted      = errors.New("provider quota exhausted")
 	ErrCircuitOpen         = errors.New("provider circuit open")
 	ErrUpstreamUnavailable = errors.New("provider upstream unavailable")
+	ErrBlockedAddress      = errors.New("blocked private or non-public target address")
+	ErrDomainNotAllowed    = errors.New("target domain not allowed by provider policy")
 )
 
 // ErrorCode is a stable machine-readable provider error category exposed to
@@ -145,6 +147,20 @@ func classifyError(err error) ErrorInfo {
 			Message:   "provider temporarily unavailable",
 			Hint:      "retry later or use another provider",
 			Retryable: true,
+		}
+	case errors.Is(err, ErrBlockedAddress):
+		return ErrorInfo{
+			Code:      ErrorCodeInvalidRequest,
+			Message:   "blocked private or non-public target address",
+			Hint:      "use a public http(s) URL, or set TRELLIS_ALLOW_PRIVATE_IPS=true only if you trust private targets",
+			Retryable: false,
+		}
+	case errors.Is(err, ErrDomainNotAllowed):
+		return ErrorInfo{
+			Code:      ErrorCodeInvalidRequest,
+			Message:   "target domain not allowed by provider domain policy",
+			Hint:      "check TRELLIS_NATIVE_ALLOWED_DOMAINS and allow this host, or use a different URL",
+			Retryable: false,
 		}
 	}
 	lower := strings.ToLower(err.Error())

@@ -44,7 +44,7 @@ Fields:
 | `error` / `code` | Stable operation-level code (`provider_error`, `invalid_request`, `timeout`, `no_providers`, `synthesis_unavailable`, ...). `error` is the legacy alias. |
 | `message` | Human-readable, single-line explanation of what failed. |
 | `status` | HTTP status, matching the response. |
-| `retryable` | Always emitted. Whether retrying the same request can succeed. |
+| `retryable` | Always emitted. True only for transient failures (rate limits, provider failures derived from retryable attempts, and timeouts/cancellations where appropriate). Deterministic codes (`invalid_request`, `invalid_json`, `not_found`, `method_not_allowed`, `payload_too_large`, `invalid_cursor`, `cursor_expired`, `no_providers`, `synthesis_unavailable`, `unavailable`, and auth/admin validation codes) are always `false`, even when the HTTP status is `503` or `504`-like. |
 | `retry_after_seconds` | Optional earliest plausible retry delay: the minimum across provider failures with a positive delay. When present and positive, the response also sets the `Retry-After` header to the same integer seconds (without overwriting an existing header). |
 | `request_id` | Same value as the `X-Request-ID` response header (a valid inbound ID is echoed, otherwise generated). |
 | `param` | Optional request parameter associated with the failure when the provider names one. |
@@ -53,6 +53,13 @@ Fields:
 | `hint` | Optional imperative next step for an agent. |
 | `provider_errors` | Optional typed per-provider failures for search and research all-failed responses. |
 | `attempts` | Optional typed attempt list for `map` all-failed responses (`provider.ErrorInfo` items). |
+
+Top-level `retryable` is derived from the error code as well as the status, so
+deterministic codes stay `false` at any HTTP status. All-failed `502
+provider_error` responses (`search`, `extract`, `research`, and `map`) are
+retryable only when at least one typed `provider_errors[]`/`attempts[]` item
+is retryable; `503 no_providers`, `503 unavailable`, and `503
+synthesis_unavailable` are never retryable.
 
 Responses use `application/json`. Partial-success responses (`200`) keep
 `provider_errors[]`, `errors[]`, and their typed fields. `Retry-After` is set
@@ -86,7 +93,8 @@ when the provider supplied them.
 `upstream_code`, `request_id`, `param`, and `docs_url`. If no URL succeeds, the
 body also carries top-level envelope fields (`error`, `code`, `message`,
 `status`, `hint`, `retryable`, `retry_after_seconds`, `request_id`, and
-`docs_url`).
+`docs_url`); that top-level `retryable` is true only when at least one per-URL
+error or attempt is retryable.
 
 `extract` results include `json` as a raw JSON value, not a quoted string, when
 a schema or prompt extraction returns structured output.
@@ -101,21 +109,35 @@ Research `scraped_pages[]` failures include `error`, `error_code`,
 or an unknown provider, returns `400 invalid_request`. No configured provider
 that can serve the request (including a known provider that is not configured
 or lacks a requested capability such as `include_subdomains`) returns `503
-no_providers`; an unwired mapper returns `503 unavailable`. When every map provider fails, the response is `502
-provider_error` with top-level `attempts[]` carrying the typed attempt list
+no_providers`; an unwired mapper returns `503 unavailable`. When every map
+provider fails, the response is `502 provider_error` with top-level `attempts[]`
+carrying the typed attempt list
 (`provider`, `code`, `hint`, `detail`, `retryable`, `retry_after_seconds`,
 `status_code`, `upstream_code`, `request_id`, `param`, `docs_url`), plus
 top-level `retryable`, `retry_after_seconds` (and the `Retry-After` header),
-`hint`, and `request_id`. `provider_errors[]` is not emitted for map failures.
+`hint`, and `request_id`. The all-failed `retryable` is true only when at
+least one attempt is retryable; `503 no_providers` and `503 unavailable` are
+deterministic and not retryable. `provider_errors[]` is not emitted for map
+failures.
 
 ## Structured extraction
 
-`POST /v1/extract` accepts `schema` (JSON schema object or raw), `prompt`, and
-`extraction_depth`. `GET /v1/extract` accepts `prompt`, `extraction_depth`, and
-`schema` as a URL-encoded raw JSON string. Invalid `schema` JSON returns `400
-invalid_request` before calling extractors. A valid schema/prompt request with
-no configured capable extractor returns `503 no_providers`. MCP `extract_url`
-accepts the same `schema`, `prompt`, and `extraction_depth` fields.
+`POST /v1/extract` accepts `schema` (JSON Schema object or boolean schema),
+`prompt`, and `extraction_depth`. `GET /v1/extract` accepts `prompt`,
+`extraction_depth`, and `schema` as a URL-encoded raw JSON string. Invalid
+`schema` JSON, or a scalar, array, or null `schema`, returns `400
+invalid_request` with `param: schema` before calling extractors. A valid
+schema/prompt request with no configured capable extractor returns `503
+no_providers`. MCP `extract_url` accepts the same `schema`, `prompt`, and
+`extraction_depth` fields.
+
+Extract and map validate targets before any provider call. URLs must be
+http(s) without credentials; literal private, loopback, link-local,
+unspecified, and multicast IPs and `localhost`/`*.localhost` hosts are
+rejected with `400 invalid_request` unless `TRELLIS_ALLOW_PRIVATE_IPS=true`.
+URL validation errors set `param: urls` for batch extraction and `param: url`
+for single extraction or map. Native extraction still performs its own DNS and
+dial-time private-address and domain checks.
 
 ## Provider error codes
 
@@ -145,7 +167,10 @@ fragment, for example
 
 Terminal quota bodies on HTTP 429 (`quota_limited`, `spend_cap_exceeded`,
 `index_daily_limit`, `daily research index limit`) map to `quota_exceeded` and
-are not retryable.
+are not retryable. Native extraction's `blocked private address` and
+disallowed-domain failures classify as non-retryable `invalid_request` with
+hints pointing to `TRELLIS_ALLOW_PRIVATE_IPS` or
+`TRELLIS_NATIVE_ALLOWED_DOMAINS`, instead of `unknown`.
 
 ## Rate limits, cooldowns, and retries
 
@@ -203,7 +228,9 @@ rate_limited` or `quota_exceeded` with `Retry-After`). POST and PATCH require
 wrapped in cross-origin protection, and every admin response is
 `Cache-Control: no-store`.
 Admin errors use the standard envelope (`error` = `code`, `status`,
-`request_id`) without `docs_url` or `hint` unless noted.
+`request_id`, `retryable`) without `docs_url` or `hint` unless noted. Admin
+validation and conflict codes are deterministic, so `retryable` is `false`
+even at `503 unavailable`, `404`, or `409`.
 
 `GET /v1/stats` and `GET /v1/errors` back the console's Stats and Request
 errors views; the offline `trellisctl stats` and `trellisctl errors` commands
@@ -248,7 +275,12 @@ token returns `401 unauthorized`. A valid token returns its `role` and
   - one concise text line: `Error [code]: message [providers: ...] Retry after
     Ns. Not retryable. Upstream code: ... Param: ... Request ID: ... Docs: ...
     Hint: ...` (metadata segments appear only when present; `Not retryable.`
-    appears for deterministic configuration/capability/cursor errors)
+    appears for deterministic codes: `invalid_request`, `invalid_cursor`,
+    `cursor_expired`, `no_providers`, `synthesis_unavailable`, and
+    `unavailable`)
+  - JSON Schema argument validation failures use concise single-line messages
+    (no raw schema dumps) and preserve `param`, `hint`, and the structured
+    error object.
   - `structuredContent.error`: `{code,message,hint,retryable,
     retry_after_seconds,provider_errors,attempts,upstream_code,request_id,
     param,docs_url}`
@@ -256,6 +288,8 @@ token returns `401 unauthorized`. A valid token returns its `role` and
   `structuredContent`, including typed `errors[]` and `attempts[]`.
 - `trellis_map` returns `extract.MapResponse` in `structuredContent`; failures
   return the typed error object above with `attempts[]` and provider metadata.
+- Provider enums in tool input schemas are filtered to providers configured in
+  the current deployment; `auto` and `native` remain where applicable.
 - Tool descriptions state the error contract so agents inspect `code`, `hint`,
   `retryable`, `retry_after_seconds`, `upstream_code`, `request_id`, `param`,
   and `docs_url` instead of parsing prose.
@@ -264,9 +298,10 @@ MCP telemetry maps tool errors to statuses matching the REST mapping for log
 rows: 400 for validation, 429 for rate or quota errors, 502 for
 `provider_error`, 503 for `no_providers`, `synthesis_unavailable`, or
 `unavailable`, 504 for timeout or canceled, 410 for `cursor_expired`, and 500
-for internal or unclassified failures. Schema-validation failures are recorded
-with `error_code: invalid_request`; unknown tools and malformed JSON-RPC
-requests are client errors (`400 invalid_request`), not server failures.
+for internal or unclassified failures. Schema-validation failures are concise
+typed `invalid_request` tool errors recorded with `error_code: invalid_request`;
+unknown tools and malformed JSON-RPC requests are client errors (`400
+invalid_request`), not server failures.
 
 See [api.md](api.md) for REST routes and payloads, [mcp.md](mcp.md) for tool
 schemas, [configuration.md](configuration.md) for retry and key-pool settings,

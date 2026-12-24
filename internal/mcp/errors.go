@@ -181,6 +181,7 @@ func classifyToolError(err error) ToolError {
 			Code:    "invalid_request",
 			Message: err.Error(),
 			Hint:    hint,
+			Param:   extractInvalid.Param,
 		}
 	case errors.As(err, &extractFailures):
 		info := extract.ClassifyError(err)
@@ -358,7 +359,7 @@ func toolErrorMessage(te ToolError) string {
 
 func deterministicNotRetryable(code string) bool {
 	switch code {
-	case "no_providers", "synthesis_unavailable", "unavailable", "invalid_cursor", "cursor_expired":
+	case "no_providers", "synthesis_unavailable", "unavailable", "invalid_cursor", "cursor_expired", "invalid_request":
 		return true
 	default:
 		return false

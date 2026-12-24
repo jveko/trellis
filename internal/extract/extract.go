@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -46,6 +47,7 @@ var ErrNoProviders = errors.New("no extract providers configured")
 
 // InvalidRequestError reports a malformed extract request.
 type InvalidRequestError struct {
+	Param    string
 	Message  string
 	HintText string
 }
@@ -368,6 +370,7 @@ type Aggregator struct {
 	defaultMaxTotalChars  int
 	health                *health.Tracker
 	logger                *slog.Logger
+	allowPrivateIPs       bool
 }
 
 // inflightChain tracks the shared provider chain for one singleflight key so
@@ -451,6 +454,13 @@ func (a *Aggregator) SetLogger(logger *slog.Logger) {
 	a.logger = logger
 }
 
+// SetAllowPrivateIPs controls whether extract and map requests may target
+// private, loopback, link-local, unspecified, or multicast literal targets and
+// localhost hostnames. It defaults to false. Call before serving requests.
+func (a *Aggregator) SetAllowPrivateIPs(allow bool) {
+	a.allowPrivateIPs = allow
+}
+
 func logProviderAttemptFailure(logger *slog.Logger, resource, providerName string, ctx context.Context, info provider.ErrorInfo, latency time.Duration) {
 	if logger == nil || ctx.Err() != nil {
 		return
@@ -493,7 +503,7 @@ func (a *Aggregator) Extract(ctx context.Context, req Request) (*Response, error
 		return nil, err
 	}
 
-	urls, err := validateURLs(req.URLs)
+	urls, err := validateURLs(req.URLs, a.allowPrivateIPs)
 	if err != nil {
 		return nil, err
 	}
@@ -578,13 +588,9 @@ func (a *Aggregator) ExtractOne(ctx context.Context, rawURL string, opts Extract
 		return provider.ExtractResult{}, err
 	}
 
-	trimmed := strings.TrimSpace(rawURL)
-	valid, err := provider.ValidateURL(trimmed)
+	valid, err := validateTargetURL(rawURL, a.allowPrivateIPs, "url")
 	if err != nil {
-		return provider.ExtractResult{}, &InvalidRequestError{
-			Message:  fmt.Sprintf("invalid url %q: %v", trimmed, err),
-			HintText: "provide a valid http(s) URL",
-		}
+		return provider.ExtractResult{}, err
 	}
 	schema, err := validateSchema(opts.Schema)
 	if err != nil {
@@ -606,7 +612,51 @@ func (a *Aggregator) ExtractOne(ctx context.Context, rawURL string, opts Extract
 	return res, nil
 }
 
-func validateURLs(raws []string) ([]string, error) {
+func validateTargetURL(raw string, allowPrivate bool, param string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	valid, err := provider.ValidateURL(trimmed)
+	if err != nil {
+		return "", &InvalidRequestError{
+			Param:    param,
+			Message:  fmt.Sprintf("invalid url %q: %v", trimmed, err),
+			HintText: "provide a valid http(s) URL",
+		}
+	}
+	if !allowPrivate && isNonPublicTargetURL(valid) {
+		return "", &InvalidRequestError{
+			Param:    param,
+			Message:  fmt.Sprintf("url %q targets a private, loopback, link-local, or otherwise non-public host", trimmed),
+			HintText: "use a public http(s) URL, or set TRELLIS_ALLOW_PRIVATE_IPS=true to allow private targets",
+		}
+	}
+	return valid, nil
+}
+
+// isNonPublicTargetURL rejects literal non-public IPs and localhost hostnames
+// without DNS resolution; DNS and dial-time checks stay in providers.
+func isNonPublicTargetURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() ||
+		addr.IsInterfaceLocalMulticast()
+}
+
+func validateURLs(raws []string, allowPrivate bool) ([]string, error) {
 	trimmed := make([]string, 0, len(raws))
 	for _, raw := range raws {
 		if s := strings.TrimSpace(raw); s != "" {
@@ -614,15 +664,15 @@ func validateURLs(raws []string) ([]string, error) {
 		}
 	}
 	if len(trimmed) == 0 {
-		return nil, &InvalidRequestError{Message: "at least one url is required", HintText: "provide 1-20 valid http(s) URLs"}
+		return nil, &InvalidRequestError{Param: "urls", Message: "at least one url is required", HintText: "provide 1-20 valid http(s) URLs"}
 	}
 
 	urls := make([]string, 0, len(trimmed))
 	seen := make(map[string]struct{}, len(trimmed))
 	for _, raw := range trimmed {
-		valid, err := provider.ValidateURL(raw)
+		valid, err := validateTargetURL(raw, allowPrivate, "urls")
 		if err != nil {
-			return nil, &InvalidRequestError{Message: fmt.Sprintf("invalid url %q: %v", raw, err), HintText: "provide valid http(s) URLs"}
+			return nil, err
 		}
 		key, ok := provider.NormalizeURL(valid)
 		if !ok {
@@ -635,7 +685,7 @@ func validateURLs(raws []string) ([]string, error) {
 		urls = append(urls, valid)
 	}
 	if len(urls) > MaxURLs {
-		return nil, &InvalidRequestError{Message: fmt.Sprintf("too many urls: maximum is %d", MaxURLs), HintText: fmt.Sprintf("provide at most %d URLs", MaxURLs)}
+		return nil, &InvalidRequestError{Param: "urls", Message: fmt.Sprintf("too many urls: maximum is %d", MaxURLs), HintText: fmt.Sprintf("provide at most %d URLs", MaxURLs)}
 	}
 	return urls, nil
 }
@@ -645,12 +695,17 @@ func validateSchema(raw json.RawMessage) (json.RawMessage, error) {
 		return nil, nil
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, &InvalidRequestError{Message: "schema must be valid JSON", HintText: "provide a JSON Schema object"}
+	if len(trimmed) == 0 {
+		return nil, &InvalidRequestError{Param: "schema", Message: "schema must be valid JSON", HintText: "provide a JSON Schema object or boolean schema"}
 	}
 	var decoded any
 	if err := jsonv2.Unmarshal(trimmed, &decoded, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)); err != nil {
-		return nil, &InvalidRequestError{Message: "schema must be valid JSON", HintText: "provide a JSON Schema object"}
+		return nil, &InvalidRequestError{Param: "schema", Message: "schema must be valid JSON", HintText: "provide a JSON Schema object or boolean schema"}
+	}
+	switch decoded.(type) {
+	case map[string]any, bool:
+	default:
+		return nil, &InvalidRequestError{Param: "schema", Message: "schema must be a JSON Schema object or boolean", HintText: "provide a JSON Schema object or boolean schema (true/false)"}
 	}
 	out := make(json.RawMessage, len(raw))
 	copy(out, raw)
@@ -732,13 +787,9 @@ func (a *Aggregator) Map(ctx context.Context, req MapRequest) (*MapResponse, err
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	trimmed := strings.TrimSpace(req.URL)
-	valid, err := provider.ValidateURL(trimmed)
+	valid, err := validateTargetURL(req.URL, a.allowPrivateIPs, "url")
 	if err != nil {
-		return nil, &InvalidRequestError{
-			Message:  fmt.Sprintf("invalid url %q: %v", trimmed, err),
-			HintText: "provide a valid http(s) URL",
-		}
+		return nil, err
 	}
 	selected, _, err := a.selectMapProviders(req.Provider, req.Providers, req)
 	if err != nil {

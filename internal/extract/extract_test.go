@@ -834,6 +834,7 @@ func TestExtractCappedShortContentQualityGate(t *testing.T) {
 		t.Cleanup(srv.Close)
 		prov := native.New(native.Config{Client: srv.Client()})
 		agg := extract.NewAggregator([]provider.ExtractProvider{prov}, time.Second, 0, 16)
+		agg.SetAllowPrivateIPs(true)
 		resp, err := agg.Extract(context.Background(), extract.Request{
 			URLs:     []string{srv.URL + "/doc"},
 			MaxChars: 10,
@@ -2267,7 +2268,7 @@ func TestExtractSchemaOptionsCacheAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("prompt alone appends json format and schema accepts valid non-object json", func(t *testing.T) {
+	t.Run("prompt alone appends json format and boolean schema is accepted", func(t *testing.T) {
 		t.Parallel()
 		stub := &stubExtractProvider{name: "stub", fn: func(_ context.Context, q provider.ExtractQuery) (provider.ExtractResult, error) {
 			if len(q.Schema) > 0 {
@@ -2288,16 +2289,16 @@ func TestExtractSchemaOptionsCacheAndValidation(t *testing.T) {
 		if len(promptResp.Errors) != 0 || len(promptResp.Results) != 1 {
 			t.Fatalf("prompt results=%+v errors=%+v, want success", promptResp.Results, promptResp.Errors)
 		}
-		arraySchema := jsontext.Value(`["title"]`)
+		booleanSchema := jsontext.Value(`true`)
 		schemaResp, err := agg.Extract(context.Background(), extract.Request{
 			URLs:   []string{pageURL},
-			Schema: arraySchema,
+			Schema: booleanSchema,
 		})
 		if err != nil {
-			t.Fatalf("Extract(array schema) error = %v", err)
+			t.Fatalf("Extract(boolean schema) error = %v", err)
 		}
 		if len(schemaResp.Errors) != 0 || len(schemaResp.Results) != 1 || string(schemaResp.Results[0].JSON) != `["title"]` {
-			t.Fatalf("array schema results=%+v errors=%+v, want JSON result", schemaResp.Results, schemaResp.Errors)
+			t.Fatalf("boolean schema results=%+v errors=%+v, want JSON result", schemaResp.Results, schemaResp.Errors)
 		}
 		queries := stub.Queries()
 		if len(queries) != 2 {
@@ -2308,9 +2309,9 @@ func TestExtractSchemaOptionsCacheAndValidation(t *testing.T) {
 			queries[0].Depth != "basic" || len(queries[0].Schema) != 0 {
 			t.Fatalf("prompt query = %+v", queries[0])
 		}
-		if string(queries[1].Schema) != string(arraySchema) ||
+		if string(queries[1].Schema) != string(booleanSchema) ||
 			len(queries[1].Formats) != 1 || queries[1].Formats[0] != "json" {
-			t.Fatalf("array schema query = %+v", queries[1])
+			t.Fatalf("boolean schema query = %+v", queries[1])
 		}
 	})
 
@@ -2387,12 +2388,16 @@ func TestExtractSchemaOptionsCacheAndValidation(t *testing.T) {
 	t.Run("invalid schema rejected before provider calls", func(t *testing.T) {
 		t.Parallel()
 		tests := []struct {
-			name string
-			raw  jsontext.Value
+			name        string
+			raw         jsontext.Value
+			wantMessage string
 		}{
-			{name: "malformed", raw: jsontext.Value(`{"type":`)},
-			{name: "null", raw: jsontext.Value(`null`)},
-			{name: "whitespace", raw: jsontext.Value(`   `)},
+			{name: "malformed", raw: jsontext.Value(`{"type":`), wantMessage: "schema must be valid JSON"},
+			{name: "whitespace", raw: jsontext.Value(`   `), wantMessage: "schema must be valid JSON"},
+			{name: "null", raw: jsontext.Value(`null`), wantMessage: "schema must be a JSON Schema object or boolean"},
+			{name: "array", raw: jsontext.Value(`["title"]`), wantMessage: "schema must be a JSON Schema object or boolean"},
+			{name: "string", raw: jsontext.Value(`"object"`), wantMessage: "schema must be a JSON Schema object or boolean"},
+			{name: "number", raw: jsontext.Value(`42`), wantMessage: "schema must be a JSON Schema object or boolean"},
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2408,12 +2413,13 @@ func TestExtractSchemaOptionsCacheAndValidation(t *testing.T) {
 					t.Fatalf("Extract() response = %+v, want nil", resp)
 				}
 				var inv *extract.InvalidRequestError
-				if !errors.As(err, &inv) || inv.Message != "schema must be valid JSON" {
-					t.Fatalf("Extract() error = %v, want invalid schema", err)
+				if !errors.As(err, &inv) || inv.Message != tc.wantMessage || inv.Param != "schema" {
+					t.Fatalf("Extract() error = %v, want invalid schema message %q param schema", err, tc.wantMessage)
 				}
+				var oneInv *extract.InvalidRequestError
 				_, oneErr := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{Schema: tc.raw})
-				if !errors.As(oneErr, &inv) || inv.Message != "schema must be valid JSON" {
-					t.Fatalf("ExtractOne() error = %v, want invalid schema", oneErr)
+				if !errors.As(oneErr, &oneInv) || oneInv.Message != tc.wantMessage || oneInv.Param != "schema" {
+					t.Fatalf("ExtractOne() error = %v, want invalid schema message %q param schema", oneErr, tc.wantMessage)
 				}
 				if calls.Load() != 0 {
 					t.Fatalf("provider calls = %d, want 0", calls.Load())
@@ -3637,6 +3643,141 @@ func extractLogBool(t *testing.T, rec map[string]any, key string) bool {
 		t.Fatalf("log field %q = %#v, want bool", key, value)
 	}
 	return flag
+}
+
+func TestExtractAndMapPrivateURLPreflight(t *testing.T) {
+	t.Parallel()
+
+	nonPublicURLs := []string{
+		"http://127.0.0.1/",
+		"http://127.1.2.3/",
+		"http://[::1]/",
+		"http://10.0.0.1/",
+		"http://172.16.0.1/",
+		"http://192.168.1.1/",
+		"http://169.254.169.254/",
+		"http://0.0.0.0/",
+		"http://[::]/",
+		"http://224.0.0.1/",
+		"http://[fc00::1]/",
+		"http://[fd12::1]/",
+		"http://[fe80::1]/",
+		"http://[ff02::1]/",
+		"http://[::ffff:127.0.0.1]/",
+		"http://localhost/",
+		"http://LOCALHOST./",
+		"http://api.localhost/",
+		"http://deep.api.LOCALHOST./",
+	}
+
+	t.Run("extract rejects non-public targets before provider calls", func(t *testing.T) {
+		t.Parallel()
+		for _, target := range nonPublicURLs {
+			t.Run(target, func(t *testing.T) {
+				t.Parallel()
+				stub := &stubExtractProvider{name: "stub"}
+				agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+				resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{target}})
+				if resp != nil {
+					t.Fatalf("Extract() response = %+v, want nil", resp)
+				}
+				var inv *extract.InvalidRequestError
+				if !errors.As(err, &inv) {
+					t.Fatalf("Extract() error = %v, want *InvalidRequestError", err)
+				}
+				if inv.Param != "urls" || inv.Message == "" ||
+					!strings.Contains(inv.Hint(), "public") || !strings.Contains(inv.Hint(), "TRELLIS_ALLOW_PRIVATE_IPS") {
+					t.Fatalf("Extract() error = %+v, want param urls and actionable public URL hint", inv)
+				}
+				if stub.CallCount() != 0 {
+					t.Fatalf("provider calls = %d, want 0", stub.CallCount())
+				}
+
+				_, oneErr := agg.ExtractOne(context.Background(), target, extract.ExtractOptions{})
+				var oneInv *extract.InvalidRequestError
+				if !errors.As(oneErr, &oneInv) || oneInv.Param != "url" {
+					t.Fatalf("ExtractOne() error = %v, want param url InvalidRequestError", oneErr)
+				}
+				if stub.CallCount() != 0 {
+					t.Fatalf("provider calls after ExtractOne = %d, want 0", stub.CallCount())
+				}
+			})
+		}
+	})
+
+	t.Run("extract allows public targets by default", func(t *testing.T) {
+		t.Parallel()
+		for _, target := range []string{"https://example.com/page", "http://93.184.216.34/page"} {
+			stub := &stubExtractProvider{name: "stub"}
+			agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+			resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{target}})
+			if err != nil {
+				t.Fatalf("Extract(%q) error = %v", target, err)
+			}
+			if len(resp.Results) != 1 || len(resp.Errors) != 0 || stub.CallCount() != 1 {
+				t.Fatalf("Extract(%q) response = %+v calls=%d, want one result", target, resp, stub.CallCount())
+			}
+		}
+	})
+
+	t.Run("extract allows private targets when enabled", func(t *testing.T) {
+		t.Parallel()
+		for _, target := range []string{"http://127.0.0.1/page", "http://localhost/page", "http://[::1]/page"} {
+			stub := &stubExtractProvider{name: "stub"}
+			agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+			agg.SetAllowPrivateIPs(true)
+			resp, err := agg.Extract(context.Background(), extract.Request{URLs: []string{target}})
+			if err != nil {
+				t.Fatalf("Extract(%q) error = %v", target, err)
+			}
+			if len(resp.Results) != 1 || len(resp.Errors) != 0 || stub.CallCount() != 1 {
+				t.Fatalf("Extract(%q) response = %+v calls=%d, want one result", target, resp, stub.CallCount())
+			}
+		}
+	})
+
+	t.Run("map rejects non-public targets before provider calls", func(t *testing.T) {
+		t.Parallel()
+		for _, target := range []string{
+			"http://127.0.0.1/site",
+			"http://[::1]/site",
+			"http://localhost/site",
+			"http://sub.localhost/site",
+			"http://10.0.0.1/site",
+		} {
+			stub := &stubMapProvider{name: "alpha"}
+			agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+			resp, err := agg.Map(context.Background(), extract.MapRequest{URL: target})
+			if resp != nil {
+				t.Fatalf("Map(%q) response = %+v, want nil", target, resp)
+			}
+			var inv *extract.InvalidRequestError
+			if !errors.As(err, &inv) {
+				t.Fatalf("Map(%q) error = %v, want *InvalidRequestError", target, err)
+			}
+			if inv.Param != "url" || inv.Message == "" ||
+				!strings.Contains(inv.Hint(), "public") || !strings.Contains(inv.Hint(), "TRELLIS_ALLOW_PRIVATE_IPS") {
+				t.Fatalf("Map(%q) error = %+v, want param url and actionable public URL hint", target, inv)
+			}
+			if len(stub.Queries()) != 0 {
+				t.Fatalf("Map(%q) provider calls = %d, want 0", target, len(stub.Queries()))
+			}
+		}
+	})
+
+	t.Run("map allows private targets when enabled", func(t *testing.T) {
+		t.Parallel()
+		stub := &stubMapProvider{name: "alpha"}
+		agg := extract.NewAggregator([]provider.ExtractProvider{stub}, time.Second, 0, 16)
+		agg.SetAllowPrivateIPs(true)
+		resp, err := agg.Map(context.Background(), extract.MapRequest{URL: "http://127.0.0.1/site"})
+		if err != nil {
+			t.Fatalf("Map() error = %v", err)
+		}
+		if resp == nil || resp.Provider != "alpha" || len(resp.Results) != 1 || len(stub.Queries()) != 1 {
+			t.Fatalf("Map() response = %+v calls=%d, want private target result", resp, len(stub.Queries()))
+		}
+	})
 }
 
 func TestExtractAndMapAttemptLogging(t *testing.T) {

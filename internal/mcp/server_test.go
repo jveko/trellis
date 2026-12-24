@@ -1492,6 +1492,7 @@ type structuredToolError struct {
 	Hint              string                    `json:"hint"`
 	Retryable         bool                      `json:"retryable"`
 	RetryAfterSeconds int                       `json:"retry_after_seconds"`
+	Param             string                    `json:"param"`
 	ProviderErrors    []structuredProviderError `json:"provider_errors"`
 }
 
@@ -1733,7 +1734,7 @@ func TestStructuredErrorPayloads(t *testing.T) {
 	t.Run("extract_hard_error", func(t *testing.T) {
 		session := connectInMemory(t,
 			&stubSearcher{},
-			&stubExtractor{err: &extract.InvalidRequestError{Message: "at least one url is required"}},
+			&stubExtractor{err: &extract.InvalidRequestError{Param: "urls", Message: "at least one url is required"}},
 			&stubResearcher{},
 			nil,
 		)
@@ -1747,9 +1748,10 @@ func TestStructuredErrorPayloads(t *testing.T) {
 		want := structuredToolError{
 			Code:    "invalid_request",
 			Message: "at least one url is required",
+			Param:   "urls",
 			Hint:    "provider options: auto, firecrawl, parallel, you, exa, epochal, tavily, jina, native; provide 1-20 valid http(s) URLs and valid formats",
 		}
-		wantText := "Error [invalid_request]: at least one url is required Hint: provider options: auto, firecrawl, parallel, you, exa, epochal, tavily, jina, native; provide 1-20 valid http(s) URLs and valid formats"
+		wantText := "Error [invalid_request]: at least one url is required Not retryable. Param: urls. Hint: provider options: auto, firecrawl, parallel, you, exa, epochal, tavily, jina, native; provide 1-20 valid http(s) URLs and valid formats"
 		assertToolError(t, res, want, wantText)
 	})
 
@@ -2294,11 +2296,17 @@ func TestInvalidEnumRejectedBySchema(t *testing.T) {
 				t.Fatalf("IsError = false, want schema validation error; content: %s", resultContentText(t, res))
 			}
 			text := resultContentText(t, res)
-			if !strings.Contains(text, "Error [invalid_request]") || !strings.Contains(text, "enum") {
-				t.Errorf("error text = %q, want typed invalid_request enum failure", text)
+			if !strings.Contains(text, "Error [invalid_request]") || !strings.Contains(text, "has unsupported value") {
+				t.Errorf("error text = %q, want typed invalid_request unsupported value failure", text)
+			}
+			if strings.Contains(text, "does not equal any of") || strings.Contains(text, "validating /") || strings.Contains(text, "\n") {
+				t.Errorf("error text = %q, want concise single-line enum message", text)
+			}
+			if !strings.Contains(text, "Not retryable.") {
+				t.Errorf("error text = %q, want Not retryable marker", text)
 			}
 			payload := decodeStructured[toolErrorPayload](t, res)
-			if payload.Error.Code != "invalid_request" || !strings.Contains(payload.Error.Message, "enum") {
+			if payload.Error.Code != "invalid_request" || !strings.Contains(payload.Error.Message, "has unsupported value") {
 				t.Errorf("structured error = %+v, want typed invalid_request", payload.Error)
 			}
 			if len(searcher.recordedRequests()) != 0 || len(extractor.recordedRequests()) != 0 || len(researcher.recordedRequests()) != 0 {
@@ -4015,26 +4023,30 @@ func TestSchemaBoundsAndFormatsRejected(t *testing.T) {
 		urls[i] = fmt.Sprintf("https://example.com/%d", i)
 	}
 	cases := []struct {
-		name string
-		tool string
-		args map[string]any
+		name        string
+		tool        string
+		args        map[string]any
+		wantMessage string
+		wantParam   string
 	}{
-		{name: "search max_results below minimum", tool: "search", args: map[string]any{"query": "x", "max_results": 0}},
-		{name: "search max_results above maximum", tool: "search", args: map[string]any{"query": "x", "max_results": 21}},
-		{name: "search from_date pattern", tool: "search", args: map[string]any{"query": "x", "from_date": "2026/01/01"}},
-		{name: "extract missing url and urls", tool: "extract_url", args: map[string]any{}},
-		{name: "extract max_chars zero", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_chars": 0}},
-		{name: "extract max_chars too large", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_chars": 200001}},
-		{name: "extract max_total_chars zero", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_total_chars": 0}},
-		{name: "extract bad extraction_depth", tool: "extract_url", args: map[string]any{"url": "https://example.com", "extraction_depth": "bogus"}},
-		{name: "extract too many urls", tool: "extract_url", args: map[string]any{"urls": urls}},
-		{name: "map max_results zero", tool: "trellis_map", args: map[string]any{"url": "https://example.com", "max_results": 0}},
-		{name: "map max_results too large", tool: "trellis_map", args: map[string]any{"url": "https://example.com", "max_results": 101}},
-		{name: "research missing query and cursor", tool: "research", args: map[string]any{}},
-		{name: "research web_max_results zero", tool: "research", args: map[string]any{"query": "x", "web_max_results": 0}},
-		{name: "research scrape_top_n too large", tool: "research", args: map[string]any{"query": "x", "scrape_top_n": 11}},
-		{name: "research page_size zero", tool: "research", args: map[string]any{"query": "x", "page_size": 0}},
-		{name: "research to_date pattern", tool: "research", args: map[string]any{"query": "x", "to_date": "bad-date"}},
+		{name: "search missing query", tool: "search", args: map[string]any{}, wantMessage: `missing required field "query"`, wantParam: "query"},
+		{name: "search max_results below minimum", tool: "search", args: map[string]any{"query": "x", "max_results": 0}, wantMessage: "max_results must be at least 1", wantParam: "max_results"},
+		{name: "search max_results above maximum", tool: "search", args: map[string]any{"query": "x", "max_results": 21}, wantMessage: "max_results must be at most 20", wantParam: "max_results"},
+		{name: "search from_date pattern", tool: "search", args: map[string]any{"query": "x", "from_date": "2026/01/01"}, wantMessage: "from_date must use YYYY-MM-DD format", wantParam: "from_date"},
+		{name: "extract missing url and urls", tool: "extract_url", args: map[string]any{}, wantMessage: `missing required field "url" or "urls"`, wantParam: "url"},
+		{name: "extract max_chars zero", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_chars": 0}, wantMessage: "max_chars must be at least 1", wantParam: "max_chars"},
+		{name: "extract max_chars too large", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_chars": 200001}, wantMessage: "max_chars must be at most 200000", wantParam: "max_chars"},
+		{name: "extract max_total_chars zero", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_total_chars": 0}, wantMessage: "max_total_chars must be at least 1", wantParam: "max_total_chars"},
+		{name: "extract bad extraction_depth", tool: "extract_url", args: map[string]any{"url": "https://example.com", "extraction_depth": "bogus"}, wantMessage: `extraction_depth has unsupported value "bogus"; allowed: auto, basic, advanced, deep`, wantParam: "extraction_depth"},
+		{name: "extract too many urls", tool: "extract_url", args: map[string]any{"urls": urls}, wantMessage: "urls must have at most 20 items", wantParam: "urls"},
+		{name: "map missing url", tool: "trellis_map", args: map[string]any{}, wantMessage: `missing required field "url"`, wantParam: "url"},
+		{name: "map max_results zero", tool: "trellis_map", args: map[string]any{"url": "https://example.com", "max_results": 0}, wantMessage: "max_results must be at least 1", wantParam: "max_results"},
+		{name: "map max_results too large", tool: "trellis_map", args: map[string]any{"url": "https://example.com", "max_results": 101}, wantMessage: "max_results must be at most 100", wantParam: "max_results"},
+		{name: "research missing query and cursor", tool: "research", args: map[string]any{}, wantMessage: `missing required field "query" or "cursor"`, wantParam: "query"},
+		{name: "research web_max_results zero", tool: "research", args: map[string]any{"query": "x", "web_max_results": 0}, wantMessage: "web_max_results must be at least 1", wantParam: "web_max_results"},
+		{name: "research scrape_top_n too large", tool: "research", args: map[string]any{"query": "x", "scrape_top_n": 11}, wantMessage: "scrape_top_n must be at most 10", wantParam: "scrape_top_n"},
+		{name: "research page_size zero", tool: "research", args: map[string]any{"query": "x", "page_size": 0}, wantMessage: "page_size must be at least 1", wantParam: "page_size"},
+		{name: "research to_date pattern", tool: "research", args: map[string]any{"query": "x", "to_date": "bad-date"}, wantMessage: "to_date must use YYYY-MM-DD format", wantParam: "to_date"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4054,14 +4066,196 @@ func TestSchemaBoundsAndFormatsRejected(t *testing.T) {
 			if payload.Error.Code != "invalid_request" {
 				t.Fatalf("error code = %q, want invalid_request (message=%q)", payload.Error.Code, payload.Error.Message)
 			}
-			if payload.Error.Param == "" {
-				t.Errorf("schema error Param is empty, want failing field (message=%q)", payload.Error.Message)
+			if payload.Error.Message != tc.wantMessage {
+				t.Errorf("schema error Message = %q, want %q", payload.Error.Message, tc.wantMessage)
+			}
+			if strings.Contains(payload.Error.Message, "\n") || strings.Contains(payload.Error.Message, "validating /") {
+				t.Errorf("schema error Message = %q, want concise single-line message", payload.Error.Message)
+			}
+			if payload.Error.Param != tc.wantParam {
+				t.Errorf("schema error Param = %q, want %q", payload.Error.Param, tc.wantParam)
+			}
+			text := resultContentText(t, res)
+			if !strings.Contains(text, "Not retryable.") {
+				t.Errorf("error text = %q, want Not retryable marker", text)
 			}
 			if len(searcher.recordedRequests()) != 0 || len(extractor.recordedRequests()) != 0 || len(researcher.recordedRequests()) != 0 {
 				t.Error("provider called despite schema bounds rejection")
 			}
 		})
 	}
+}
+
+func TestSchemaValidationFallbackMessages(t *testing.T) {
+	t.Parallel()
+
+	t.Run("multiple required fields", func(t *testing.T) {
+		detail := `required: missing properties: ["alpha" "beta"]`
+		if got, want := schemaValidationMessage(detail), `missing required fields "alpha", "beta"`; got != want {
+			t.Errorf("message = %q, want %q", got, want)
+		}
+		if got := schemaValidationParam(detail); got != "alpha" {
+			t.Errorf("param = %q, want alpha", got)
+		}
+	})
+
+	t.Run("unknown multiline error is single-line capped", func(t *testing.T) {
+		long := strings.Repeat("unexpected validator detail ", 30)
+		detail := "validating /properties/query: someNewKeyword: " + long + "\nvalidating /properties/query: another detail"
+		got := schemaValidationMessage(detail)
+		if strings.Contains(got, "\n") || strings.Contains(got, "validating /") {
+			t.Fatalf("fallback message = %q, want single line without validator internals", got)
+		}
+		if len([]rune(got)) > maxSchemaValidationMessageLen {
+			t.Errorf("fallback message length = %d, want <= %d", len([]rune(got)), maxSchemaValidationMessageLen)
+		}
+		if !strings.HasSuffix(got, "...") {
+			t.Errorf("fallback message = %q, want truncation marker", got)
+		}
+		if got := schemaValidationParam(detail); got != "query" {
+			t.Errorf("param = %q, want query", got)
+		}
+	})
+
+	t.Run("header-only anyOf is not leaked", func(t *testing.T) {
+		detail := `anyOf: did not validate against any of [<anonymous schema> <anonymous schema>]:`
+		if got := schemaValidationMessage(detail); strings.Contains(got, "anyOf") || strings.Contains(got, "anonymous schema") {
+			t.Errorf("message = %q, want generic invalid arguments", got)
+		}
+	})
+}
+
+func TestProviderDiscoverabilityUsesConfiguredPredicate(t *testing.T) {
+	t.Parallel()
+
+	type schemaBranch struct {
+		Type  string   `json:"type"`
+		Enum  []string `json:"enum"`
+		Items *struct {
+			Enum []string `json:"enum"`
+		} `json:"items"`
+	}
+	type schemaProp struct {
+		Enum  []string `json:"enum"`
+		Items *struct {
+			Enum []string `json:"enum"`
+		} `json:"items"`
+		AnyOf []schemaBranch `json:"anyOf"`
+	}
+	list := func(t *testing.T, configured func(string) bool) (map[string]*sdk.Tool, map[string]map[string]schemaProp) {
+		t.Helper()
+		server := NewServer(Options{
+			Version:    "provider-discovery-test",
+			Searcher:   &stubSearcher{},
+			Extractor:  &stubExtractor{},
+			Researcher: &stubResearcher{},
+			Mapper:     &stubMapper{},
+			Configured: configured,
+		})
+		session := connectServer(t, server, nil)
+		res, err := session.ListTools(testContext(t), &sdk.ListToolsParams{})
+		if err != nil {
+			t.Fatalf("ListTools: %v", err)
+		}
+		tools := make(map[string]*sdk.Tool, len(res.Tools))
+		props := make(map[string]map[string]schemaProp, len(res.Tools))
+		for _, tool := range res.Tools {
+			tools[tool.Name] = tool
+			raw, err := json.Marshal(tool.InputSchema)
+			if err != nil {
+				t.Fatalf("marshal %s schema: %v", tool.Name, err)
+			}
+			var doc struct {
+				Properties map[string]schemaProp `json:"properties"`
+			}
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatalf("unmarshal %s schema: %v", tool.Name, err)
+			}
+			props[tool.Name] = doc.Properties
+		}
+		return tools, props
+	}
+	assertEnum := func(t *testing.T, props map[string]schemaProp, field string, want []string) {
+		t.Helper()
+		prop, ok := props[field]
+		if !ok {
+			t.Fatalf("schema missing property %q", field)
+		}
+		if !reflect.DeepEqual(prop.Enum, want) {
+			t.Errorf("property %q enum = %v, want %v", field, prop.Enum, want)
+		}
+	}
+	assertItemEnum := func(t *testing.T, props map[string]schemaProp, field string, want []string) {
+		t.Helper()
+		prop, ok := props[field]
+		if !ok {
+			t.Fatalf("schema missing property %q", field)
+		}
+		var strEnum, arrEnum []string
+		for _, branch := range prop.AnyOf {
+			switch branch.Type {
+			case "string":
+				strEnum = branch.Enum
+			case "array":
+				if branch.Items != nil {
+					arrEnum = branch.Items.Enum
+				}
+			}
+		}
+		if len(want) == 0 {
+			if len(strEnum) != 0 || len(arrEnum) != 0 {
+				t.Errorf("property %q enum = %v/%v, want no enum constraint", field, strEnum, arrEnum)
+			}
+			return
+		}
+		if !reflect.DeepEqual(strEnum, want) || !reflect.DeepEqual(arrEnum, want) {
+			t.Fatalf("property %q string/array enum = %v/%v, want %v", field, strEnum, arrEnum, want)
+		}
+	}
+
+	t.Run("excludes unconfigured providers and marks missing firecrawl capabilities", func(t *testing.T) {
+		t.Parallel()
+		excluded := map[string]bool{"firecrawl": true, "arxiv": true, "exa": true}
+		tools, props := list(t, func(name string) bool { return !excluded[name] })
+
+		assertEnum(t, props["search"], "provider", []string{"auto", "epochal", "parallel", "tavily", "you"})
+		assertItemEnum(t, props["search"], "providers", []string{"epochal", "parallel", "tavily", "you"})
+
+		assertEnum(t, props["extract_url"], "provider", []string{"auto", "parallel", "you", "epochal", "tavily", "jina", "native"})
+		assertItemEnum(t, props["extract_url"], "providers", []string{"parallel", "you", "epochal", "tavily", "jina", "native"})
+
+		assertEnum(t, props["trellis_map"], "provider", []string{"auto", "tavily"})
+		assertItemEnum(t, props["trellis_map"], "providers", []string{"tavily"})
+
+		if desc := tools["extract_url"].Description; !strings.Contains(desc, "Structured extraction (schema, prompt, and json format) is currently unavailable until a schema-capable provider (Firecrawl) is configured.") {
+			t.Errorf("extract_url description missing unavailable structured extraction note: %q", desc)
+		}
+		if desc := tools["trellis_map"].Description; !strings.Contains(desc, "include_subdomains and force_fresh are currently unavailable until Firecrawl is configured.") {
+			t.Errorf("trellis_map description missing unavailable capability note: %q", desc)
+		}
+	})
+
+	t.Run("all unconfigured keeps safe minimal enums and native extract", func(t *testing.T) {
+		t.Parallel()
+		_, props := list(t, func(string) bool { return false })
+
+		assertEnum(t, props["search"], "provider", []string{"auto"})
+		assertItemEnum(t, props["search"], "providers", nil)
+		assertEnum(t, props["extract_url"], "provider", []string{"auto", "native"})
+		assertItemEnum(t, props["extract_url"], "providers", []string{"native"})
+		assertEnum(t, props["trellis_map"], "provider", []string{"auto"})
+		assertItemEnum(t, props["trellis_map"], "providers", nil)
+	})
+
+	t.Run("all configured has no unavailable notes", func(t *testing.T) {
+		t.Parallel()
+		tools, _ := list(t, func(string) bool { return true })
+		for _, name := range []string{"extract_url", "trellis_map"} {
+			if desc := tools[name].Description; strings.Contains(desc, "currently unavailable") {
+				t.Errorf("%s description = %q, want no unavailable note when firecrawl is configured", name, desc)
+			}
+		}
+	})
 }
 
 func TestMCPTelemetryErrorCodesForSchemaAndUnknownTool(t *testing.T) {

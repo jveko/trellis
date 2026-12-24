@@ -16,8 +16,16 @@ otherwise the server generates one. The same value appears in error
 
 Errors use the envelope `{"error":"<code>","message":"<text>"}` plus typed
 metadata (`code`, `status`, `retryable`, `retry_after_seconds`, `hint`,
-`provider_errors`, `attempts`, `docs_url`, and related fields). Full semantics
-and codes are in [errors.md](errors.md).
+`provider_errors`, `attempts`, `docs_url`, and related fields). Deterministic
+codes such as `invalid_request`, `not_found`, `no_providers`, and
+`synthesis_unavailable` always set `retryable:false`, even at `503` or
+`504`-like statuses; only transient failures are retryable. Full semantics and
+codes are in [errors.md](errors.md).
+
+Unknown non-UI paths return the standard JSON `404 not_found` envelope with
+`X-Request-ID` before authentication and telemetry; they do not emit auth
+challenges, log lines, or request-log rows. Known protected routes still
+require authentication.
 
 ### Authentication
 
@@ -77,8 +85,10 @@ boolean strings.
 | `GET /v1/errors` | admin | Failed and degraded request log entries |
 | `POST /mcp` | token* | Stateless Streamable HTTP MCP endpoint |
 
-Unknown paths return `404 not_found`; supported paths with the wrong method
-return `405 method_not_allowed` with an `Allow` header.
+Unknown non-UI paths return the standard JSON `404 not_found` envelope with
+`X-Request-ID` before auth and telemetry (no auth challenge, log line, or
+request-log row); supported paths with the wrong method return `405
+method_not_allowed` with an `Allow` header.
 
 ## Search
 
@@ -313,7 +323,7 @@ query parameters, with URLs supplied as repeated `url` parameters (not
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `urls` | — | Required, 1–20 valid `http(s)` URLs; trimmed, deduplicated |
+| `urls` | — | Required, 1–20 valid `http(s)` URLs; trimmed, deduplicated; literal private/loopback/link-local/unspecified/multicast IPs and `localhost`/`*.localhost` targets are rejected before provider calls unless `TRELLIS_ALLOW_PRIVATE_IPS=true` |
 | `provider` | `auto` | Singular extractor override |
 | `providers` | — | Optional chain filter; must name configured extractors |
 | `formats` | `["markdown"]` | Output formats such as `markdown`, `text`, `html`, `json`; when omitted with `schema`/`prompt`, defaults to `["json"]` only; explicit formats get `json` appended/forced |
@@ -322,7 +332,7 @@ query parameters, with URLs supplied as repeated `url` parameters (not
 | `concise` | `false` | Sets the default `max_chars` to 1200 when `max_total_chars` is unset |
 | `only_main_content` | `true` | Set `false` to request full-page content where supported |
 | `force_fresh` | `false` | Bypass extractor and service caches |
-| `schema` | — | JSON schema for structured extraction; forces `json`; must be valid JSON |
+| `schema` | — | JSON Schema object or boolean schema for structured extraction; scalar/array/null and invalid JSON are rejected with `400 invalid_request` (`param: schema`); forces `json` |
 | `prompt` | — | Extraction instructions; forces `json` |
 | `extraction_depth` | — | Depth hint such as `basic`, `advanced`, or `deep`; supported by Tavily |
 
@@ -349,6 +359,17 @@ in-flight requests share one execution.
 extraction strips invisible Unicode format/control characters from content and
 titles, and `TRELLIS_NATIVE_ALLOWED_DOMAINS` restricts native fetches and
 redirects to an allowlist.
+
+Extract and map validate targets before any provider call. URLs must be
+http(s) without credentials; literal private, loopback, link-local,
+unspecified, and multicast IPs and `localhost`/`*.localhost` hosts fail with
+`400 invalid_request` (`param: urls` for batch extraction, `url` for single
+extraction or map) unless `TRELLIS_ALLOW_PRIVATE_IPS=true`. Native extraction
+still performs DNS and dial-time private-address checks and domain-allowlist
+enforcement on every hop; its `blocked private address` and disallowed-domain
+failures surface as non-retryable `invalid_request` with hints naming
+`TRELLIS_ALLOW_PRIVATE_IPS` and `TRELLIS_NATIVE_ALLOWED_DOMAINS`, instead of
+`unknown`.
 
 `schema`, `prompt`, and explicit `json` format are hard-gated to capable
 extractors (Firecrawl today). If no configured extractor supports them, the
@@ -429,7 +450,9 @@ was requested and returned. `errors` entries carry `url`, `message`, `error`,
 `results: []`, the per-URL `errors`, and top-level error envelope fields
 (`error`, `code`, `message`, `status`, `hint`, `retryable`,
 `retry_after_seconds`, `request_id`, `docs_url`) plus `Retry-After` when a
-retry delay is known. See [errors.md](errors.md) for the full contract.
+retry delay is known; top-level `retryable` is true only when at least one
+per-URL error or attempt is retryable. See [errors.md](errors.md) for the full
+contract.
 
 ## Map
 
@@ -439,7 +462,7 @@ parameters; POST uses JSON.
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `url` | — | Required valid `http(s)` site URL |
+| `url` | — | Required valid `http(s)` site URL; literal private/loopback/link-local/unspecified/multicast IPs and `localhost`/`*.localhost` targets are rejected before provider calls unless `TRELLIS_ALLOW_PRIVATE_IPS=true` |
 | `query` | — | Optional URL filter hint where supported |
 | `provider` | `auto` | `auto`, `firecrawl`, or `tavily` |
 | `providers` | — | Optional map provider chain filter |
@@ -454,7 +477,8 @@ Requesting a capability (`include_subdomains` or `force_fresh`) with no
 configured provider that supports it returns `503 no_providers`; an explicitly
 selected provider that lacks the capability returns `400 invalid_request`. No
 configured map provider also returns `503 no_providers`; an unconfigured map
-service returns `503 unavailable`.
+service returns `503 unavailable`. These deterministic `503` responses set
+`retryable:false`. Invalid target URLs use `param: url`.
 
 Returned URLs are validated, normalized, deduplicated, filtered to the target
 host (the `www.` prefix is normalized), and capped to `max_results`. Other
@@ -478,8 +502,9 @@ soft provider failure, so the next map provider is tried.
 
 When every map provider fails, the response is `502 provider_error` with
 top-level `attempts[]`, `hint`, `retryable`, `retry_after_seconds` (and
-`Retry-After`), and provider metadata. `provider_errors[]` is not emitted for
-map failures. See [errors.md](errors.md#map-endpoint-errors).
+`Retry-After`), and provider metadata; top-level `retryable` is true only when
+at least one attempt is retryable. `provider_errors[]` is not emitted for map
+failures. See [errors.md](errors.md#map-endpoint-errors).
 
 ## Research
 
@@ -492,7 +517,7 @@ parameters.
 | `query` | — | Required for fresh research; optional with `cursor`, but must match the cursor's query |
 | `cursor` | — | Continuation cursor from a previous response |
 | `page_size` | `TRELLIS_RESEARCH_PAGE_SIZE` (5) | Fresh responses: clamped 1–10; continuations use the cursor's page size |
-| `synthesize` | `false` | Synthesis is not configured; `true` returns `503 synthesis_unavailable` on fresh requests and `400 invalid_request` with a cursor |
+| `synthesize` | `false` | Synthesis is not configured; `true` returns non-retryable `503 synthesis_unavailable` on fresh requests and `400 invalid_request` with a cursor |
 | `web_max_results` | `5` | Clamped 1–20 |
 | `scrape_top_n` | `1` | Clamped 1–10 |
 | `mode` | `auto` | `auto`, `web`, `news`, `docs`, `research`, `github`, `pdf`; `auto` becomes `web` for the web search leg |

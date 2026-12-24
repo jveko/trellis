@@ -652,6 +652,7 @@ type apiError struct {
 	Retryable         bool                   `json:"retryable"`
 	RetryAfterSeconds int                    `json:"retry_after_seconds"`
 	Hint              string                 `json:"hint"`
+	Param             string                 `json:"param"`
 	ProviderErrors    []search.ProviderError `json:"provider_errors"`
 }
 
@@ -838,8 +839,8 @@ func TestAppNoProviders(t *testing.T) {
 		if got.Error != "no_providers" || got.Code != "no_providers" {
 			t.Errorf("error/code = %q/%q, want no_providers/no_providers", got.Error, got.Code)
 		}
-		if got.Status != http.StatusServiceUnavailable || !got.Retryable || got.Hint == "" {
-			t.Errorf("typed error status=%d retryable=%v hint=%q, want 503 retryable with hint", got.Status, got.Retryable, got.Hint)
+		if got.Status != http.StatusServiceUnavailable || got.Retryable || got.Hint == "" {
+			t.Errorf("typed error status=%d retryable=%v hint=%q, want 503 non-retryable with hint", got.Status, got.Retryable, got.Hint)
 		}
 		if !strings.Contains(got.Hint, "configure at least one provider API key") {
 			t.Errorf("hint = %q, want provider configuration guidance", got.Hint)
@@ -2278,6 +2279,72 @@ func decodeStructuredContent[T any](t *testing.T, res *sdk.CallToolResult) T {
 	return out
 }
 
+func TestAppMCPConfiguredProviderSchemas(t *testing.T) {
+	t.Parallel()
+
+	type providerSchema struct {
+		Enum []string `json:"enum"`
+	}
+	type toolSchema struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		InputSchema struct {
+			Properties map[string]providerSchema `json:"properties"`
+		} `json:"inputSchema"`
+	}
+	listTools := func(t *testing.T, env map[string]string) map[string]toolSchema {
+		t.Helper()
+		application := newTestApp(t, loadTestConfig(t, env), "mcp-schema-test")
+		rec := doJSONRequestWithHeaders(t, application.Handler(), http.MethodPost, "/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/list",
+			"params":  map[string]any{},
+		}, map[string]string{"Accept": "application/json, text/event-stream"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /mcp status = %d, want 200; body: %s", rec.Code, rec.Body.Bytes())
+		}
+		var response struct {
+			Result struct {
+				Tools []toolSchema `json:"tools"`
+			} `json:"result"`
+		}
+		decodeJSON(t, rec.Body.Bytes(), &response)
+		out := make(map[string]toolSchema, len(response.Result.Tools))
+		for _, tool := range response.Result.Tools {
+			out[tool.Name] = tool
+		}
+		return out
+	}
+
+	unconfigured := listTools(t, nil)
+	if got, want := unconfigured["search"].InputSchema.Properties["provider"].Enum, []string{"auto"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("search provider enum = %v, want %v with no keys", got, want)
+	}
+	if got, want := unconfigured["extract_url"].InputSchema.Properties["provider"].Enum, []string{"auto", "native"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("extract provider enum = %v, want %v with no keys", got, want)
+	}
+	if got, want := unconfigured["trellis_map"].InputSchema.Properties["provider"].Enum, []string{"auto"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("map provider enum = %v, want %v with no keys", got, want)
+	}
+	if !strings.Contains(unconfigured["extract_url"].Description, "currently unavailable") ||
+		!strings.Contains(unconfigured["trellis_map"].Description, "currently unavailable") {
+		t.Errorf("unconfigured descriptions missing unavailable notes: extract=%q map=%q",
+			unconfigured["extract_url"].Description, unconfigured["trellis_map"].Description)
+	}
+
+	tavilyOnly := listTools(t, map[string]string{"TRELLIS_TAVILY_API_KEY": "tav-key-1"})
+	if got, want := tavilyOnly["search"].InputSchema.Properties["provider"].Enum, []string{"auto", "tavily"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("search provider enum = %v, want %v with tavily key", got, want)
+	}
+	if got, want := tavilyOnly["extract_url"].InputSchema.Properties["provider"].Enum, []string{"auto", "tavily", "native"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("extract provider enum = %v, want %v with tavily key", got, want)
+	}
+	if got, want := tavilyOnly["trellis_map"].InputSchema.Properties["provider"].Enum, []string{"auto", "tavily"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("map provider enum = %v, want %v with tavily key", got, want)
+	}
+}
+
 func TestAppMCPOverHTTP(t *testing.T) {
 	t.Parallel()
 	tavily, firecrawl, exa := newAllProviderMocks(t, "https://shared.example/article?utm_source=tavily")
@@ -3392,6 +3459,73 @@ func TestAppExtractMaxTotalCharsDefault(t *testing.T) {
 	}
 }
 
+func TestAppExtractSafetyAndSchemaValidation(t *testing.T) {
+	t.Parallel()
+	application := newTestApp(t, loadTestConfig(t, nil), "test")
+
+	t.Run("private URL rejected before providers", func(t *testing.T) {
+		rec := doJSONRequest(t, application.Handler(), http.MethodPost, "/v1/extract", map[string]any{
+			"urls": []string{"http://127.0.0.1/"},
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("extract status = %d, want 400; body: %s", rec.Code, rec.Body.Bytes())
+		}
+		var got apiError
+		decodeJSON(t, rec.Body.Bytes(), &got)
+		if got.Code != "invalid_request" || got.Param != "urls" || got.Retryable {
+			t.Errorf("error = %+v, want non-retryable invalid_request param urls", got)
+		}
+		if !strings.Contains(got.Hint, "TRELLIS_ALLOW_PRIVATE_IPS") {
+			t.Errorf("hint = %q, want TRELLIS_ALLOW_PRIVATE_IPS guidance", got.Hint)
+		}
+	})
+
+	t.Run("localhost map target rejected", func(t *testing.T) {
+		rec := doJSONRequest(t, application.Handler(), http.MethodPost, "/v1/map", map[string]any{
+			"url": "http://localhost/",
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("map status = %d, want 400; body: %s", rec.Code, rec.Body.Bytes())
+		}
+		var got apiError
+		decodeJSON(t, rec.Body.Bytes(), &got)
+		if got.Code != "invalid_request" || got.Param != "url" || got.Retryable {
+			t.Errorf("error = %+v, want non-retryable invalid_request param url", got)
+		}
+	})
+
+	t.Run("scalar schema rejected", func(t *testing.T) {
+		rec := doJSONRequest(t, application.Handler(), http.MethodPost, "/v1/extract", map[string]any{
+			"urls":   []string{"https://example.com/"},
+			"schema": "not-json-schema",
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("extract status = %d, want 400; body: %s", rec.Code, rec.Body.Bytes())
+		}
+		var got apiError
+		decodeJSON(t, rec.Body.Bytes(), &got)
+		if got.Code != "invalid_request" || got.Param != "schema" || got.Retryable ||
+			!strings.Contains(got.Message, "JSON Schema object or boolean") {
+			t.Errorf("error = %+v, want non-retryable invalid_request param schema", got)
+		}
+	})
+
+	t.Run("boolean schema accepted then capability gated", func(t *testing.T) {
+		rec := doJSONRequest(t, application.Handler(), http.MethodPost, "/v1/extract", map[string]any{
+			"urls":   []string{"https://example.com/"},
+			"schema": true,
+		})
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("extract status = %d, want 503; body: %s", rec.Code, rec.Body.Bytes())
+		}
+		var got apiError
+		decodeJSON(t, rec.Body.Bytes(), &got)
+		if got.Code != "no_providers" || got.Retryable || !strings.Contains(got.Hint, "firecrawl") {
+			t.Errorf("error = %+v, want non-retryable no_providers with Firecrawl hint", got)
+		}
+	})
+}
+
 func TestAppNativeAllowedDomains(t *testing.T) {
 	t.Parallel()
 
@@ -3479,8 +3613,8 @@ func TestAppResearchSynthesisUnavailable(t *testing.T) {
 		var got apiError
 		decodeJSON(t, rec.Body.Bytes(), &got)
 		if got.Error != "synthesis_unavailable" || got.Code != "synthesis_unavailable" ||
-			got.Status != http.StatusServiceUnavailable || !got.Retryable {
-			t.Errorf("typed error = %+v, want retryable synthesis_unavailable 503", got)
+			got.Status != http.StatusServiceUnavailable || got.Retryable {
+			t.Errorf("typed error = %+v, want non-retryable synthesis_unavailable 503", got)
 		}
 		if !strings.Contains(got.Message, "research synthesis unavailable") ||
 			!strings.Contains(got.Message, "configuration") && !strings.Contains(got.Message, "not configured") {

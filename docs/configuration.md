@@ -70,7 +70,7 @@ See [Authentication and tokens](#authentication-and-tokens) for exact behavior.
 | `TRELLIS_KEY_REENABLE_AFTER` | `24h` | Disable window after three auth strikes |
 | `TRELLIS_JINA_KEYLESS` | `false` | Enable keyless Jina Reader extraction |
 | `TRELLIS_ARXIV_ENABLED` | `false` | Enable keyless arXiv search |
-| `TRELLIS_ALLOW_PRIVATE_IPS` | `false` | Let the native extractor fetch private/internal IPs |
+| `TRELLIS_ALLOW_PRIVATE_IPS` | `false` | Allow private/localhost targets in extract/map preflight and native fetches |
 | `TRELLIS_NATIVE_ALLOWED_DOMAINS` | unset | Native extractor domain allowlist (suffix match) |
 
 `TRELLIS_RATE_LIMIT_RETRY_BUDGET` extends each provider attempt deadline with a dedicated wait
@@ -81,6 +81,13 @@ by the timeout settings.
 `TRELLIS_NATIVE_ALLOWED_DOMAINS` is a comma-separated allowlist for the built-in extractor. Plain
 entries match the host and its subdomains; a leading `*.` matches subdomains only. When unset, all
 public hosts are allowed; private addresses stay blocked unless `TRELLIS_ALLOW_PRIVATE_IPS=true`.
+
+By default, REST and MCP extract and map reject literal private, loopback, link-local,
+unspecified, and multicast IPs and `localhost`/`*.localhost` targets before any provider call.
+Setting `TRELLIS_ALLOW_PRIVATE_IPS=true` allows those targets in extract/map and in the native
+extractor. Native extraction still resolves DNS, dials the validated IP directly so rebinding
+cannot redirect it, and enforces `TRELLIS_NATIVE_ALLOWED_DOMAINS` on the initial URL and every
+redirect. Enable this only for trusted development or internal deployments.
 
 ### Caching and request limits
 
@@ -316,6 +323,12 @@ The environment token is declarative and reconciled on every boot:
 - Changing the token disables the previous env-sourced admin token.
 - Unsetting the token disables env-sourced admin tokens only when another active non-env admin
   remains; the last active admin is never removed.
+
+Use the env-managed admin token only for console and admin API actions. Mint `standard` managed
+tokens (in the console or with `POST /v1/tokens`) for agents and API consumers instead of sharing
+the admin token. Per-token limits are optional: `0` falls back to `TRELLIS_TOKEN_RPM` or
+`TRELLIS_TOKEN_DAILY_LIMIT`, and a server default of `0` means unlimited. Managed tokens can be
+revoked and rotated independently without restarting the server.
 
 ### Roles, quotas, and protections
 

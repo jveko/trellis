@@ -275,7 +275,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 			Code:              res.Code,
 			Message:           res.Message,
 			Status:            res.Status,
-			Retryable:         res.Status == http.StatusTooManyRequests || res.Status == http.StatusServiceUnavailable || res.Status == http.StatusGatewayTimeout,
+			Retryable:         errorRetryable(res.Status, res.Code),
 			RetryAfterSeconds: res.RetryAfter,
 		})
 		return

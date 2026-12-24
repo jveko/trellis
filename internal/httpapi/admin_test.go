@@ -690,6 +690,15 @@ func TestAdminKeysEndpoints(t *testing.T) {
 		if stub.listKeysCalls != 0 || len(stub.setKeyActiveCalls) != 0 || len(stub.deleteKeyCalls) != 0 {
 			t.Errorf("admin called for invalid ID: %+v", stub)
 		}
+
+		rec := serveWithHeaders(t, srv, http.MethodGet, "/v1/keys/abc", nil, nil)
+		assertErrorResponse(t, rec, http.StatusUnauthorized, "unauthorized")
+		if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+			t.Errorf("WWW-Authenticate = %q, want Bearer", got)
+		}
+		if stub.listKeysCalls != 0 {
+			t.Errorf("ListKeys calls = %d, want 0 for unauthorized invalid ID", stub.listKeysCalls)
+		}
 	})
 
 	t.Run("method_not_allowed", func(t *testing.T) {

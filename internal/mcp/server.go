@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +60,9 @@ type Options struct {
 	Telemetry  *telemetry.Logger
 	Logger     *slog.Logger
 	Costs      map[string]float64
+	// Configured reports whether a registered provider is configured in this
+	// deployment. Nil treats every registry provider as configured.
+	Configured func(string) bool
 }
 
 // HealthResult is the structured output of the trellis_health tool.
@@ -135,6 +139,15 @@ type healthInput struct{}
 // NewServer builds the MCP server with search, extract_url, research, and
 // trellis_health tools.
 func NewServer(opts Options) *sdk.Server {
+	firecrawlConfigured := providerConfigured(opts.Configured, "firecrawl")
+	extractUsage := "Use extract_url to read full page content"
+	if firecrawlConfigured {
+		extractUsage += " (including JSON-schema structured extraction)"
+	}
+	instructions := "Use search to discover sources across providers (fast=1 provider, balanced=2-provider blend, verify=3-provider corroboration, deep=blend plus top-3 scrape, max=all configured providers + corroboration + top-5 scrape). " +
+		extractUsage + " and trellis_map to discover URLs for a site; use research for multi-angle web investigations with citations. Cite result URLs. " +
+		"Only use provider names published in each tool's schema for this deployment; call trellis_health to inspect configured providers and capabilities instead of trying unconfigured names. " +
+		"Omit optional fields to use published defaults; pass research pagination.cursor verbatim."
 	server := sdk.NewServer(
 		&sdk.Implementation{
 			Name:        "trellis",
@@ -143,9 +156,7 @@ func NewServer(opts Options) *sdk.Server {
 			Version:     opts.Version,
 		},
 		&sdk.ServerOptions{
-			Instructions: "Use search to discover sources across providers (fast=1 provider, balanced=2-provider blend, verify=3-provider corroboration, deep=blend plus top-3 scrape, max=all configured providers + corroboration + top-5 scrape). " +
-				"Use extract_url to read full page content (including JSON-schema structured extraction) and trellis_map to discover URLs for a site; use research for multi-angle web investigations with citations. Cite result URLs. " +
-				"Omit optional fields to use published defaults; pass research pagination.cursor verbatim.",
+			Instructions: instructions,
 		},
 	)
 
@@ -158,7 +169,7 @@ func NewServer(opts Options) *sdk.Server {
 			"Do not use search to read a known URL's full content — use extract_url instead; do not use search for synthesized multi-source investigations — use research instead. " +
 			"Defaults: strategy=auto, max_results=5, response_format=auto. include_domains/exclude_domains filter results and citations; explicit selections skip automatic answer enrichment and may omit answers (a single explicit provider can still fall back to the priority chain if it fails). " +
 			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds) and structuredContent.error.provider_errors.",
-		InputSchema:  buildSearchInputSchema(),
+		InputSchema:  buildSearchInputSchema(opts.Configured),
 		OutputSchema: buildSearchOutputSchema(),
 		Annotations: &sdk.ToolAnnotations{
 			Title:           "Web Search",
@@ -202,16 +213,20 @@ func NewServer(opts Options) *sdk.Server {
 		}, *resp, nil
 	})
 
+	extractDescription := "Extract clean readable content from one or more URLs using a fallback chain of hosted extractors first (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Jina), with native HTML extraction as the last resort. " +
+		"Supports prompt, extraction_depth, and schema for structured JSON extraction; schema, prompt, and json format require a schema-capable provider (currently Firecrawl). Returns markdown-style content, title, description, language, provider, optional json, truncation flag, warnings, and per-URL errors. " +
+		"Provide one or more URLs with the url or urls argument; pass formats as an array via formats (for example [\"markdown\"]). " +
+		"max_chars defaults to 8000; capped content sets results[].truncated and adds a content-truncated marker in Markdown. " +
+		"To discover URLs for a site instead, use trellis_map. " +
+		"Do not use extract_url to discover pages or answer questions across the web — use search instead; do not use extract_url for multi-source investigations — use research instead. " +
+		"Per-URL failures include code, message, hint, retryable, retry_after_seconds, and attempts; all-URL failure returns isError=true with the same structured errors."
+	if !firecrawlConfigured {
+		extractDescription += " Structured extraction (schema, prompt, and json format) is currently unavailable until a schema-capable provider (Firecrawl) is configured."
+	}
 	sdk.AddTool(server, &sdk.Tool{
-		Name: "extract_url",
-		Description: "Extract clean readable content from one or more URLs using a fallback chain of hosted extractors first (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Jina), with native HTML extraction as the last resort. " +
-			"Supports prompt, extraction_depth, and schema for structured JSON extraction; schema, prompt, and json format require a schema-capable provider (currently Firecrawl). Returns markdown-style content, title, description, language, provider, optional json, truncation flag, warnings, and per-URL errors. " +
-			"Provide one or more URLs with the url or urls argument; pass formats as an array via formats (for example [\"markdown\"]). " +
-			"max_chars defaults to 8000; capped content sets results[].truncated and adds a content-truncated marker in Markdown. " +
-			"To discover URLs for a site instead, use trellis_map. " +
-			"Do not use extract_url to discover pages or answer questions across the web — use search instead; do not use extract_url for multi-source investigations — use research instead. " +
-			"Per-URL failures include code, message, hint, retryable, retry_after_seconds, and attempts; all-URL failure returns isError=true with the same structured errors.",
-		InputSchema:  buildExtractInputSchema(),
+		Name:         "extract_url",
+		Description:  extractDescription,
+		InputSchema:  buildExtractInputSchema(opts.Configured),
 		OutputSchema: buildExtractOutputSchema(),
 		Annotations: &sdk.ToolAnnotations{
 			Title:           "URL Content Extraction",
@@ -266,14 +281,18 @@ func NewServer(opts Options) *sdk.Server {
 		return result, *resp, nil
 	})
 
+	mapDescription := "Discover URLs for a site using a map-capable provider chain (Firecrawl, Tavily). " +
+		"Returns the mapped site URL, the provider used, and discovered URLs with optional title and description. " +
+		"max_results defaults to 25; include_subdomains requires a capable provider such as Firecrawl (Tavily handles the default host scope). " +
+		"Do not use trellis_map to read page content — use extract_url instead; do not use trellis_map for web search — use search instead. " +
+		"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds, attempts, upstream_code, request_id, param, docs_url)."
+	if !firecrawlConfigured {
+		mapDescription += " include_subdomains and force_fresh are currently unavailable until Firecrawl is configured."
+	}
 	sdk.AddTool(server, &sdk.Tool{
-		Name: "trellis_map",
-		Description: "Discover URLs for a site using a map-capable provider chain (Firecrawl, Tavily). " +
-			"Returns the mapped site URL, the provider used, and discovered URLs with optional title and description. " +
-			"max_results defaults to 25; include_subdomains requires a capable provider such as Firecrawl (Tavily handles the default host scope). " +
-			"Do not use trellis_map to read page content — use extract_url instead; do not use trellis_map for web search — use search instead. " +
-			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds, attempts, upstream_code, request_id, param, docs_url).",
-		InputSchema:  buildMapInputSchema(),
+		Name:         "trellis_map",
+		Description:  mapDescription,
+		InputSchema:  buildMapInputSchema(opts.Configured),
 		OutputSchema: buildMapOutputSchema(),
 		Annotations: &sdk.ToolAnnotations{
 			Title:           "Site URL Map",
@@ -428,12 +447,9 @@ func schemaValidationMiddleware() sdk.Middleware {
 			}
 			detail := strings.TrimSpace(strings.TrimPrefix(raw, prefix))
 			detail = strings.TrimSpace(strings.TrimPrefix(detail, "validating root:"))
-			if detail == "" {
-				detail = "invalid arguments"
-			}
 			te := ToolError{
 				Code:    "invalid_request",
-				Message: "invalid arguments: " + detail,
+				Message: schemaValidationMessage(detail),
 				Hint:    "call tools/list for the input schema; check required fields, allowed values, and extra properties",
 				Param:   schemaValidationParam(detail),
 			}
@@ -452,12 +468,260 @@ func schemaValidationMiddleware() sdk.Middleware {
 	}
 }
 
+const maxSchemaValidationMessageLen = 200
+
+type schemaValidationLeaf struct {
+	path    string
+	message string
+}
+
+func schemaValidationMessage(detail string) string {
+	detail = strings.TrimSpace(detail)
+	for strings.HasPrefix(detail, "validating root:") {
+		detail = strings.TrimSpace(strings.TrimPrefix(detail, "validating root:"))
+	}
+	leaves := schemaValidationLeaves(detail)
+	if len(leaves) == 0 {
+		return "invalid arguments"
+	}
+	allMissing := true
+	missingGroups := make([][]string, 0, len(leaves))
+	for _, leaf := range leaves {
+		fields := schemaValidationMissingFields(leaf.message)
+		if len(fields) == 0 {
+			allMissing = false
+			break
+		}
+		missingGroups = append(missingGroups, fields)
+	}
+	if allMissing {
+		if len(missingGroups) == 1 {
+			fields := missingGroups[0]
+			if len(fields) == 1 {
+				return fmt.Sprintf("missing required field %q", fields[0])
+			}
+			quoted := make([]string, len(fields))
+			for i, field := range fields {
+				quoted[i] = fmt.Sprintf("%q", field)
+			}
+			return "missing required fields " + strings.Join(quoted, ", ")
+		}
+		parts := make([]string, 0, len(missingGroups))
+		seen := make(map[string]struct{}, len(missingGroups))
+		for _, group := range missingGroups {
+			for _, field := range group {
+				quoted := fmt.Sprintf("%q", field)
+				if _, ok := seen[quoted]; ok {
+					continue
+				}
+				seen[quoted] = struct{}{}
+				parts = append(parts, quoted)
+			}
+		}
+		if len(parts) > 0 {
+			return "missing required field " + strings.Join(parts, " or ")
+		}
+	}
+	chosen := leaves[0]
+	for _, leaf := range leaves {
+		if !strings.HasPrefix(leaf.message, "type:") {
+			chosen = leaf
+			break
+		}
+	}
+	field := schemaValidationField(chosen.path)
+	if field == "" {
+		field = schemaValidationParam(detail)
+	}
+	return schemaValidationLeafMessage(field, chosen.message)
+}
+
+func schemaValidationLeaves(detail string) []schemaValidationLeaf {
+	lines := strings.Split(detail, "\n")
+	leaves := make([]schemaValidationLeaf, 0, len(lines))
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		path := ""
+		for strings.HasPrefix(line, "validating ") {
+			rest := strings.TrimPrefix(line, "validating ")
+			colon := strings.Index(rest, ": ")
+			if colon < 0 {
+				break
+			}
+			path = strings.TrimSpace(rest[:colon])
+			line = strings.TrimSpace(rest[colon+2:])
+		}
+		if line == "" || strings.HasSuffix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "anyOf: did not validate") ||
+			strings.HasPrefix(line, "oneOf: did not validate") ||
+			strings.HasPrefix(line, "allOf:") {
+			continue
+		}
+		leaves = append(leaves, schemaValidationLeaf{path: path, message: line})
+	}
+	return leaves
+}
+
+func schemaValidationMissingFields(message string) []string {
+	const prefix = "required: missing properties:"
+	if !strings.HasPrefix(message, prefix) {
+		return nil
+	}
+	return quotedStrings(strings.TrimPrefix(message, prefix))
+}
+
+func quotedStrings(s string) []string {
+	var out []string
+	for {
+		start := strings.IndexByte(s, '"')
+		if start < 0 {
+			return out
+		}
+		s = s[start:]
+		end := -1
+		escaped := false
+		for i := 1; i < len(s); i++ {
+			switch {
+			case escaped:
+				escaped = false
+			case s[i] == '\\':
+				escaped = true
+			case s[i] == '"':
+				end = i
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return out
+		}
+		raw := s[:end+1]
+		if value, err := strconv.Unquote(raw); err == nil {
+			out = append(out, value)
+		} else {
+			out = append(out, raw[1:end])
+		}
+		s = s[end+1:]
+	}
+}
+
+func schemaValidationField(path string) string {
+	if i := strings.Index(path, "/properties/"); i >= 0 {
+		rest := path[i+len("/properties/"):]
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			rest = rest[:slash]
+		}
+		rest = strings.ReplaceAll(strings.ReplaceAll(rest, "~1", "/"), "~0", "~")
+		return rest
+	}
+	return ""
+}
+
+func schemaValidationLeafMessage(field, message string) string {
+	subject := field
+	if subject == "" {
+		subject = "value"
+	}
+	switch {
+	case strings.HasPrefix(message, "enum: "):
+		rest := strings.TrimPrefix(message, "enum: ")
+		const marker = " does not equal any of: "
+		if i := strings.Index(rest, marker); i >= 0 {
+			value := rest[:i]
+			allowedRaw := strings.TrimSpace(rest[i+len(marker):])
+			allowedRaw = strings.TrimSuffix(strings.TrimPrefix(allowedRaw, "["), "]")
+			allowed := strings.Fields(allowedRaw)
+			msg := fmt.Sprintf("%s has unsupported value %q", subject, value)
+			if len(allowed) > 0 {
+				msg += "; allowed: " + strings.Join(allowed, ", ")
+			}
+			return msg
+		}
+	case strings.HasPrefix(message, "minimum: "):
+		if limit := schemaValidationBoundLimit(message, " is less than "); limit != "" {
+			return fmt.Sprintf("%s must be at least %s", subject, limit)
+		}
+	case strings.HasPrefix(message, "maximum: "):
+		if limit := schemaValidationBoundLimit(message, " is greater than "); limit != "" {
+			return fmt.Sprintf("%s must be at most %s", subject, limit)
+		}
+	case strings.HasPrefix(message, "pattern: "):
+		if strings.Contains(message, datePattern) {
+			return fmt.Sprintf("%s must use YYYY-MM-DD format", subject)
+		}
+		return fmt.Sprintf("%s has an invalid format", subject)
+	case strings.HasPrefix(message, "maxItems: "):
+		if limit := schemaValidationBoundLimit(message, " is greater than "); limit != "" {
+			return fmt.Sprintf("%s must have at most %s items", subject, limit)
+		}
+	case strings.HasPrefix(message, "minItems: "):
+		if limit := schemaValidationBoundLimit(message, " is less than "); limit != "" {
+			return fmt.Sprintf("%s must have at least %s items", subject, limit)
+		}
+	case strings.HasPrefix(message, "minLength: "):
+		if limit := schemaValidationBoundLimit(message, " fewer than "); limit != "" {
+			if limit == "1" {
+				return fmt.Sprintf("%s must not be empty", subject)
+			}
+			return fmt.Sprintf("%s must be at least %s characters", subject, limit)
+		}
+	case strings.HasPrefix(message, "maxLength: "):
+		if limit := schemaValidationBoundLimit(message, " more than "); limit != "" {
+			return fmt.Sprintf("%s must be at most %s characters", subject, limit)
+		}
+	case strings.HasPrefix(message, "type: "):
+		if i := strings.Index(message, ", want "); i >= 0 {
+			want := strings.TrimSpace(message[i+len(", want "):])
+			return fmt.Sprintf("%s must be of type %s", subject, want)
+		}
+	}
+	return schemaValidationSanitize(message)
+}
+
+func schemaValidationBoundLimit(message, marker string) string {
+	i := strings.Index(message, marker)
+	if i < 0 {
+		return ""
+	}
+	raw := strings.TrimSpace(message[i+len(marker):])
+	if f, err := strconv.ParseFloat(raw, 64); err == nil {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	return raw
+}
+
+func schemaValidationSanitize(message string) string {
+	message = strings.ReplaceAll(message, "\n", " ")
+	message = strings.Join(strings.Fields(message), " ")
+	for strings.HasPrefix(message, "validating ") {
+		colon := strings.Index(message, ": ")
+		if colon < 0 {
+			break
+		}
+		message = strings.TrimSpace(message[colon+2:])
+	}
+	if message == "" {
+		return "invalid arguments"
+	}
+	runes := []rune(message)
+	if len(runes) > maxSchemaValidationMessageLen {
+		message = string(runes[:maxSchemaValidationMessageLen-3]) + "..."
+	}
+	return message
+}
+
 func schemaValidationParam(detail string) string {
 	const propsPrefix = "/properties/"
 	if i := strings.Index(detail, propsPrefix); i >= 0 {
 		rest := detail[i+len(propsPrefix):]
 		for j, r := range rest {
-			if r == '/' || r == ':' || r == ' ' {
+			if r == '/' || r == ':' || r == ' ' || r == '\n' || r == ',' || r == ']' {
 				rest = rest[:j]
 				break
 			}
@@ -467,14 +731,9 @@ func schemaValidationParam(detail string) string {
 			return rest
 		}
 	}
-	const missingPrefix = "missing properties: ["
-	if i := strings.Index(detail, missingPrefix); i >= 0 {
-		rest := detail[i+len(missingPrefix):]
-		if q := strings.Index(rest, `"`); q >= 0 {
-			rest = rest[q+1:]
-			if end := strings.Index(rest, `"`); end > 0 {
-				return rest[:end]
-			}
+	if i := strings.Index(detail, "missing properties:"); i >= 0 {
+		if fields := quotedStrings(detail[i+len("missing properties:"):]); len(fields) > 0 {
+			return fields[0]
 		}
 	}
 	return ""

@@ -94,14 +94,21 @@ up to provider limits.
 list may contain up to 20 URLs. `formats`, `only_main_content`, `max_chars`,
 `max_total_chars`, `concise`, `provider`, `providers`, `force_fresh`,
 `schema`, `prompt`, and `extraction_depth` match the REST extract request.
-`schema` is a JSON schema object. Schema, prompt, and JSON output are
-hard-gated to capable extractors such as Firecrawl: with no capable configured
-provider the call returns `no_providers`, while an explicitly selected
-provider lacking the capability returns `invalid_request`. Omitting `formats`
-uses `["markdown"]` normally, or `["json"]` when `schema`/`prompt` is set;
-explicit formats get `json` appended when structured extraction is requested.
-List inputs such as `urls`, `formats`, and `providers` accept an array or a
-single string.
+`schema` is a JSON Schema object (REST also accepts a boolean schema); scalar,
+array, or null values are rejected as invalid arguments. Schema, prompt, and
+JSON output are hard-gated to capable extractors such as Firecrawl: with no
+capable configured provider the call returns `no_providers`, while an
+explicitly selected provider lacking the capability returns
+`invalid_request`. Omitting `formats` uses `["markdown"]` normally, or
+`["json"]` when `schema`/`prompt` is set; explicit formats get `json` appended
+when structured extraction is requested. List inputs such as `urls`,
+`formats`, and `providers` accept an array or a single string.
+
+Extract and map reject literal private, loopback, link-local, unspecified, and
+multicast IPs and `localhost`/`*.localhost` targets before any provider call
+unless `TRELLIS_ALLOW_PRIVATE_IPS=true`; target validation failures carry
+`param: urls` for extract and `param: url` for map. Native extraction still
+performs DNS and dial-time private-address and domain-allowlist checks.
 
 Markdown output renders `## Extracted:` blocks with title, description,
 language, content, structured JSON, warnings, and truncation markers, plus an
@@ -114,8 +121,9 @@ errors section for per-URL failures. The structured payload is
 
 `trellis_map` discovers URLs through Firecrawl and Tavily. Inputs are `url`
 (required), `query`, `provider`, `providers`, `max_results`,
-`include_subdomains`, and `force_fresh`. Results are normalized, deduplicated,
-filtered to the target host (with subdomains only when
+`include_subdomains`, and `force_fresh`. Targets go through the same
+private/localhost preflight as `extract_url`. Results are normalized,
+deduplicated, filtered to the target host (with subdomains only when
 `include_subdomains=true`), and capped to `max_results` (default 25, max 100).
 Markdown output lists discovered URLs with titles and descriptions; structured
 output is `{"url","provider","results":[{"url","title","description"}]}`.
@@ -180,22 +188,31 @@ explicit enums:
 | `time_range` | `day`, `week`, `month`, `year` |
 | `search_depth` | `basic`, `advanced`, `fast`, `ultra-fast`, `auto`, `lite`, `deep`, `deep-lite`, `deep-reasoning`, `instant` |
 | `response_format` | `auto`, `concise`, `full` |
-| Search `provider` | `auto`, `epochal`, `exa`, `firecrawl`, `parallel`, `tavily`, `you`, `arxiv` |
-| Search `providers` items | `epochal`, `exa`, `firecrawl`, `parallel`, `tavily`, `you`, `arxiv` |
-| Extract `provider` | `auto`, `firecrawl`, `parallel`, `you`, `exa`, `epochal`, `tavily`, `jina`, `native` |
+| Search `provider` | `auto` plus search providers configured in this deployment |
+| Search `providers` items | Search providers configured in this deployment |
+| Extract `provider` | `auto`, configured extractors, and `native` |
 | `extraction_depth` | `auto`, `basic`, `advanced`, `deep` |
-| Extract `providers` items | `firecrawl`, `parallel`, `you`, `exa`, `epochal`, `tavily`, `jina`, `native` |
-| Map `provider` | `auto`, `firecrawl`, `tavily` |
-| Map `providers` items | `firecrawl`, `tavily` |
+| Extract `providers` items | Configured extractors and `native` |
+| Map `provider` | `auto` plus map providers configured in this deployment |
+| Map `providers` items | Map providers configured in this deployment |
 
-Provider enums come from the provider registry, so they stay aligned with the
-running build. Search intentionally excludes extract-only providers (`jina`,
-`native`); extract includes keyless `jina` and built-in `native`. Research
-uses the same mode and intent enums as search, but its strategy enum omits
-`max`; invalid modes and strategies are rejected by the research service
-before any provider call. Research exposes no `synthesize` input. Search
-inputs use `providers` and `include_answer` and have no social or X handle
-fields.
+Provider enums come from the provider registry and are filtered to providers
+configured in the current deployment (keyed providers with keys, plus enabled
+keyless ones), so tool schemas advertise only callable names; `auto` remains
+where routing applies and `native` remains for extraction. The registry's
+canonical sets are search (`epochal`, `exa`, `firecrawl`, `parallel`, `tavily`,
+`you`, `arxiv`), extract (`firecrawl`, `parallel`, `you`, `exa`, `epochal`,
+`tavily`, `jina`, `native`), and map (`firecrawl`, `tavily`). Search
+intentionally excludes extract-only providers (`jina`, `native`). Published
+tool descriptions and server instructions also reflect deployment capabilities:
+when Firecrawl is not configured, the `extract_url` and `trellis_map`
+descriptions state that structured extraction (`schema`, `prompt`, `json`) and
+map `include_subdomains`/`force_fresh` are unavailable, and server
+instructions omit advertising structured extraction. Research uses the same
+mode and intent enums as search, but its strategy enum omits `max`; invalid
+modes and strategies are rejected by the research service before any provider
+call. Research exposes no `synthesize` input. Search inputs use `providers`
+and `include_answer` and have no social or X handle fields.
 
 Numeric bounds are enforced by the MCP schemas: search `max_results` 1-20,
 extract `max_chars` 1-200000, `max_total_chars` 1-1000000, `urls` up to 20
@@ -258,7 +275,11 @@ Expected failures return `isError: true` with:
   `Error [code]: message [providers: ...] Retry after Ns. Not retryable.
   Upstream code: ... Param: ... Request ID: ... Docs: ... Hint: ...`.
   Segments appear only when present, provider failures are summarized up to
-  three entries, and delimiter-like sequences are escaped.
+  three entries, and delimiter-like sequences are escaped. `invalid_request`
+  includes `Not retryable.`, consistent with other deterministic codes.
+- JSON Schema argument validation failures use concise single-line messages
+  (no raw schema dumps) while preserving `param`, `hint`, and the typed
+  structured error.
 - `structuredContent.error` with typed fields: `code`, `message`, optional
   `hint`, always `retryable`, and optional `retry_after_seconds`,
   `provider_errors`, `attempts`, `upstream_code`, `request_id`, `param`, and
@@ -268,7 +289,7 @@ Typical tool-error codes are:
 
 | Code | Cause |
 | --- | --- |
-| `invalid_request` | Missing/invalid fields, unknown provider, selected provider lacks a requested capability, invalid URL batch, or invalid research mode/strategy |
+| `invalid_request` | Missing/invalid fields, schema shape or scalar/array/null schema, unknown provider, selected provider lacks a requested capability, invalid or private/localhost URL target, or invalid research mode/strategy |
 | `no_providers` | No configured provider can serve the request, or an extract/map provider is not configured |
 | `provider_error` | Every consulted provider or extractor failed; includes `provider_errors[]` or `attempts[]` |
 | `timeout`, `canceled` | Deadline exceeded or request canceled |
@@ -278,18 +299,19 @@ Typical tool-error codes are:
 | `unavailable` | A tool dependency is not configured, such as the map service |
 | `internal_error` | Recovered panic; sanitized message with retry hint |
 
-Deterministic configuration and capability gaps (`no_providers`,
+Deterministic validation, cursor, configuration, and capability errors
+(`invalid_request`, `invalid_cursor`, `cursor_expired`, `no_providers`,
 `synthesis_unavailable`, `unavailable`, and unconfigured-provider capability
 errors) set `retryable: false` so agents do not retry calls that cannot
-succeed without a configuration change. Transient provider, timeout, and
-canceled errors remain retryable.
+succeed without changing the request or deployment. Transient provider,
+timeout, and canceled errors remain retryable.
 
 Authentication and quota failures for `POST /mcp` happen at the HTTP layer
 before tool dispatch: `401 unauthorized` and `429 rate_limited` or
 `quota_exceeded` with `Retry-After`. Stdio MCP does not enforce token auth.
 Schema/argument validation failures are rejected by the tool schema layer and
-returned as typed `invalid_request` tool errors, matching semantic validation
-failures from handlers.
+returned as concise single-line typed `invalid_request` tool errors preserving
+`param` and `hint`, matching semantic validation failures from handlers.
 
 JSON-RPC envelope errors are returned as JSON-RPC error objects: malformed
 JSON is `-32700` parse error, missing/invalid `jsonrpc` or method, missing

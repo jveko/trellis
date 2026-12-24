@@ -114,6 +114,8 @@ type errorBody struct {
 	Retryable         bool                   `json:"retryable"`
 	RetryAfterSeconds int                    `json:"retry_after_seconds"`
 	Hint              string                 `json:"hint"`
+	Param             string                 `json:"param"`
+	RequestID         string                 `json:"request_id"`
 	ProviderErrors    []search.ProviderError `json:"provider_errors"`
 }
 
@@ -846,7 +848,7 @@ func TestSearchErrorMapping(t *testing.T) {
 			wantCode:      "no_providers",
 			wantMessage:   search.ErrNoProviders.Error(),
 			wantHint:      "configure at least one provider API key, then retry or call trellis_health",
-			wantRetryable: true,
+			wantRetryable: false,
 		},
 		{
 			name:             "all_failed",
@@ -1146,12 +1148,14 @@ func TestExtractGet(t *testing.T) {
 		cases := []struct {
 			query       string
 			wantMessage string
+			wantParam   string
 		}{
-			{"max_chars=nope", "max_chars must be an integer"},
-			{"max_total_chars=nope", "max_total_chars must be an integer"},
-			{"concise=maybe", "concise must be a boolean"},
-			{"only_main_content=maybe", "only_main_content must be a boolean"},
-			{"force_fresh=maybe", "force_fresh must be a boolean"},
+			{"max_chars=nope", "max_chars must be an integer", ""},
+			{"max_total_chars=nope", "max_total_chars must be an integer", ""},
+			{"schema=not-json", "schema must be a valid JSON value", "schema"},
+			{"concise=maybe", "concise must be a boolean", ""},
+			{"only_main_content=maybe", "only_main_content must be a boolean", ""},
+			{"force_fresh=maybe", "force_fresh must be a boolean", ""},
 		}
 		for _, tc := range cases {
 			t.Run(tc.query, func(t *testing.T) {
@@ -1166,6 +1170,9 @@ func TestExtractGet(t *testing.T) {
 				eb := assertErrorResponse(t, rec, http.StatusBadRequest, "invalid_request")
 				if eb.Message != tc.wantMessage {
 					t.Errorf("message = %q, want %q", eb.Message, tc.wantMessage)
+				}
+				if eb.Param != tc.wantParam {
+					t.Errorf("param = %q, want %q", eb.Param, tc.wantParam)
 				}
 				if called {
 					t.Error("extractor must not be called for invalid query parameters")
@@ -1187,15 +1194,27 @@ func TestExtractErrorMapping(t *testing.T) {
 		messageSub    string
 		forbidSub     string
 		wantHint      string
+		wantParam     string
 		wantRetryable bool
 	}{
 		{
 			name:          "invalid_request",
-			err:           &extract.InvalidRequestError{Message: "at least one url is required"},
+			err:           &extract.InvalidRequestError{Param: "urls", Message: "at least one url is required"},
 			wantStatus:    http.StatusBadRequest,
 			wantCode:      "invalid_request",
 			wantMessage:   "at least one url is required",
 			wantHint:      "use 1-20 valid http(s) URLs and an extractor name from auto, firecrawl, parallel, you, exa, epochal, tavily, jina, native",
+			wantParam:     "urls",
+			wantRetryable: false,
+		},
+		{
+			name:          "schema_invalid_request",
+			err:           &extract.InvalidRequestError{Param: "schema", Message: "schema must be a JSON Schema object or boolean", HintText: "provide a JSON Schema object or boolean schema (true/false)"},
+			wantStatus:    http.StatusBadRequest,
+			wantCode:      "invalid_request",
+			wantMessage:   "schema must be a JSON Schema object or boolean",
+			wantHint:      "provide a JSON Schema object or boolean schema (true/false)",
+			wantParam:     "schema",
 			wantRetryable: false,
 		},
 		{
@@ -1223,7 +1242,7 @@ func TestExtractErrorMapping(t *testing.T) {
 			wantCode:      "no_providers",
 			wantMessage:   extract.ErrNoProviders.Error(),
 			wantHint:      "configure an extraction provider key or ensure native extraction is available",
-			wantRetryable: true,
+			wantRetryable: false,
 		},
 		{
 			name:          "canceled",
@@ -1279,6 +1298,9 @@ func TestExtractErrorMapping(t *testing.T) {
 			}
 			if eb.Retryable != tc.wantRetryable {
 				t.Errorf("retryable = %v, want %v", eb.Retryable, tc.wantRetryable)
+			}
+			if eb.Param != tc.wantParam {
+				t.Errorf("param = %q, want %q", eb.Param, tc.wantParam)
 			}
 			if len(eb.ProviderErrors) != 0 {
 				t.Errorf("provider_errors = %+v, want none", eb.ProviderErrors)
@@ -1893,7 +1915,7 @@ func TestResearchErrorMapping(t *testing.T) {
 			wantCode:      "synthesis_unavailable",
 			messageSub:    "research synthesis unavailable",
 			wantHint:      "research synthesis is not configured; set synthesize=false",
-			wantRetryable: true,
+			wantRetryable: false,
 		},
 		{
 			name:          "search_no_providers",
@@ -1902,7 +1924,7 @@ func TestResearchErrorMapping(t *testing.T) {
 			wantCode:      "no_providers",
 			messageSub:    "no search providers configured",
 			wantHint:      "configure at least one provider API key, then retry or call trellis_health",
-			wantRetryable: true,
+			wantRetryable: false,
 		},
 		{
 			name:          "search_unknown_provider",
@@ -2006,13 +2028,13 @@ func TestGenericErrorEnvelopeFields(t *testing.T) {
 			wantCode:   "not_found",
 		},
 		{
-			name:          "service_unavailable_is_retryable",
+			name:          "service_unavailable_is_not_retryable",
 			build:         func() *Server { return New(Options{}) },
 			method:        http.MethodGet,
 			target:        "/v1/search?q=x",
 			wantStatus:    http.StatusServiceUnavailable,
 			wantCode:      "unavailable",
-			wantRetryable: true,
+			wantRetryable: false,
 		},
 	}
 
@@ -2053,6 +2075,75 @@ func TestGenericErrorEnvelopeFields(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestErrorRetryability(t *testing.T) {
+	t.Parallel()
+
+	t.Run("deterministic_503_is_not_retryable", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			srv        *Server
+			method     string
+			target     string
+			body       string
+			wantStatus int
+			wantCode   string
+		}{
+			{
+				name:       "route_unavailable",
+				srv:        New(Options{}),
+				method:     http.MethodGet,
+				target:     "/v1/route?q=x",
+				wantStatus: http.StatusServiceUnavailable,
+				wantCode:   "unavailable",
+			},
+			{
+				name:       "map_unavailable",
+				srv:        New(Options{}),
+				method:     http.MethodPost,
+				target:     "/v1/map",
+				body:       `{"url":"https://a.example/"}`,
+				wantStatus: http.StatusServiceUnavailable,
+				wantCode:   "unavailable",
+			},
+			{
+				name: "map_no_providers",
+				srv: New(Options{Mapper: mapFunc(func(context.Context, extract.MapRequest) (*extract.MapResponse, error) {
+					return nil, extract.ErrNoProviders
+				})}),
+				method:     http.MethodPost,
+				target:     "/v1/map",
+				body:       `{"url":"https://a.example/"}`,
+				wantStatus: http.StatusServiceUnavailable,
+				wantCode:   "no_providers",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var body io.Reader
+				if tc.body != "" {
+					body = strings.NewReader(tc.body)
+				}
+				rec := serve(t, tc.srv, tc.method, tc.target, body)
+				eb := assertErrorResponse(t, rec, tc.wantStatus, tc.wantCode)
+				if eb.Retryable {
+					t.Errorf("retryable = true, want false; body: %s", rec.Body.Bytes())
+				}
+			})
+		}
+	})
+
+	t.Run("transient_timeout_is_retryable", func(t *testing.T) {
+		srv := New(Options{Searcher: searchFunc(func(context.Context, search.Request) (*search.Response, error) {
+			return nil, context.DeadlineExceeded
+		})})
+		rec := serve(t, srv, http.MethodPost, "/v1/search", strings.NewReader(`{"query":"x"}`))
+		eb := assertErrorResponse(t, rec, http.StatusGatewayTimeout, "timeout")
+		if !eb.Retryable {
+			t.Error("timeout retryable = false, want true")
+		}
+	})
 }
 
 func TestPanicAfterResponseStarted(t *testing.T) {
@@ -3632,7 +3723,6 @@ func TestAuthGating(t *testing.T) {
 			{http.MethodPost, "/v1/extract", `{"urls":["https://a.example/"]}`},
 			{http.MethodGet, "/v1/research?q=x", ""},
 			{http.MethodPost, "/v1/research", `{"query":"x"}`},
-			{http.MethodGet, "/unknown", ""},
 		}
 		for _, tc := range routes {
 			t.Run(tc.method+"_"+tc.target, func(t *testing.T) {
@@ -3670,6 +3760,44 @@ func TestAuthGating(t *testing.T) {
 		}
 		if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
 			t.Errorf("WWW-Authenticate = %q, want Bearer", got)
+		}
+	})
+
+	t.Run("unknown_paths_return_404_without_auth_challenge", func(t *testing.T) {
+		srv := New(Options{Auth: guard})
+		paths := []string{
+			"/unknown",
+			"/.DS_Store",
+			"/.anthropic/config.json",
+			"/.hg/store",
+			"/v1/unknown",
+			"/v1/search/extra",
+			"/v1/keysx",
+		}
+		for i, target := range paths {
+			t.Run(target, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, target, nil)
+				req.Header.Set("X-Request-ID", fmt.Sprintf("scanner-%d", i))
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				eb := assertErrorResponse(t, rec, http.StatusNotFound, "not_found")
+				if eb.Message != "not found" {
+					t.Errorf("message = %q, want %q", eb.Message, "not found")
+				}
+				if eb.Retryable {
+					t.Error("unknown path retryable = true, want false")
+				}
+				if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+					t.Errorf("WWW-Authenticate = %q, want empty", got)
+				}
+				wantID := fmt.Sprintf("scanner-%d", i)
+				if got := rec.Header().Get("X-Request-ID"); got != wantID {
+					t.Errorf("X-Request-ID = %q, want %q", got, wantID)
+				}
+				if eb.RequestID != wantID {
+					t.Errorf("body request_id = %q, want %q", eb.RequestID, wantID)
+				}
+			})
 		}
 	})
 }
@@ -3779,6 +3907,9 @@ func TestAuthTokenContextAndLimits(t *testing.T) {
 		if !strings.Contains(eb.Message, "rate limit exceeded") {
 			t.Errorf("message = %q, want rate limit exceeded", eb.Message)
 		}
+		if !eb.Retryable {
+			t.Error("429 response retryable = false, want true")
+		}
 		retryAfter, err := strconv.Atoi(second.Header().Get("Retry-After"))
 		if err != nil || retryAfter <= 0 {
 			t.Errorf("Retry-After = %q, want positive integer seconds", second.Header().Get("Retry-After"))
@@ -3807,6 +3938,9 @@ func TestAuthTokenContextAndLimits(t *testing.T) {
 		eb := assertErrorResponse(t, second, http.StatusTooManyRequests, "quota_exceeded")
 		if !strings.Contains(eb.Message, "daily request quota exceeded") {
 			t.Errorf("message = %q, want daily quota exceeded", eb.Message)
+		}
+		if !eb.Retryable {
+			t.Error("quota 429 response retryable = false, want true")
 		}
 		retryAfter, err := strconv.Atoi(second.Header().Get("Retry-After"))
 		if err != nil || retryAfter <= 0 {
@@ -4392,6 +4526,41 @@ func TestTelemetryEvents(t *testing.T) {
 			log500.Path != "/mcp" || log500.Status != http.StatusInternalServerError ||
 			log500.ErrorCode != "" || log500.Error != "" || log500.LatencyMS <= 0 {
 			t.Errorf("500 log record = %+v", log500)
+		}
+	})
+
+	t.Run("unknown_paths_skip_telemetry_and_admin", func(t *testing.T) {
+		st, path, logger := openTelemetryEnv(t)
+		guard := tokenauth.NewGuard(st, true, 0, 0)
+		logLogger, logBuf := captureLogs()
+		stub := &stubAdmin{}
+		srv := New(Options{
+			Auth:      guard,
+			Admin:     stub,
+			Logger:    logLogger,
+			Telemetry: logger,
+		})
+		for i, target := range []string{"/unknown", "/.DS_Store", "/.anthropic/config.json", "/.hg/store", "/v1/unknown"} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			req.Header.Set("X-Request-ID", fmt.Sprintf("noise-%d", i))
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			assertErrorResponse(t, rec, http.StatusNotFound, "not_found")
+			if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+				t.Errorf("%s WWW-Authenticate = %q, want empty", target, got)
+			}
+		}
+		if err := logger.Close(); err != nil {
+			t.Fatalf("telemetry.Close: %v", err)
+		}
+		if rows := readRequestLogRows(t, path); len(rows) != 0 {
+			t.Fatalf("request_log rows = %d, want 0 for unknown paths: %+v", len(rows), rows)
+		}
+		if records := readLogRecords(t, logBuf); len(records) != 0 {
+			t.Fatalf("log records = %+v, want none for unknown paths", records)
+		}
+		if stub.listKeysCalls != 0 || len(stub.listTokensActors) != 0 {
+			t.Errorf("admin called for unknown paths: %+v", stub)
 		}
 	})
 

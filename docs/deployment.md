@@ -155,6 +155,12 @@ Notes:
 - Publish only to a local/private interface when a host reverse proxy terminates TLS, for
   example `-p 127.0.0.1:8080:8080`. The container speaks plain HTTP; TLS termination and public
   ingress are the host's responsibility, not another container in this deployment.
+- **Reverse proxy / CDN 5xx pass-through:** Trellis returns provider failures as JSON `502
+  provider_error` envelopes with `X-Request-ID`; it does not emit HTML error pages. Cloudflare
+  has been observed replacing origin `502` JSON responses with its own HTML 502 page, hiding the
+  JSON envelope and request ID. If Cloudflare (or another edge) fronts Trellis, configure it to
+  pass through origin 5xx responses unchanged, or test provider-error JSON through the edge
+  before relying on it.
 - To change environment variables, recreate the container (`docker rm -f trellis`, then
   `docker run ...`). `docker restart` does not reload `--env-file` contents.
 - Set `TRELLIS_LOG_FORMAT=json` in `.env` for structured JSON logs on stderr; view with
@@ -275,6 +281,11 @@ The server reads configuration from environment variables once at startup and do
   admin-only. They call `GET /v1/stats` and `GET /v1/errors`; both endpoints require an active
   admin token even when `TRELLIS_REQUIRE_AUTH=false`. Request shapes and filters are documented
   in [api.md](api.md).
+- **Token hygiene:** use the env-managed admin token only for console and admin API actions.
+  Mint `standard` managed tokens in the console or via `POST /v1/tokens` for agents and API
+  consumers rather than sharing the admin token. Per-token limits are optional: `0` falls back
+  to `TRELLIS_TOKEN_RPM` or `TRELLIS_TOKEN_DAILY_LIMIT`, and a server default of `0` means
+  unlimited. Managed tokens can be revoked or rotated independently without a restart.
 - **Optional offline `trellisctl`:** administrative CLI operations live in a separate
   `trellisctl` binary (`providers`, `keys`, `tokens`, `stats`, `errors`, `version`, `help`),
   built by `bash scripts/build-release.sh` or `go build -o bin/trellisctl ./cmd/trellisctl`
@@ -445,8 +456,10 @@ fresh backup before upgrading.
 
 - The container needs outbound HTTPS (TCP 443) and DNS. Verify host egress, firewall rules,
   and any corporate proxy configuration.
-- Native extraction blocks private/loopback/link-local targets unless
-  `TRELLIS_ALLOW_PRIVATE_IPS=true`; enable it only deliberately.
+- Extract and map reject literal private/loopback/link-local/unspecified/multicast IPs and
+  `localhost`/`*.localhost` targets before provider calls unless
+  `TRELLIS_ALLOW_PRIVATE_IPS=true`; native extraction still performs DNS/dial private-address
+  and domain-allowlist checks. Enable the setting only deliberately.
 - Use `TRELLIS_<NAME>_BASE_URL` to point at an internal gateway. Distroless includes the
   standard CA bundle (`SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`); if an internal CA is
   required, mount a read-only CA file and set `SSL_CERT_FILE` to that path.

@@ -504,6 +504,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	extractAgg.SetLogger(logger)
 	extractAgg.SetRetryBudget(cfg.RateLimitRetryBudget)
 	extractAgg.SetConfigured(configured)
+	extractAgg.SetAllowPrivateIPs(cfg.AllowPrivateIPs)
 	// Map discovery is independent of the extract priority allowlist: every
 	// configured map-capable extractor remains available to /v1/map and
 	// trellis_map.
@@ -522,6 +523,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	mapAgg.SetLogger(logger)
 	mapAgg.SetRetryBudget(cfg.RateLimitRetryBudget)
 	mapAgg.SetConfigured(configured)
+	mapAgg.SetAllowPrivateIPs(cfg.AllowPrivateIPs)
 	effectivePriority := cfg.ProviderPriority
 	if len(effectivePriority) == 0 {
 		effectivePriority = provider.SearchPriority()
@@ -565,6 +567,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 		Telemetry:  tel,
 		Costs:      cfg.ProviderCosts,
 		Logger:     logger,
+		Configured: configured,
 	})
 	mcpHandler := http.NewCrossOriginProtection().Handler(trellismcp.WrapHTTPHandler(sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return mcpServer },

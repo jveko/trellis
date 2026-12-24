@@ -112,6 +112,22 @@ func isRequestLogPath(path string) bool {
 	return path == "/v1/stats" || path == "/v1/errors"
 }
 
+// isKnownPath reports whether path is a REST, MCP, or admin route. Unknown
+// paths are rejected with 404 before auth and telemetry so scanners probing the
+// origin do not create auth challenges or request-log noise.
+func isKnownPath(path string) bool {
+	if isAdminPath(path) {
+		return true
+	}
+	switch path {
+	case "/healthz", "/live", "/v1/me", "/v1/health", "/v1/providers",
+		"/v1/route", "/v1/search", "/v1/extract", "/v1/research", "/v1/map", "/mcp":
+		return true
+	default:
+		return false
+	}
+}
+
 // isAdminMutation reports whether method mutates admin resources and therefore
 // goes through cross-origin protection. Reads dispatch directly so the wrapper
 // only covers mutations.
@@ -142,6 +158,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		requestID = reqid.New()
 	}
 	w.Header().Set("X-Request-ID", requestID)
+	ctx := reqid.With(r.Context(), requestID)
+
+	if !isKnownPath(path) {
+		writeError(ctx, w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
 
 	ev := &telemetry.Event{
 		Timestamp: start.UTC(),
@@ -149,7 +171,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Method:    r.Method,
 		Path:      path,
 	}
-	ctx := reqid.With(r.Context(), requestID)
 	ctx = withTelemetryEvent(ctx, ev)
 	r = r.WithContext(ctx)
 
@@ -191,7 +212,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Code:              res.Code,
 				Message:           res.Message,
 				Status:            res.Status,
-				Retryable:         res.Status == http.StatusTooManyRequests || res.Status == http.StatusServiceUnavailable || res.Status == http.StatusGatewayTimeout,
+				Retryable:         errorRetryable(res.Status, res.Code),
 				RetryAfterSeconds: res.RetryAfter,
 			})
 			return
@@ -218,7 +239,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Code:              res.Code,
 				Message:           res.Message,
 				Status:            res.Status,
-				Retryable:         res.Status == http.StatusTooManyRequests || res.Status == http.StatusServiceUnavailable || res.Status == http.StatusGatewayTimeout,
+				Retryable:         errorRetryable(res.Status, res.Code),
 				RetryAfterSeconds: res.RetryAfter,
 			})
 			return
@@ -515,7 +536,7 @@ func (s *Server) handleExtractPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(req.Schema) > 0 && !req.Schema.IsValid() {
-		writeError(r.Context(), w, http.StatusBadRequest, "invalid_request", "schema must be a valid JSON value")
+		writeErrorHintParam(r.Context(), w, http.StatusBadRequest, "invalid_request", "schema must be a valid JSON value", "provide a JSON Schema object or boolean schema", "schema")
 		return
 	}
 	s.doExtract(w, r, req)
@@ -543,7 +564,7 @@ func (s *Server) handleExtractGet(w http.ResponseWriter, r *http.Request) {
 	}
 	if rawSchema := strings.TrimSpace(q.Get("schema")); rawSchema != "" {
 		if !jsontext.Value(rawSchema).IsValid() {
-			writeError(r.Context(), w, http.StatusBadRequest, "invalid_request", "schema must be a valid JSON value")
+			writeErrorHintParam(r.Context(), w, http.StatusBadRequest, "invalid_request", "schema must be a valid JSON value", "provide a JSON Schema object or boolean schema", "schema")
 			return
 		}
 		req.Schema = stdjson.RawMessage(rawSchema)
@@ -593,7 +614,9 @@ func (s *Server) doExtract(w http.ResponseWriter, r *http.Request, req extract.R
 			unknown *extract.UnknownProviderError
 		)
 		switch {
-		case errors.As(err, &invalid), errors.As(err, &unknown):
+		case errors.As(err, &invalid):
+			writeErrorHintParam(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), errorHint(err, "use 1-20 valid http(s) URLs and an extractor name from auto, "+strings.Join(provider.ExtractPriority(), ", ")+", native"), invalid.Param)
+		case errors.As(err, &unknown):
 			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), errorHint(err, "use 1-20 valid http(s) URLs and an extractor name from auto, "+strings.Join(provider.ExtractPriority(), ", ")+", native"))
 		case errors.Is(err, extract.ErrNoProviders):
 			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), errorHint(err, "configure an extraction provider key or ensure native extraction is available"))
@@ -873,7 +896,9 @@ func (s *Server) doMap(w http.ResponseWriter, r *http.Request, req extract.MapRe
 			mapErr  *extract.MapError
 		)
 		switch {
-		case errors.As(err, &invalid), errors.As(err, &unknown):
+		case errors.As(err, &invalid):
+			writeErrorHintParam(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), errorHint(err, "provide a valid http(s) URL and a configured map provider such as firecrawl or tavily; call trellis_health to see providers"), invalid.Param)
+		case errors.As(err, &unknown):
 			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), errorHint(err, "provide a valid http(s) URL and a configured map provider such as firecrawl or tavily; call trellis_health to see providers"))
 		case errors.Is(err, extract.ErrNoProviders):
 			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), errorHint(err, "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health"))
@@ -1134,24 +1159,62 @@ func writeJSON(w http.ResponseWriter, status int, body []byte) {
 	_, _ = w.Write(body)
 }
 
+// isDeterministicErrorCode reports codes whose failure is deterministic: the
+// same request will fail again. Mirrors the MCP tool classification so REST and
+// MCP agree on retryability.
+func isDeterministicErrorCode(code string) bool {
+	switch code {
+	case "invalid_request", "invalid_json", "invalid_cursor", "cursor_expired",
+		"no_providers", "synthesis_unavailable", "unavailable",
+		"not_found", "method_not_allowed", "payload_too_large",
+		"unsupported_media_type", "internal_error",
+		"unauthorized", "admin_required",
+		"invalid_provider", "invalid_key", "invalid_label", "invalid_name",
+		"invalid_role", "invalid_limit", "duplicate_key", "key_not_found",
+		"env_managed_key", "env_managed_token", "token_not_found",
+		"last_admin_token", "cannot_modify_current_token":
+		return true
+	default:
+		return false
+	}
+}
+
+// errorRetryable reports whether an error envelope derived from status and code
+// is retryable. Deterministic failures are never retryable, even when they use
+// a transient-looking status such as 503.
+func errorRetryable(status int, code string) bool {
+	if isDeterministicErrorCode(code) {
+		return false
+	}
+	switch status {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
 func writeError(ctx context.Context, w http.ResponseWriter, status int, code, message string) {
-	retryable := status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
 	writeAPIError(ctx, w, status, apiErrorEnvelope{
 		Code:      code,
 		Message:   message,
 		Status:    status,
-		Retryable: retryable,
+		Retryable: errorRetryable(status, code),
 	})
 }
 
 func writeErrorHint(ctx context.Context, w http.ResponseWriter, status int, code, message, hint string) {
-	retryable := status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+	writeErrorHintParam(ctx, w, status, code, message, hint, "")
+}
+
+func writeErrorHintParam(ctx context.Context, w http.ResponseWriter, status int, code, message, hint, param string) {
 	writeAPIError(ctx, w, status, apiErrorEnvelope{
 		Code:      code,
 		Message:   message,
 		Hint:      hint,
+		Param:     param,
 		Status:    status,
-		Retryable: retryable,
+		Retryable: errorRetryable(status, code),
 	})
 }
 
