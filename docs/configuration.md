@@ -98,15 +98,15 @@ Caches are process-local. Restarting the server clears them.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `TRELLIS_RESEARCH_PAGE_SIZE` | `5` | Default research page size, 1-10 |
-| `TRELLIS_CURSOR_SECRET` | random per process | Secret used to sign research pagination cursors |
+| `TRELLIS_CURSOR_SECRET` | random per process | Secret used to authenticate short research cursor tokens |
 | `TRELLIS_STATE_FLUSH_INTERVAL` | `10s` | Interval for persisting provider health and breaker state |
 | `TRELLIS_REQUEST_LOG_RETENTION` | `720h` | Age limit for request log rows |
 | `TRELLIS_REQUEST_LOG_MAX_ROWS` | `100000` | Maximum request log rows; minimum 1 |
 
-`TRELLIS_CURSOR_SECRET` only stabilizes cursor signatures, for example across restarts or replicas.
-Research page snapshots remain process-local with a 120-second lifetime, so a cursor cannot be
-continued on another process or after the snapshot has expired. When unset, a random secret is
-generated at startup and cursors from a previous process are invalid.
+`TRELLIS_CURSOR_SECRET` authenticates short opaque cursor tokens. Cursor state and research
+page snapshots remain process-local with a 120-second lifetime, so a cursor cannot be continued
+on another process or after restart/expiry even with a stable secret. When unset, a random secret
+is generated at startup.
 
 ### Provider credentials and routing knobs
 

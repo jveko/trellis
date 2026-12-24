@@ -638,7 +638,7 @@ func TestExtractURLTool(t *testing.T) {
 		}, []string{"*[content truncated]*", "**Errors:**"})
 	})
 
-	t.Run("urls_only_omits_empty_single_url_and_nil_only_main_content", func(t *testing.T) {
+	t.Run("urls_only_omits_empty_single_url_and_applies_schema_defaults", func(t *testing.T) {
 		extractor := &stubExtractor{response: &extract.Response{Results: []provider.ExtractResult{}}}
 		session := connectInMemory(t, &stubSearcher{}, extractor, &stubResearcher{}, nil)
 		ctx := testContext(t)
@@ -657,12 +657,14 @@ func TestExtractURLTool(t *testing.T) {
 		if len(requests) != 1 {
 			t.Fatalf("extractor calls = %d, want 1", len(requests))
 		}
-		wantReq := extract.Request{URLs: []string{"https://only.example/"}}
+		onlyMain := true
+		wantReq := extract.Request{
+			URLs:            []string{"https://only.example/"},
+			MaxChars:        8000,
+			OnlyMainContent: &onlyMain,
+		}
 		if !reflect.DeepEqual(requests[0], wantReq) {
 			t.Errorf("extract request = %+v, want %+v", requests[0], wantReq)
-		}
-		if requests[0].OnlyMainContent != nil {
-			t.Errorf("OnlyMainContent = %v, want nil when omitted", *requests[0].OnlyMainContent)
 		}
 	})
 
@@ -1785,9 +1787,9 @@ func TestStructuredErrorPayloads(t *testing.T) {
 					Code:      "synthesis_unavailable",
 					Message:   "research synthesis unavailable: research synthesis is not configured",
 					Hint:      "research synthesis is not configured; set synthesize=false",
-					Retryable: true,
+					Retryable: false,
 				},
-				wantText: "Error [synthesis_unavailable]: research synthesis unavailable: research synthesis is not configured Retryable. Hint: research synthesis is not configured; set synthesize=false",
+				wantText: "Error [synthesis_unavailable]: research synthesis unavailable: research synthesis is not configured Hint: research synthesis is not configured; set synthesize=false",
 			},
 			{
 				name: "timeout",
@@ -1835,9 +1837,9 @@ func TestStructuredErrorPayloads(t *testing.T) {
 					Code:      "no_providers",
 					Message:   search.ErrNoProviders.Error(),
 					Hint:      "configure a provider key or call trellis_health",
-					Retryable: true,
+					Retryable: false,
 				},
-				wantText: "Error [no_providers]: " + search.ErrNoProviders.Error() + " Retryable. Hint: configure a provider key or call trellis_health",
+				wantText: "Error [no_providers]: " + search.ErrNoProviders.Error() + " Hint: configure a provider key or call trellis_health",
 			},
 			{
 				name: "extract_no_providers",
@@ -1848,9 +1850,9 @@ func TestStructuredErrorPayloads(t *testing.T) {
 					Code:      "no_providers",
 					Message:   "no extract providers configured",
 					Hint:      "configure a provider key or call trellis_health",
-					Retryable: true,
+					Retryable: false,
 				},
-				wantText: "Error [no_providers]: no extract providers configured Retryable. Hint: configure a provider key or call trellis_health",
+				wantText: "Error [no_providers]: no extract providers configured Hint: configure a provider key or call trellis_health",
 			},
 			{
 				name: "search_canceled",
@@ -1887,9 +1889,9 @@ func TestStructuredErrorPayloads(t *testing.T) {
 					Code:      "unavailable",
 					Message:   "map is not configured",
 					Hint:      "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
-					Retryable: true,
+					Retryable: false,
 				},
-				wantText: "Error [unavailable]: map is not configured Retryable. Hint: configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
+				wantText: "Error [unavailable]: map is not configured Hint: configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
 			},
 		}
 		for _, tc := range cases {
@@ -2304,7 +2306,7 @@ func TestActionableErrors(t *testing.T) {
 			args:          map[string]any{"query": "x"},
 			searchErr:     search.ErrNoProviders,
 			wantCode:      "no_providers",
-			wantRetryable: true,
+			wantRetryable: false,
 			wantSubs: []string{
 				"Error [no_providers]: no search providers configured",
 				"Hint: configure a provider key or call trellis_health",
@@ -2449,7 +2451,7 @@ func TestActionableErrors(t *testing.T) {
 			args:          map[string]any{"query": "x"},
 			researchErr:   fmt.Errorf("%w: research synthesis is not configured", research.ErrSynthesisUnavailable),
 			wantCode:      "synthesis_unavailable",
-			wantRetryable: true,
+			wantRetryable: false,
 			wantSubs: []string{
 				"Error [synthesis_unavailable]: research synthesis unavailable: research synthesis is not configured",
 				"Hint: research synthesis is not configured; set synthesize=false",
@@ -3129,8 +3131,8 @@ func TestMapTool(t *testing.T) {
 			t.Fatal("IsError = false, want unavailable error")
 		}
 		payload := decodeStructured[toolErrorPayload](t, res)
-		if payload.Error.Code != "unavailable" || !payload.Error.Retryable {
-			t.Errorf("error = %+v, want unavailable with retryable=true", payload.Error)
+		if payload.Error.Code != "unavailable" || payload.Error.Retryable {
+			t.Errorf("error = %+v, want unavailable with retryable=false", payload.Error)
 		}
 	})
 }
@@ -4121,6 +4123,74 @@ func TestResearchMarkdownMarksDisplayTruncation(t *testing.T) {
 	}
 }
 
+func TestInputSchemaAgentMetadata(t *testing.T) {
+	t.Parallel()
+	session := connectInMemory(t, &stubSearcher{}, &stubExtractor{}, &stubResearcher{}, nil)
+	res, err := session.ListTools(testContext(t), &sdk.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	schemas := make(map[string]map[string]map[string]any, len(res.Tools))
+	for _, tool := range res.Tools {
+		raw, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatalf("marshal %s input schema: %v", tool.Name, err)
+		}
+		var doc struct {
+			Properties map[string]map[string]any `json:"properties"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal %s input schema: %v", tool.Name, err)
+		}
+		schemas[tool.Name] = doc.Properties
+	}
+	prop := func(tool, field string) map[string]any {
+		t.Helper()
+		p, ok := schemas[tool][field]
+		if !ok {
+			t.Fatalf("%s schema missing property %q", tool, field)
+		}
+		return p
+	}
+	if got := prop("search", "strategy")["default"]; got != "auto" {
+		t.Errorf("search.strategy default = %v, want auto", got)
+	}
+	if got := prop("search", "max_results")["default"]; got != float64(5) {
+		t.Errorf("search.max_results default = %v, want 5", got)
+	}
+	if got := prop("search", "include_domains")["type"]; got != "array" {
+		t.Errorf("search.include_domains type = %v, want array", got)
+	}
+	extractFormats := prop("extract_url", "formats")
+	if got := extractFormats["type"]; got != "array" {
+		t.Errorf("extract_url.formats type = %v, want array", got)
+	}
+	if desc, _ := extractFormats["description"].(string); !strings.Contains(desc, "default") {
+		t.Errorf("extract_url.formats description = %q, want default guidance", desc)
+	}
+	if got := prop("extract_url", "max_chars")["default"]; got != float64(8000) {
+		t.Errorf("extract_url.max_chars default = %v, want 8000", got)
+	}
+	if got := prop("extract_url", "only_main_content")["default"]; got != true {
+		t.Errorf("extract_url.only_main_content default = %v, want true", got)
+	}
+	if got := prop("trellis_map", "max_results")["default"]; got != float64(25) {
+		t.Errorf("trellis_map.max_results default = %v, want 25", got)
+	}
+	if got := prop("research", "web_max_results")["default"]; got != float64(5) {
+		t.Errorf("research.web_max_results default = %v, want 5", got)
+	}
+	if got := prop("research", "scrape_top_n")["default"]; got != float64(1) {
+		t.Errorf("research.scrape_top_n default = %v, want 1", got)
+	}
+	if got := prop("research", "include_domains")["type"]; got != "array" {
+		t.Errorf("research.include_domains type = %v, want array", got)
+	}
+	if desc, _ := prop("research", "cursor")["description"].(string); !strings.Contains(desc, "verbatim") {
+		t.Errorf("research.cursor description = %q, want verbatim guidance", desc)
+	}
+}
+
 func TestClassifyToolErrorCapabilityCodes(t *testing.T) {
 	t.Parallel()
 	unavailable := classifyToolError(&extract.CapabilityError{
@@ -4128,8 +4198,8 @@ func TestClassifyToolErrorCapabilityCodes(t *testing.T) {
 		HintText:    "configure firecrawl",
 		Unavailable: true,
 	})
-	if unavailable.Code != "no_providers" || unavailable.Hint != "configure firecrawl" || !unavailable.Retryable {
-		t.Fatalf("unavailable capability error = %+v, want no_providers with hint", unavailable)
+	if unavailable.Code != "no_providers" || unavailable.Hint != "configure firecrawl" || unavailable.Retryable {
+		t.Fatalf("unavailable capability error = %+v, want no_providers with hint and retryable=false", unavailable)
 	}
 	explicit := classifyToolError(&extract.CapabilityError{
 		Message:     `extract provider "native" does not support schema`,

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 
@@ -75,6 +76,31 @@ func setPattern(schema *jsonschema.Schema, field, pattern string) {
 	prop.Pattern = pattern
 }
 
+func setDefault(schema *jsonschema.Schema, field, rawJSON string) {
+	prop, ok := schema.Properties[field]
+	if !ok {
+		panic(fmt.Sprintf("mcp: input schema missing property %q", field))
+	}
+	prop.Default = json.RawMessage(rawJSON)
+}
+
+func setExamples(schema *jsonschema.Schema, field string, examples ...any) {
+	prop, ok := schema.Properties[field]
+	if !ok {
+		panic(fmt.Sprintf("mcp: input schema missing property %q", field))
+	}
+	prop.Examples = examples
+}
+
+func setArrayType(schema *jsonschema.Schema, field string) {
+	prop, ok := schema.Properties[field]
+	if !ok {
+		panic(fmt.Sprintf("mcp: input schema missing property %q", field))
+	}
+	prop.Type = "array"
+	prop.Types = nil
+}
+
 func setItemEnum(schema *jsonschema.Schema, field string, values []string) {
 	prop, ok := schema.Properties[field]
 	if !ok {
@@ -123,6 +149,15 @@ func buildSearchInputSchema() *jsonschema.Schema {
 	setBoundsRange(schema, "max_results", 1, search.MaxResultsLimit)
 	setPattern(schema, "from_date", datePattern)
 	setPattern(schema, "to_date", datePattern)
+	setArrayType(schema, "providers")
+	setArrayType(schema, "include_domains")
+	setArrayType(schema, "exclude_domains")
+	setDefault(schema, "strategy", `"auto"`)
+	setDefault(schema, "max_results", `5`)
+	setDefault(schema, "response_format", `"auto"`)
+	setExamples(schema, "query", "Go 1.27 release notes")
+	setExamples(schema, "include_domains", []string{"go.dev"})
+	setExamples(schema, "from_date", "2026-01-01")
 	return schema
 }
 
@@ -146,6 +181,13 @@ func buildExtractInputSchema() *jsonschema.Schema {
 	setMaxItems(schema, "urls", extract.MaxURLs)
 	setBoundsRange(schema, "max_chars", 1, extract.MaxCharsLimit)
 	setBoundsRange(schema, "max_total_chars", 1, extract.MaxTotalCharsLimit)
+	setArrayType(schema, "urls")
+	setArrayType(schema, "formats")
+	setArrayType(schema, "providers")
+	setDefault(schema, "only_main_content", `true`)
+	setDefault(schema, "max_chars", `8000`)
+	setExamples(schema, "url", "https://example.com")
+	setExamples(schema, "formats", []string{"markdown"})
 	return schema
 }
 
@@ -183,6 +225,9 @@ func buildMapInputSchema() *jsonschema.Schema {
 	setEnum(schema, "provider", mapProviderValues())
 	setItemEnum(schema, "providers", provider.MapProviders())
 	setBoundsRange(schema, "max_results", 1, 100)
+	setArrayType(schema, "providers")
+	setDefault(schema, "max_results", `25`)
+	setExamples(schema, "url", "https://go.dev")
 	return schema
 }
 
@@ -196,5 +241,11 @@ func buildResearchInputSchema() *jsonschema.Schema {
 	setBoundsRange(schema, "page_size", 1, 10)
 	setPattern(schema, "from_date", datePattern)
 	setPattern(schema, "to_date", datePattern)
+	setArrayType(schema, "include_domains")
+	setArrayType(schema, "exclude_domains")
+	setDefault(schema, "web_max_results", `5`)
+	setDefault(schema, "scrape_top_n", `1`)
+	setExamples(schema, "query", "Go 1.27 release notes")
+	setExamples(schema, "from_date", "2026-01-01")
 	return schema
 }

@@ -559,7 +559,7 @@ When scraped pages exceed `page_size`, a fresh response returns page 1 and a
     "page_size": 5,
     "has_more": true,
     "total": 8,
-    "cursor": "eyJ..."
+    "cursor": "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY"
   }
 }
 ```
@@ -569,16 +569,17 @@ Continuation responses repeat `query`, return `web_results: []`, the next
 `provider_errors`, and `pagination` with `page`, `page_size`, `has_more`,
 `total`, and the next `cursor` when more pages remain.
 
-The cursor is an HMAC-SHA256-signed payload bound to the original request
+The cursor is a short opaque 32-character token (a random ID with a truncated
+HMAC) referencing process-local pagination state bound to the original request
 basis (query, mode, intent, strategy, domain filters, date bounds,
-`web_max_results`, and `scrape_top_n`) and is valid for 120s. The full
-response is held in a process-local page cache for 120s under a per-response
-snapshot key, so re-running the same query does not overwrite an earlier
-cursor's snapshot. Cursors and snapshots are lost on restart and are not shared
-between processes. A malformed or mismatched cursor returns `400
-invalid_cursor`; an expired cursor or missing snapshot returns `410
-cursor_expired`. Set `TRELLIS_CURSOR_SECRET` to keep cursor signatures stable
-across restarts; the page snapshot must still be present in the same process.
+`web_max_results`, and `scrape_top_n`); it is valid for 120s. The full response
+and cursor state are held in process-local memory for 120s, so re-running the
+same query does not overwrite an earlier cursor's snapshot. Cursors and
+snapshots are lost on restart and are not shared between processes. A
+malformed, tampered, or mismatched cursor returns `400 invalid_cursor`; an
+expired cursor, evicted state, or missing snapshot returns `410
+cursor_expired`. `TRELLIS_CURSOR_SECRET` authenticates cursor tokens; when
+unset, a random per-process secret is generated.
 
 ## Administration
 

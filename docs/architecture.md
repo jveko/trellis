@@ -240,12 +240,14 @@ and provider-answer citations deduplicate by normalized URL.
 
 When scraped pages exceed one page, the full response goes in a process-local
 page cache (120s TTL) under a canonical request key plus a random nonce. Page
-one carries an HMAC-SHA256 signed base64url cursor (query, next page, page
-size, cache key, issue time; 120s maximum age). Continuations decode it without
-search, extraction, or synthesis; tampered cursors return `ErrInvalidCursor`
-(`400 invalid_cursor`), expired cursors or evicted snapshots return
-`ErrCursorExpired` (`410 cursor_expired`), and continuations omit the answer.
-The secret is `TRELLIS_CURSOR_SECRET` or per-process random.
+one carries a short opaque HMAC-authenticated cursor token (32 base64url
+characters referencing process-local state for query, next page, page size,
+cache key, and issue time; 120s maximum age). Continuations decode it without
+search, extraction, or synthesis; tampered or wrong-secret cursors return
+`ErrInvalidCursor` (`400 invalid_cursor`), expired cursors, evicted cursor
+state, or evicted snapshots return `ErrCursorExpired` (`410 cursor_expired`),
+and continuations omit the answer. The secret is `TRELLIS_CURSOR_SECRET` or
+per-process random; cursor state and page snapshots are process-local.
 
 Synthesis is not configured: fresh `synthesize=true` returns `503
 synthesis_unavailable`; continuation with `synthesize=true` returns `400

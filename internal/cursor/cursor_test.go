@@ -29,8 +29,15 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encode() error = %v", err)
 	}
-	if strings.Count(token, ".") != 1 {
-		t.Fatalf("token %q does not have one body.signature separator", token)
+	if len(token) != 32 || strings.Contains(token, ".") {
+		t.Fatalf("token = %q (len %d), want 32-char opaque token without separators", token, len(token))
+	}
+	if strings.Contains(token, "golang") {
+		t.Fatalf("token %q leaks query text", token)
+	}
+	rawToken, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(rawToken) != tokenBytes {
+		t.Fatalf("decoded token len = %d (err %v), want %d", len(rawToken), err, tokenBytes)
 	}
 	got, err := s.Decode(token)
 	if err != nil {
@@ -73,27 +80,14 @@ func TestDecodeRejectsTamperedAndMalformedTokens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encode() error = %v", err)
 	}
-	body, sig, ok := strings.Cut(valid, ".")
-	if !ok {
-		t.Fatalf("token %q missing separator", valid)
-	}
-
-	raw, err := base64.RawURLEncoding.DecodeString(body)
+	raw, err := base64.RawURLEncoding.DecodeString(valid)
 	if err != nil {
-		t.Fatalf("decode valid body: %v", err)
+		t.Fatalf("decode valid token: %v", err)
 	}
-	tamperedRaw := strings.Replace(string(raw), "golang", "golfng", 1)
-	if tamperedRaw == string(raw) {
-		t.Fatalf("test setup failed to alter body JSON %q", raw)
-	}
-	tamperedBody := base64.RawURLEncoding.EncodeToString([]byte(tamperedRaw)) + "." + sig
-
-	changedSigChar := byte('A')
-	if sig[0] == 'A' {
-		changedSigChar = 'B'
-	}
-	tamperedSig := body + "." + string(changedSigChar) + sig[1:]
-
+	tamperedID := append([]byte(nil), raw...)
+	tamperedID[0] ^= 1
+	tamperedMAC := append([]byte(nil), raw...)
+	tamperedMAC[len(tamperedMAC)-1] ^= 1
 	other := fixedSigner("different-secret", 0, &now)
 	otherToken, err := other.Encode(Payload{Query: "q", Page: 1, PageSize: 5, CacheKey: "k"})
 	if err != nil {
@@ -106,14 +100,12 @@ func TestDecodeRejectsTamperedAndMalformedTokens(t *testing.T) {
 	}{
 		{name: "empty", token: ""},
 		{name: "whitespace", token: "   "},
-		{name: "no separator", token: "bodyonly"},
-		{name: "empty body", token: ".sig"},
-		{name: "empty signature", token: body + "."},
-		{name: "extra dot in signature", token: valid + "."},
-		{name: "invalid body base64", token: "!!!." + sig},
-		{name: "invalid signature base64", token: body + ".!!!"},
-		{name: "tampered body", token: tamperedBody},
-		{name: "tampered signature", token: tamperedSig},
+		{name: "invalid base64", token: "not-a-valid-token!"},
+		{name: "too short", token: base64.RawURLEncoding.EncodeToString(raw[:len(raw)-1])},
+		{name: "too long", token: base64.RawURLEncoding.EncodeToString(append(append([]byte(nil), raw...), 0))},
+		{name: "extra dot", token: valid + "."},
+		{name: "tampered id", token: base64.RawURLEncoding.EncodeToString(tamperedID)},
+		{name: "tampered mac", token: base64.RawURLEncoding.EncodeToString(tamperedMAC)},
 		{name: "different secret", token: otherToken},
 	}
 	for _, tc := range tests {

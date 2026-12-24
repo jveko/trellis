@@ -2571,6 +2571,36 @@ func TestResearchPartialScrapeBudgetPagination(t *testing.T) {
 	}
 }
 
+func TestResearchCursorIsShortOpaque(t *testing.T) {
+	t.Parallel()
+	urls := makeURLs(3)
+	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
+		return webResultsResponse(urls...), nil
+	}}
+	agg := research.NewAggregator(searcher, &stubExtractor{})
+	first, err := agg.Research(context.Background(), research.Request{Query: "short cursor query", ScrapeTopN: 3, PageSize: 1})
+	if err != nil {
+		t.Fatalf("Research() error = %v", err)
+	}
+	if first.Pagination == nil || first.Pagination.Cursor == "" {
+		t.Fatalf("Pagination = %+v, want cursor", first.Pagination)
+	}
+	token := first.Pagination.Cursor
+	if len(token) != 32 || strings.ContainsAny(token, ". ") {
+		t.Fatalf("cursor = %q (len %d), want 32-char opaque token", token, len(token))
+	}
+	if strings.Contains(token, "short") || strings.Contains(token, "cursor") {
+		t.Fatalf("cursor %q leaks query text", token)
+	}
+	next, err := agg.Research(context.Background(), research.Request{Cursor: token})
+	if err != nil {
+		t.Fatalf("continuation error = %v", err)
+	}
+	if next.Pagination == nil || next.Pagination.Page != 2 || len(next.ScrapedPages) != 1 {
+		t.Fatalf("continuation = %+v, want page 2 with one scraped page", next)
+	}
+}
+
 func TestResearchFiltersCitationsByDomainAndRemapsAnswer(t *testing.T) {
 	t.Parallel()
 	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {

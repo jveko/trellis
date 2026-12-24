@@ -77,7 +77,7 @@ func classifyToolError(err error) ToolError {
 			Code:      "unavailable",
 			Message:   err.Error(),
 			Hint:      "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
-			Retryable: true,
+			Retryable: false,
 		}
 	}
 	var allFailed *search.AllFailedError
@@ -126,10 +126,8 @@ func classifyToolError(err error) ToolError {
 	switch {
 	case errors.As(err, &capabilityErr):
 		code := "invalid_request"
-		retryable := false
 		if capabilityErr.Unavailable {
 			code = "no_providers"
-			retryable = true
 		}
 		hint := capabilityErr.Hint()
 		if hint == "" {
@@ -142,7 +140,7 @@ func classifyToolError(err error) ToolError {
 			Code:      code,
 			Message:   err.Error(),
 			Hint:      hint,
-			Retryable: retryable,
+			Retryable: false,
 		}
 	case errors.Is(err, search.ErrNoProviders), errors.Is(err, extract.ErrNoProviders):
 		hint := "configure a provider key or call trellis_health"
@@ -153,7 +151,7 @@ func classifyToolError(err error) ToolError {
 			Code:      "no_providers",
 			Message:   err.Error(),
 			Hint:      hint,
-			Retryable: true,
+			Retryable: false,
 		}
 	case errors.As(err, &searchUnknown):
 		return ToolError{
@@ -214,7 +212,7 @@ func classifyToolError(err error) ToolError {
 			Code:      "synthesis_unavailable",
 			Message:   err.Error(),
 			Hint:      "research synthesis is not configured; set synthesize=false",
-			Retryable: true,
+			Retryable: false,
 		}
 	case errors.Is(err, research.ErrEmptyQuery), errors.Is(err, search.ErrEmptyQuery):
 		return ToolError{

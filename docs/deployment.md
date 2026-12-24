@@ -297,9 +297,9 @@ The server reads configuration from environment variables once at startup and do
   it at the host path backing `/data/trellis.db`; inside the image the path is
   `/data/trellis.db`). Prefer the console/admin API for live changes; keep `trellisctl` for
   offline recovery or inspection.
-- **Pagination secret:** set a stable `TRELLIS_CURSOR_SECRET` (or accept a random per-process
-  value) if research pagination cursors must verify across restarts. Page snapshots themselves
-  remain process-local memory and are lost on restart.
+- **Pagination secret:** `TRELLIS_CURSOR_SECRET` authenticates short research cursor tokens;
+  cursor state and page snapshots remain process-local memory (120s TTL) and are lost on restart,
+  so set a stable secret only if token authentication must remain consistent across processes.
 - **Ports:** `TRELLIS_ADDR` controls the listen address inside the container (default `:8080`);
   update `-p` mapping and `TRELLIS_HEALTHCHECK_URL` if you change it.
 - **No CLI helpers via the image:** the final image contains only `/usr/local/bin/trellis`

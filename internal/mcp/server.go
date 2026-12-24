@@ -75,8 +75,8 @@ type searchInput struct {
 	Provider       string   `json:"provider,omitempty" jsonschema:"Explicit provider override; omit or use auto for routing. Allowed values are the enum."`
 	Providers      []string `json:"providers,omitempty" jsonschema:"Optional explicit search provider chain (each item from the enum)."`
 	MaxResults     int      `json:"max_results,omitempty" jsonschema:"Maximum results (1-20, default 5)."`
-	IncludeDomains []string `json:"include_domains,omitempty" jsonschema:"Only include results from these domains."`
-	ExcludeDomains []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results from these domains."`
+	IncludeDomains []string `json:"include_domains,omitempty" jsonschema:"Only include results and citations from these domains (for example [\"go.dev\"])."`
+	ExcludeDomains []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results and citations from these domains."`
 	FromDate       string   `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
 	ToDate         string   `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
 	TimeRange      string   `json:"time_range,omitempty" jsonschema:"Relative range: day, week, month, year."`
@@ -92,7 +92,7 @@ type searchInput struct {
 type extractURLInput struct {
 	URL             string         `json:"url,omitempty" jsonschema:"A single http(s) URL to extract."`
 	URLs            []string       `json:"urls,omitempty" jsonschema:"Multiple http(s) URLs to extract (max 20)."`
-	Formats         []string       `json:"formats,omitempty" jsonschema:"Output formats such as markdown or text."`
+	Formats         []string       `json:"formats,omitempty" jsonschema:"Output formats such as markdown or text (default [\"markdown\"])."`
 	OnlyMainContent *bool          `json:"only_main_content,omitempty" jsonschema:"Extract only the main content (default true)."`
 	MaxChars        int            `json:"max_chars,omitempty" jsonschema:"Maximum characters per page (default 8000, max 200000)."`
 	MaxTotalChars   int            `json:"max_total_chars,omitempty" jsonschema:"Maximum total characters across all extracted pages."`
@@ -110,8 +110,8 @@ type mapInput struct {
 	Query             string   `json:"query,omitempty" jsonschema:"Optional query to filter discovered URLs."`
 	Provider          string   `json:"provider,omitempty" jsonschema:"Map provider: auto, firecrawl, or tavily."`
 	Providers         []string `json:"providers,omitempty" jsonschema:"Optional map provider chain filter (firecrawl, tavily)."`
-	MaxResults        int      `json:"max_results,omitempty" jsonschema:"Maximum URLs to return."`
-	IncludeSubdomains bool     `json:"include_subdomains,omitempty" jsonschema:"Include URLs from subdomains."`
+	MaxResults        int      `json:"max_results,omitempty" jsonschema:"Maximum URLs to return (1-100, default 25)."`
+	IncludeSubdomains bool     `json:"include_subdomains,omitempty" jsonschema:"Include URLs from subdomains (requires a capable provider such as Firecrawl)."`
 	ForceFresh        bool     `json:"force_fresh,omitempty" jsonschema:"Bypass map caches."`
 }
 
@@ -122,12 +122,12 @@ type researchInput struct {
 	Mode           string   `json:"mode,omitempty" jsonschema:"Search mode: auto, web, news, docs, research, github, pdf."`
 	Intent         string   `json:"intent,omitempty" jsonschema:"Query intent: auto, factual, status, comparison, tutorial, exploratory, news, resource."`
 	Strategy       string   `json:"strategy,omitempty" jsonschema:"Evidence strategy: auto, fast, balanced, verify, deep; auto/fast/deep clamp to balanced."`
-	IncludeDomains []string `json:"include_domains,omitempty" jsonschema:"Only include results from these domains."`
-	ExcludeDomains []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results from these domains."`
+	IncludeDomains []string `json:"include_domains,omitempty" jsonschema:"Only include results and citations from these domains (for example [\"go.dev\"])."`
+	ExcludeDomains []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results and citations from these domains."`
 	FromDate       string   `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
 	ToDate         string   `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
-	Cursor         string   `json:"cursor,omitempty" jsonschema:"Continuation cursor returned by a previous research response."`
-	PageSize       int      `json:"page_size,omitempty" jsonschema:"Scraped pages per results page."`
+	Cursor         string   `json:"cursor,omitempty" jsonschema:"Short opaque continuation cursor from pagination.cursor (valid 120s). Pass it verbatim with no edits; omit query or repeat the original query."`
+	PageSize       int      `json:"page_size,omitempty" jsonschema:"Scraped pages per results page (1-10; defaults to the server setting)."`
 }
 
 type healthInput struct{}
@@ -144,7 +144,8 @@ func NewServer(opts Options) *sdk.Server {
 		},
 		&sdk.ServerOptions{
 			Instructions: "Use search to discover sources across providers (fast=1 provider, balanced=2-provider blend, verify=3-provider corroboration, deep=blend plus top-3 scrape, max=all configured providers + corroboration + top-5 scrape). " +
-				"Use extract_url to read full page content (including JSON-schema structured extraction) and trellis_map to discover URLs for a site; use research for multi-angle web investigations with citations. Cite result URLs.",
+				"Use extract_url to read full page content (including JSON-schema structured extraction) and trellis_map to discover URLs for a site; use research for multi-angle web investigations with citations. Cite result URLs. " +
+				"Omit optional fields to use published defaults; pass research pagination.cursor verbatim.",
 		},
 	)
 
@@ -155,6 +156,7 @@ func NewServer(opts Options) *sdk.Server {
 			"Strategies: fast (1 provider + snippets), balanced (2-provider RRF blend), verify (3-provider blend with corroboration counts, answer suppressed), deep (balanced blend + scrape top-3), max (all configured providers + corroboration + top-5 scrape; maximum quality). " +
 			"For multi-angle investigations with citations, use the research tool instead. " +
 			"Do not use search to read a known URL's full content — use extract_url instead; do not use search for synthesized multi-source investigations — use research instead. " +
+			"Defaults: strategy=auto and max_results=5. include_domains/exclude_domains filter results and citations; explicit provider selections stay isolated and may omit answers. " +
 			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds) and structuredContent.error.provider_errors.",
 		InputSchema:  buildSearchInputSchema(),
 		OutputSchema: buildSearchOutputSchema(),
@@ -205,6 +207,7 @@ func NewServer(opts Options) *sdk.Server {
 		Description: "Extract clean readable content from one or more URLs using a fallback chain of hosted extractors first (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Jina), with native HTML extraction as the last resort. " +
 			"Supports prompt, extraction_depth, and schema for structured JSON extraction; returns markdown-style content, title, description, language, provider, optional json, truncation flag, warnings, and per-URL errors. " +
 			"Provide one or more URLs with the url or urls argument; pass formats as an array via formats (for example [\"markdown\"]). " +
+			"max_chars defaults to 8000; capped content sets results[].truncated and adds a content-truncated marker in Markdown. " +
 			"To discover URLs for a site instead, use trellis_map. " +
 			"Do not use extract_url to discover pages or answer questions across the web — use search instead; do not use extract_url for multi-source investigations — use research instead. " +
 			"Per-URL failures include code, message, hint, retryable, retry_after_seconds, and attempts; all-URL failure returns isError=true with the same structured errors.",
@@ -267,6 +270,7 @@ func NewServer(opts Options) *sdk.Server {
 		Name: "trellis_map",
 		Description: "Discover URLs for a site using a map-capable provider chain (Firecrawl, Tavily). " +
 			"Returns the mapped site URL, the provider used, and discovered URLs with optional title and description. " +
+			"max_results defaults to 25; include_subdomains requires a capable provider such as Firecrawl (Tavily handles the default host scope). " +
 			"Do not use trellis_map to read page content — use extract_url instead; do not use trellis_map for web search — use search instead. " +
 			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds, attempts, upstream_code, request_id, param, docs_url).",
 		InputSchema:  buildMapInputSchema(),
@@ -309,9 +313,9 @@ func NewServer(opts Options) *sdk.Server {
 		Description: "Deep multi-source investigation: web search + top-page scraping. " +
 			"Synthesis is unavailable; responses include web sources, citations, providers consulted, provider errors, and per-page metadata (provider, truncation, warnings, and typed scrape errors). " +
 			"Defaults: web_max_results=5, scrape_top_n=1. " +
-			"Strategy auto/fast/deep clamp to balanced; verify adds corroboration counts. " +
+			"Strategy auto/fast/deep clamp to balanced; verify adds corroboration counts and suppresses answers. " +
 			"Do not use research for quick single-fact lookups — use search instead; do not use research to read one known URL — use extract_url instead. " +
-			"Pass the cursor from a previous research response to fetch more scraped pages. " +
+			"Pass pagination.cursor verbatim from a previous research response to fetch more scraped pages (short opaque token, valid 120s; continuation omits the answer). " +
 			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds); scraped_pages include typed error_code/error_hint when scraping fails.",
 		InputSchema:  buildResearchInputSchema(),
 		OutputSchema: buildResearchOutputSchema(),

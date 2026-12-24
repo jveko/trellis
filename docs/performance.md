@@ -77,7 +77,8 @@ What the numbers mean:
   under the 60s outer budget; scraping is capped at 4 workers and stops when fewer than 5s
   remain. The 3.5s blend-leg deadlines cap stragglers. Pagination keeps the full response in a
   sharded TTL page cache (120s) and slices cached scraped pages on continuation; cursors are
-  HMAC-signed base64url JSON. Research synthesis is not configured; `synthesize=true` returns
+  short HMAC-authenticated opaque IDs backed by process-local state. Research synthesis is not
+  configured; `synthesize=true` returns
   `503 synthesis_unavailable` without provider calls.
 - **Extraction**: per-URL cache/singleflight; aggregate caps are applied after the batch in
   result order using rune truncation; injection scanning is a small fixed set of lowercase
@@ -135,7 +136,7 @@ profile this way. Regenerate after hot-path changes.
 | Caching | 64-shard TTL cache (RW mutex per shard) plus `singleflight` coalescing of identical requests; immutable cached responses cloned per return; `force_fresh` skips cache reads/writes (requests still pass through singleflight); research page cache 120s TTL |
 | Upstream HTTP | Shared transport: HTTP/2, 256 idle conns, 32 idle/host, 64 max/host, 90s idle timeout, 32 KiB read/write buffers; per-provider circuit breaker fails fast when open |
 | Extraction | Hosted extractors first (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Jina in allowlist order), then keyless SSRF-safe native fallback last; quality gate before accepting content, injection scan, rune-safe truncation, 8 URL workers |
-| Research | Web search with 4 scrape workers, 60s outer budget, 2s reserve, skip scrape under 5s remaining; signed cursors and cached page slicing |
+| Research | Web search with 4 scrape workers, 60s outer budget, 2s reserve, skip scrape under 5s remaining; short signed opaque cursors and cached page slicing |
 | Auth | Disabled default is a nil-store pass-through; enabled path uses an amortized in-memory token cache and a single mutex for atomic RPM/daily windows |
 | Telemetry | Lock-light buffered channel enqueue; one background worker batching inserts every 250ms; cost parsing only on provider attribution labels |
 | State | Keypool guarded by an RWMutex with per-slot atomic cooldowns/failure counters, version-gated transitions, callbacks outside the lock; small mutex sections in health tracker and breaker; SQLite writes only on key state transitions; snapshot flush every 10s |

@@ -189,7 +189,11 @@ entries, map `max_results` 1-100, and research `web_max_results` 1-20,
 `scrape_top_n` 1-10, `page_size` 1-10. Search and research date fields require
 `YYYY-MM-DD`. Out-of-range values are rejected as typed `invalid_request`
 before any provider call. REST endpoints keep their historical
-default/clamp behavior.
+default/clamp behavior. Optional fields publish schema defaults and examples
+(such as search `strategy=auto`/`max_results=5`, extract `max_chars=8000`,
+map `max_results=25`, and research `web_max_results=5`/`scrape_top_n=1`), and
+list fields use plain array schemas so agents can omit optional fields and
+rely on defaults.
 
 Each tool publishes an output schema accepting either its success payload or
 the typed tool-error payload `{"error": ToolError}`. The extract output schema
@@ -258,6 +262,12 @@ Typical tool-error codes are:
 | `unavailable` | A tool dependency is not configured, such as the map service |
 | `internal_error` | Recovered panic; sanitized message with retry hint |
 
+Deterministic configuration and capability gaps (`no_providers`,
+`synthesis_unavailable`, `unavailable`, and unconfigured-provider capability
+errors) set `retryable: false` so agents do not retry calls that cannot
+succeed without a configuration change. Transient provider, timeout, and
+canceled errors remain retryable.
+
 Authentication and quota failures for `POST /mcp` happen at the HTTP layer
 before tool dispatch: `401 unauthorized` and `429 rate_limited` or
 `quota_exceeded` with `Retry-After`. Stdio MCP does not enforce token auth.
@@ -287,12 +297,13 @@ contract, provider error codes, and HTTP equivalents.
 ## Pagination and progress
 
 For research pagination, pass the `pagination.cursor` from a previous
-response as `cursor`. `query` is optional on continuation calls, but when
-supplied it must match the cursor's query. Continuations use the page size
-encoded in the cursor and return the next `scraped_pages` slice with the
+response as `cursor` verbatim. Cursors are short opaque 32-character tokens;
+do not decode or edit them. `query` is optional on continuation calls, but
+when supplied it must match the cursor's query. Continuations use the page
+size encoded in the cursor and return the next `scraped_pages` slice with the
 original citations, evidence, and provider errors. Cursors are valid for 120s
-and their page snapshots live in a process-local cache; after expiry or a
-server restart, start a new research call without a cursor.
+and their cursor state and page snapshots live in process-local memory; after
+expiry or a server restart, start a new research call without a cursor.
 
 Progress notifications are emitted only when the transport exposes a session
 and the client supplies a progress token (stdio or session-capable
