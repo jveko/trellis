@@ -10,8 +10,15 @@ import (
 	"github.com/jveko/trellis/internal/provider"
 )
 
+// CanonicalCitationKey returns the deduplication key for a citation URL,
+// ignoring www., tracking query parameters, and URL fragments.
+func CanonicalCitationKey(raw string) string {
+	return citationDedupeKey(raw)
+}
+
 // citationDedupeKey normalizes a citation URL for deduplication, treating
-// www.example.com and example.com as the same host.
+// www.example.com and example.com as the same host and ignoring tracking
+// query parameters.
 func citationDedupeKey(raw string) string {
 	normalized, ok := provider.NormalizeURL(raw)
 	if !ok || normalized == "" {
@@ -22,19 +29,49 @@ func citationDedupeKey(raw string) string {
 		return normalized
 	}
 	host := strings.ToLower(u.Hostname())
-	if !strings.HasPrefix(host, "www.") {
-		return normalized
+	if strings.HasPrefix(host, "www.") {
+		host = strings.TrimPrefix(host, "www.")
+		switch port := u.Port(); {
+		case port != "":
+			u.Host = net.JoinHostPort(host, port)
+		case strings.Contains(host, ":"):
+			u.Host = "[" + host + "]"
+		default:
+			u.Host = host
+		}
 	}
-	host = strings.TrimPrefix(host, "www.")
-	switch port := u.Port(); {
-	case port != "":
-		u.Host = net.JoinHostPort(host, port)
-	case strings.Contains(host, ":"):
-		u.Host = "[" + host + "]"
-	default:
-		u.Host = host
+	if u.RawQuery != "" {
+		query := u.Query()
+		changed := false
+		for key := range query {
+			if trackingQueryParam(key) {
+				query.Del(key)
+				changed = true
+			}
+		}
+		if changed {
+			u.RawQuery = query.Encode()
+		}
 	}
 	return u.String()
+}
+
+func trackingQueryParam(key string) bool {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == "" {
+		return false
+	}
+	if strings.HasPrefix(key, "utm_") {
+		return true
+	}
+	switch key {
+	case "ref", "fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid",
+		"igshid", "yclid", "_hsenc", "_hsmi", "vero_id", "wickedid",
+		"oly_anon_id", "oly_enc_id", "rb_clickid", "s_cid", "mkt_tok":
+		return true
+	default:
+		return false
+	}
 }
 
 type domainRule struct {

@@ -49,7 +49,7 @@ func (b researchBasis) snapshotCacheKey() (string, error) {
 }
 
 // paginate stores the full response when scraped pages exceed one page and
-// returns the first page with a signed continuation cursor.
+// returns the first page with a short opaque continuation cursor.
 func (a *Aggregator) paginate(full *Response, basis researchBasis, pageSize int) (*Response, error) {
 	if len(full.ScrapedPages) <= pageSize {
 		return full, nil

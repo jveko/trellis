@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/jveko/trellis/internal/extract"
 	"github.com/jveko/trellis/internal/provider"
@@ -34,6 +35,24 @@ func truncateRunes(s string, max int) string {
 		count++
 	}
 	return s
+}
+
+// truncateRunesWord cuts to at most max runes on a word boundary when
+// possible and appends an ellipsis.
+func truncateRunesWord(s string, max int) string {
+	if max <= 0 || len([]rune(s)) <= max {
+		return s
+	}
+	cut := truncateRunes(s, max)
+	if cut == "" {
+		return "…"
+	}
+	if idx := strings.LastIndexFunc(cut, unicode.IsSpace); idx > len(cut)/2 {
+		if trimmed := strings.TrimRightFunc(cut[:idx], unicode.IsSpace); trimmed != "" {
+			cut = trimmed
+		}
+	}
+	return cut + "…"
 }
 
 func writeUntrustedWebContent(b *strings.Builder, body string) {
@@ -202,17 +221,40 @@ func formatMapMarkdown(resp *extract.MapResponse) string {
 	return b.String()
 }
 
+const (
+	researchMarkdownMaxChars   = 15000
+	researchMarkdownReserve    = 3500
+	researchMarkdownMinPageCap = 600
+	researchMarkdownMaxPageCap = 6000
+)
+
+func researchMarkdownPageCap(resp *research.Response) int {
+	pages := 1
+	if resp != nil && len(resp.ScrapedPages) > 0 {
+		pages = len(resp.ScrapedPages)
+	}
+	perPage := (researchMarkdownMaxChars - researchMarkdownReserve) / pages
+	if perPage < researchMarkdownMinPageCap {
+		return researchMarkdownMinPageCap
+	}
+	if perPage > researchMarkdownMaxPageCap {
+		return researchMarkdownMaxPageCap
+	}
+	return perPage
+}
+
 func formatResearchMarkdown(resp *research.Response) string {
 	var b strings.Builder
+	pageCap := researchMarkdownPageCap(resp)
 	if resp.Pagination != nil && resp.Pagination.Page > 1 {
-		formatResearchContinuation(&b, resp)
+		formatResearchContinuation(&b, resp, pageCap)
 	} else {
-		formatResearchPageOne(&b, resp)
+		formatResearchPageOne(&b, resp, pageCap)
 	}
 	if resp.Pagination != nil && resp.Pagination.HasMore {
 		fmt.Fprintf(&b, "[More scraped pages available. Call research with cursor=%q to see the next page.]\n", resp.Pagination.Cursor)
 	}
-	const maxChars = 15000
+	const maxChars = researchMarkdownMaxChars
 	out := b.String()
 	if runeLen := len([]rune(out)); runeLen > maxChars {
 		truncated := truncateRunes(out, maxChars)
@@ -226,13 +268,14 @@ func formatResearchMarkdown(resp *research.Response) string {
 	return out
 }
 
-func formatResearchPageOne(b *strings.Builder, resp *research.Response) {
+func formatResearchPageOne(b *strings.Builder, resp *research.Response, pageCap int) {
 	fmt.Fprintf(b, "## Research: %q\n", escapeUntrustedDelimiters(resp.Query))
 	b.WriteString(untrustedWebNotice)
 	b.WriteString("\n")
 	if resp.Answer != "" {
 		fmt.Fprintf(b, "**Answer:** %s\n", escapeUntrustedDelimiters(resp.Answer))
 	}
+	writeResearchCitations(b, resp.Citations)
 	fmt.Fprintf(b, "**Web sources:** %d results\n", len(resp.WebResults))
 	if len(resp.WebResults) > 0 {
 		var block strings.Builder
@@ -250,20 +293,7 @@ func formatResearchPageOne(b *strings.Builder, resp *research.Response) {
 	}
 	writeScrapedPagesSummary(b, resp)
 	for i := range resp.ScrapedPages {
-		writeScrapedPage(b, &resp.ScrapedPages[i])
-	}
-	if len(resp.Citations) > 0 {
-		fmt.Fprintf(b, "**Citations:** %d\n", len(resp.Citations))
-		var block strings.Builder
-		for i := 0; i < len(resp.Citations) && i < 20; i++ {
-			c := &resp.Citations[i]
-			title := c.Title
-			if title == "" {
-				title = c.URL
-			}
-			fmt.Fprintf(&block, "%d. [%s](%s)\n", i+1, escapeUntrustedDelimiters(title), escapeUntrustedDelimiters(c.URL))
-		}
-		writeUntrustedWebContent(b, block.String())
+		writeScrapedPage(b, &resp.ScrapedPages[i], pageCap)
 	}
 	if resp.Evidence != nil && resp.Evidence.Summary != "" {
 		fmt.Fprintf(b, "**Note:** %s\n", escapeUntrustedDelimiters(resp.Evidence.Summary))
@@ -271,12 +301,15 @@ func formatResearchPageOne(b *strings.Builder, resp *research.Response) {
 	writeResearchProviderErrors(b, resp.ProviderErrors)
 }
 
-func formatResearchContinuation(b *strings.Builder, resp *research.Response) {
+func formatResearchContinuation(b *strings.Builder, resp *research.Response, pageCap int) {
 	fmt.Fprintf(b, "## Research Results (Page %d)\n", resp.Pagination.Page)
 	b.WriteString(untrustedWebNotice)
 	b.WriteString("\n")
 	if resp.Answer != "" {
 		fmt.Fprintf(b, "**Answer:** %s\n", escapeUntrustedDelimiters(resp.Answer))
+	}
+	if len(resp.Citations) > 0 {
+		fmt.Fprintf(b, "**Citations:** %d preserved (see page 1 or structured JSON)\n", len(resp.Citations))
 	}
 	if resp.Evidence != nil && len(resp.Evidence.ProvidersConsulted) > 0 {
 		fmt.Fprintf(b, "**Providers consulted:** %s\n", escapeUntrustedDelimiters(strings.Join(resp.Evidence.ProvidersConsulted, ", ")))
@@ -291,9 +324,26 @@ func formatResearchContinuation(b *strings.Builder, resp *research.Response) {
 	}
 	writeScrapedPagesSummary(b, resp)
 	for i := range resp.ScrapedPages {
-		writeScrapedPage(b, &resp.ScrapedPages[i])
+		writeScrapedPage(b, &resp.ScrapedPages[i], pageCap)
 	}
 	writeResearchProviderErrors(b, resp.ProviderErrors)
+}
+
+func writeResearchCitations(b *strings.Builder, citations []provider.Citation) {
+	if len(citations) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "**Citations:** %d\n", len(citations))
+	var block strings.Builder
+	for i := 0; i < len(citations) && i < 20; i++ {
+		c := &citations[i]
+		title := c.Title
+		if title == "" {
+			title = c.URL
+		}
+		fmt.Fprintf(&block, "%d. [%s](%s)\n", i+1, escapeUntrustedDelimiters(title), escapeUntrustedDelimiters(c.URL))
+	}
+	writeUntrustedWebContent(b, block.String())
 }
 
 func writeScrapedPagesSummary(b *strings.Builder, resp *research.Response) {
@@ -322,7 +372,7 @@ func writeResearchProviderErrors(b *strings.Builder, errs []search.ProviderError
 	}
 }
 
-func writeScrapedPage(b *strings.Builder, page *research.ScrapedPage) {
+func writeScrapedPage(b *strings.Builder, page *research.ScrapedPage, pageCap int) {
 	title := page.Title
 	if title == "" {
 		title = page.URL
@@ -345,10 +395,10 @@ func writeScrapedPage(b *strings.Builder, page *research.ScrapedPage) {
 			fmt.Fprintf(&block, "*Hint:* %s\n", page.ErrorHint)
 		}
 	case page.Content != "":
-		if len([]rune(page.Content)) > 500 {
+		if len([]rune(page.Content)) > pageCap {
 			displayTruncated = true
 		}
-		block.WriteString(truncateRunes(page.Content, 500))
+		block.WriteString(truncateRunesWord(page.Content, pageCap))
 		if !strings.HasSuffix(block.String(), "\n") {
 			block.WriteString("\n")
 		}

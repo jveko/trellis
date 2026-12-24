@@ -890,7 +890,7 @@ func missingMapCaps(req MapRequest, caps provider.MapCaps) []string {
 }
 
 func mapCapabilityHint(missing []string) string {
-	return fmt.Sprintf("configure and use a map provider that supports %s such as \"firecrawl\" (TRELLIS_FIRECRAWL_API_KEY)", strings.Join(missing, "/"))
+	return fmt.Sprintf("configure and use a map provider that supports %s such as \"firecrawl\" (TRELLIS_FIRECRAWL_API_KEY), or omit %s", strings.Join(missing, "/"), strings.Join(missing, "/"))
 }
 
 func mapProviderEligible(name string, req MapRequest) (bool, []string) {
@@ -1136,7 +1136,7 @@ func capabilityRequirementLabel(missing []string) string {
 }
 
 func capabilityHint(missing []string) string {
-	return fmt.Sprintf("configure and use \"firecrawl\" with TRELLIS_FIRECRAWL_API_KEY for %s extraction", capabilityRequirementLabel(missing))
+	return fmt.Sprintf("configure and use \"firecrawl\" with TRELLIS_FIRECRAWL_API_KEY for %s extraction, or retry without schema/prompt/json", capabilityRequirementLabel(missing))
 }
 
 func providerSupportsRequirements(name string, reqs capabilityRequirements) (bool, []string) {

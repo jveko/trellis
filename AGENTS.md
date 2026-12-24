@@ -53,7 +53,7 @@ MCP stdio → internal/mcp.Server
 | `internal/extract/` | Extraction/map aggregators, provider chain, quality gate, prompt-injection scanner. |
 | `internal/research/` | Search+scrape orchestration, citations/evidence, cursor pagination, synthesis validation hooks. |
 | `internal/provider/` | Shared contracts, registry (`registry.go`), resilience/error core, and adapter packages (`arxiv`, `epochal`, `exa`, `firecrawl`, `jina`, `native`, `parallel`, `tavily`, `you`). |
-| `internal/health/`, `keypool/`, `store/`, `telemetry/`, `tokenauth/`, `cache/`, `cursor/`, `reqid/`, `eval/` | Supporting health/breakers, key rotation, SQLite persistence, async logging, auth/quotas, caches, signed cursors, request IDs, and evaluation. |
+| `internal/health/`, `keypool/`, `store/`, `telemetry/`, `tokenauth/`, `cache/`, `cursor/`, `reqid/`, `eval/` | Supporting health/breakers, key rotation, SQLite persistence, async logging, auth/quotas, caches, short opaque HMAC-authenticated cursors, request IDs, and evaluation. |
 | `scripts/` | `ci.sh`, `build-release.sh`, `docker-smoke.sh`, `pgo-collect.sh`. |
 | `docs/` | Authoritative architecture, errors, evaluation, performance, and deployment contracts. |
 
@@ -127,7 +127,7 @@ CI (`scripts/ci.sh`) is the authoritative gate: when `web/package.json` exists i
 - `internal/webui/webui.go`, `web/src/api.ts`, `web/src/router.tsx`, `web/src/views/`, `web/src/components/` — embedded console handler and source.
 - `internal/store/store.go`, `tokens.go`, `request_log.go`, `provider_state.go` — SQLite v6 schema/migrations, keys/tokens (role+source), logs/stats/breakdown/error queries, snapshots.
 - `internal/telemetry/telemetry.go` — async batched request logging, error truncation/sanitization, provider failure formatting, cost estimation; logger wiring in `internal/app` and `internal/httpapi/observe.go`.
-- `internal/health/`, `keypool/`, `tokenauth/`, `cache/`, `cursor/`, `reqid/` — scoring/breakers, key rotation, auth/quotas, sharded TTL cache, signed cursors, request IDs.
+- `internal/health/`, `keypool/`, `tokenauth/`, `cache/`, `cursor/`, `reqid/` — scoring/breakers, key rotation, auth/quotas, sharded TTL cache, short opaque HMAC-authenticated cursors, request IDs.
 - `internal/eval/`, `benchmarks/cases.jsonl` — metrics/ranking/reports and committed 20-case benchmark set.
 - `scripts/ci.sh`, `scripts/build-release.sh`, `scripts/pgo-collect.sh`, `scripts/docker-smoke.sh` — CI, release build, PGO, and hardened-container checks.
 - `docs/architecture.md`, `docs/errors.md`, `docs/evaluation.md`, `docs/performance.md`, `docs/deployment.md` — authoritative contracts; update them when behavior changes. `README.md` and `.env.example` document the full API/config surface.

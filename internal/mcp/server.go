@@ -68,66 +68,66 @@ type HealthResult struct {
 }
 
 type searchInput struct {
-	Query          string   `json:"query" jsonschema:"Natural-language search query."`
-	Mode           string   `json:"mode,omitempty" jsonschema:"Search mode: auto, web, news, docs, research, github, pdf."`
-	Intent         string   `json:"intent,omitempty" jsonschema:"Query intent: auto, factual, status, comparison, tutorial, exploratory, news, resource."`
-	Strategy       string   `json:"strategy,omitempty" jsonschema:"Evidence strategy: auto, fast (1 provider), balanced (2-provider blend), verify (3-provider corroboration), deep (blend + top-3 scrape), max (all configured providers + corroboration + top-5 scrape; maximum quality)."`
-	Provider       string   `json:"provider,omitempty" jsonschema:"Explicit provider override; omit or use auto for routing. Allowed values are the enum."`
-	Providers      []string `json:"providers,omitempty" jsonschema:"Optional explicit search provider chain (each item from the enum)."`
-	MaxResults     int      `json:"max_results,omitempty" jsonschema:"Maximum results (1-20, default 5)."`
-	IncludeDomains []string `json:"include_domains,omitempty" jsonschema:"Only include results and citations from these domains (for example [\"go.dev\"])."`
-	ExcludeDomains []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results and citations from these domains."`
-	FromDate       string   `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
-	ToDate         string   `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
-	TimeRange      string   `json:"time_range,omitempty" jsonschema:"Relative range: day, week, month, year."`
-	Country        string   `json:"country,omitempty" jsonschema:"Country or location hint."`
-	ExactMatch     bool     `json:"exact_match,omitempty" jsonschema:"Prefer exact phrase match."`
-	SearchDepth    string   `json:"search_depth,omitempty" jsonschema:"Search depth. Tavily: basic, advanced, fast, ultra-fast. Exa deep modes: auto, lite, deep, deep-lite, deep-reasoning, fast, instant."`
-	ForceFresh     bool     `json:"force_fresh,omitempty" jsonschema:"Bypass soft provider caches and the service cache."`
-	IncludeContent bool     `json:"include_content,omitempty" jsonschema:"Return extracted page content when supported."`
-	IncludeAnswer  *bool    `json:"include_answer,omitempty" jsonschema:"Request a synthesized answer when supported; omit for provider default."`
-	ResponseFormat string   `json:"response_format,omitempty" jsonschema:"Response format: auto, concise, full."`
+	Query          string              `json:"query" jsonschema:"Natural-language search query."`
+	Mode           string              `json:"mode,omitempty" jsonschema:"Search mode; see enum."`
+	Intent         string              `json:"intent,omitempty" jsonschema:"Query intent; see enum."`
+	Strategy       string              `json:"strategy,omitempty" jsonschema:"Evidence strategy; auto resolves from mode and intent. See enum."`
+	Provider       string              `json:"provider,omitempty" jsonschema:"Explicit provider override; omit or use auto for routing. A single explicit provider still falls back to the priority chain if it fails."`
+	Providers      provider.StringList `json:"providers,omitempty" jsonschema:"Optional search provider allowlist subset (server priority order applies; list order ignored). Omit when using provider override or auto."`
+	MaxResults     int                 `json:"max_results,omitempty" jsonschema:"Maximum results; higher values increase latency and provider cost."`
+	IncludeDomains provider.StringList `json:"include_domains,omitempty" jsonschema:"Only include results and citations from these domains (array or single string, for example [\"go.dev\"])."`
+	ExcludeDomains provider.StringList `json:"exclude_domains,omitempty" jsonschema:"Exclude results and citations from these domains (array or single string)."`
+	FromDate       string              `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
+	ToDate         string              `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
+	TimeRange      string              `json:"time_range,omitempty" jsonschema:"Relative range; see enum."`
+	Country        string              `json:"country,omitempty" jsonschema:"Country or location hint (ISO code or common name)."`
+	ExactMatch     bool                `json:"exact_match,omitempty" jsonschema:"Prefer exact phrase match."`
+	SearchDepth    string              `json:"search_depth,omitempty" jsonschema:"Provider search depth; see enum."`
+	ForceFresh     bool                `json:"force_fresh,omitempty" jsonschema:"Bypass soft provider caches and the service cache."`
+	IncludeContent bool                `json:"include_content,omitempty" jsonschema:"Return extracted page content when supported."`
+	IncludeAnswer  *bool               `json:"include_answer,omitempty" jsonschema:"Request a synthesized answer when supported. Omit for the service default (enabled unless response_format=concise); concise always suppresses it."`
+	ResponseFormat string              `json:"response_format,omitempty" jsonschema:"Response format; concise returns a shorter response and suppresses the answer."`
 }
 
 type extractURLInput struct {
-	URL             string         `json:"url,omitempty" jsonschema:"A single http(s) URL to extract."`
-	URLs            []string       `json:"urls,omitempty" jsonschema:"Multiple http(s) URLs to extract (max 20)."`
-	Formats         []string       `json:"formats,omitempty" jsonschema:"Output formats such as markdown or text (default [\"markdown\"])."`
-	OnlyMainContent *bool          `json:"only_main_content,omitempty" jsonschema:"Extract only the main content (default true)."`
-	MaxChars        int            `json:"max_chars,omitempty" jsonschema:"Maximum characters per page (default 8000, max 200000)."`
-	MaxTotalChars   int            `json:"max_total_chars,omitempty" jsonschema:"Maximum total characters across all extracted pages."`
-	Concise         bool           `json:"concise,omitempty" jsonschema:"Return concise extracted content."`
-	Provider        string         `json:"provider,omitempty" jsonschema:"Extractor override; omit or use auto for the fallback chain. Allowed values are the enum."`
-	Providers       []string       `json:"providers,omitempty" jsonschema:"Optional extractor chain filter."`
-	ForceFresh      bool           `json:"force_fresh,omitempty" jsonschema:"Bypass extractor caches."`
-	Schema          map[string]any `json:"schema,omitempty" jsonschema:"Optional JSON Schema object for structured extraction; returns json when supported."`
-	Prompt          string         `json:"prompt,omitempty" jsonschema:"Optional extraction prompt/instructions for structured or guided extraction."`
-	ExtractionDepth string         `json:"extraction_depth,omitempty" jsonschema:"Extraction depth hint: auto, basic, advanced, or deep."`
+	URL             string              `json:"url,omitempty" jsonschema:"A single http(s) URL to extract."`
+	URLs            provider.StringList `json:"urls,omitempty" jsonschema:"Multiple http(s) URLs to extract (max 20; array or single string)."`
+	Formats         provider.StringList `json:"formats,omitempty" jsonschema:"Output formats such as markdown, text, or json. Omitted formats default to [\"markdown\"], or [\"json\"] when schema or prompt is set; json format requires a schema-capable provider (currently Firecrawl)."`
+	OnlyMainContent *bool               `json:"only_main_content,omitempty" jsonschema:"Extract only the main content (default true)."`
+	MaxChars        int                 `json:"max_chars,omitempty" jsonschema:"Maximum characters per page (default 8000, max 200000)."`
+	MaxTotalChars   int                 `json:"max_total_chars,omitempty" jsonschema:"Maximum total characters across all extracted pages (default server setting, 100000)."`
+	Concise         bool                `json:"concise,omitempty" jsonschema:"Return concise extracted content (lowers default max_chars to 1200 when max_total_chars is unset)."`
+	Provider        string              `json:"provider,omitempty" jsonschema:"Extractor override; omit or use auto for the fallback chain. Allowed values are the enum."`
+	Providers       provider.StringList `json:"providers,omitempty" jsonschema:"Optional extractor allowlist subset (server priority order applies; list order ignored)."`
+	ForceFresh      bool                `json:"force_fresh,omitempty" jsonschema:"Bypass extractor caches."`
+	Schema          map[string]any      `json:"schema,omitempty" jsonschema:"Optional JSON Schema object for structured extraction; requires a schema-capable provider (currently Firecrawl)."`
+	Prompt          string              `json:"prompt,omitempty" jsonschema:"Optional extraction prompt/instructions for structured extraction; requires a schema-capable provider (currently Firecrawl)."`
+	ExtractionDepth string              `json:"extraction_depth,omitempty" jsonschema:"Extraction depth hint; see enum."`
 }
 
 type mapInput struct {
-	URL               string   `json:"url" jsonschema:"http(s) URL of the site or sitemap to map (required)."`
-	Query             string   `json:"query,omitempty" jsonschema:"Optional query to filter discovered URLs."`
-	Provider          string   `json:"provider,omitempty" jsonschema:"Map provider: auto, firecrawl, or tavily."`
-	Providers         []string `json:"providers,omitempty" jsonschema:"Optional map provider chain filter (firecrawl, tavily)."`
-	MaxResults        int      `json:"max_results,omitempty" jsonschema:"Maximum URLs to return (1-100, default 25)."`
-	IncludeSubdomains bool     `json:"include_subdomains,omitempty" jsonschema:"Include URLs from subdomains (requires a capable provider such as Firecrawl)."`
-	ForceFresh        bool     `json:"force_fresh,omitempty" jsonschema:"Bypass map caches."`
+	URL               string              `json:"url" jsonschema:"http(s) URL of the site or sitemap to map (required)."`
+	Query             string              `json:"query,omitempty" jsonschema:"Optional query to filter discovered URLs."`
+	Provider          string              `json:"provider,omitempty" jsonschema:"Map provider override; omit or use auto for routing. Allowed values are the enum."`
+	Providers         provider.StringList `json:"providers,omitempty" jsonschema:"Optional map provider allowlist subset (server priority order applies; list order ignored)."`
+	MaxResults        int                 `json:"max_results,omitempty" jsonschema:"Maximum URLs to return (1-100, default 25)."`
+	IncludeSubdomains bool                `json:"include_subdomains,omitempty" jsonschema:"Include URLs from subdomains (requires a capable provider such as Firecrawl)."`
+	ForceFresh        bool                `json:"force_fresh,omitempty" jsonschema:"Bypass map caches."`
 }
 
 type researchInput struct {
-	Query          string   `json:"query,omitempty" jsonschema:"Research question or topic (required for fresh research; optional with cursor)."`
-	WebMaxResults  int      `json:"web_max_results,omitempty" jsonschema:"Web results to gather (1-20, default 5)."`
-	ScrapeTopN     int      `json:"scrape_top_n,omitempty" jsonschema:"Top web results to scrape (1-10, default 1)."`
-	Mode           string   `json:"mode,omitempty" jsonschema:"Search mode: auto, web, news, docs, research, github, pdf."`
-	Intent         string   `json:"intent,omitempty" jsonschema:"Query intent: auto, factual, status, comparison, tutorial, exploratory, news, resource."`
-	Strategy       string   `json:"strategy,omitempty" jsonschema:"Evidence strategy: auto, fast, balanced, verify, deep; auto/fast/deep clamp to balanced."`
-	IncludeDomains []string `json:"include_domains,omitempty" jsonschema:"Only include results and citations from these domains (for example [\"go.dev\"])."`
-	ExcludeDomains []string `json:"exclude_domains,omitempty" jsonschema:"Exclude results and citations from these domains."`
-	FromDate       string   `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
-	ToDate         string   `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
-	Cursor         string   `json:"cursor,omitempty" jsonschema:"Short opaque continuation cursor from pagination.cursor (valid 120s). Pass it verbatim with no edits; omit query or repeat the original query."`
-	PageSize       int      `json:"page_size,omitempty" jsonschema:"Scraped pages per results page (1-10; defaults to the server setting)."`
+	Query          string              `json:"query,omitempty" jsonschema:"Research question or topic (required for fresh research; optional with cursor)."`
+	WebMaxResults  int                 `json:"web_max_results,omitempty" jsonschema:"Web results to gather; higher values increase latency and cost."`
+	ScrapeTopN     int                 `json:"scrape_top_n,omitempty" jsonschema:"Top web results to scrape."`
+	Mode           string              `json:"mode,omitempty" jsonschema:"Search mode; see enum."`
+	Intent         string              `json:"intent,omitempty" jsonschema:"Query intent; see enum."`
+	Strategy       string              `json:"strategy,omitempty" jsonschema:"Evidence strategy; auto/fast/deep clamp to balanced, verify adds corroboration counts and suppresses answers."`
+	IncludeDomains provider.StringList `json:"include_domains,omitempty" jsonschema:"Only include results and citations from these domains (array or single string, for example [\"go.dev\"])."`
+	ExcludeDomains provider.StringList `json:"exclude_domains,omitempty" jsonschema:"Exclude results and citations from these domains (array or single string)."`
+	FromDate       string              `json:"from_date,omitempty" jsonschema:"Lower date bound (YYYY-MM-DD)."`
+	ToDate         string              `json:"to_date,omitempty" jsonschema:"Upper date bound (YYYY-MM-DD)."`
+	Cursor         string              `json:"cursor,omitempty" jsonschema:"Short opaque 32-character continuation cursor from pagination.cursor (valid 120s). Pass it verbatim with no edits; omit query or repeat the original query. On invalid_cursor or cursor_expired, start a new research call without a cursor."`
+	PageSize       int                 `json:"page_size,omitempty" jsonschema:"Scraped pages per results page (1-10; defaults to the server setting; ignored on cursor continuations)."`
 }
 
 type healthInput struct{}
@@ -156,7 +156,7 @@ func NewServer(opts Options) *sdk.Server {
 			"Strategies: fast (1 provider + snippets), balanced (2-provider RRF blend), verify (3-provider blend with corroboration counts, answer suppressed), deep (balanced blend + scrape top-3), max (all configured providers + corroboration + top-5 scrape; maximum quality). " +
 			"For multi-angle investigations with citations, use the research tool instead. " +
 			"Do not use search to read a known URL's full content — use extract_url instead; do not use search for synthesized multi-source investigations — use research instead. " +
-			"Defaults: strategy=auto and max_results=5. include_domains/exclude_domains filter results and citations; explicit provider selections stay isolated and may omit answers. " +
+			"Defaults: strategy=auto, max_results=5, response_format=auto. include_domains/exclude_domains filter results and citations; explicit selections skip automatic answer enrichment and may omit answers (a single explicit provider can still fall back to the priority chain if it fails). " +
 			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds) and structuredContent.error.provider_errors.",
 		InputSchema:  buildSearchInputSchema(),
 		OutputSchema: buildSearchOutputSchema(),
@@ -174,10 +174,10 @@ func NewServer(opts Options) *sdk.Server {
 			Intent:         in.Intent,
 			Strategy:       in.Strategy,
 			Provider:       in.Provider,
-			Providers:      in.Providers,
+			Providers:      []string(in.Providers),
 			MaxResults:     in.MaxResults,
-			IncludeDomains: provider.StringList(in.IncludeDomains),
-			ExcludeDomains: provider.StringList(in.ExcludeDomains),
+			IncludeDomains: in.IncludeDomains,
+			ExcludeDomains: in.ExcludeDomains,
 			FromDate:       in.FromDate,
 			ToDate:         in.ToDate,
 			TimeRange:      in.TimeRange,
@@ -205,7 +205,7 @@ func NewServer(opts Options) *sdk.Server {
 	sdk.AddTool(server, &sdk.Tool{
 		Name: "extract_url",
 		Description: "Extract clean readable content from one or more URLs using a fallback chain of hosted extractors first (Firecrawl, Parallel, You.com, Exa, Epochal, Tavily, Jina), with native HTML extraction as the last resort. " +
-			"Supports prompt, extraction_depth, and schema for structured JSON extraction; returns markdown-style content, title, description, language, provider, optional json, truncation flag, warnings, and per-URL errors. " +
+			"Supports prompt, extraction_depth, and schema for structured JSON extraction; schema, prompt, and json format require a schema-capable provider (currently Firecrawl). Returns markdown-style content, title, description, language, provider, optional json, truncation flag, warnings, and per-URL errors. " +
 			"Provide one or more URLs with the url or urls argument; pass formats as an array via formats (for example [\"markdown\"]). " +
 			"max_chars defaults to 8000; capped content sets results[].truncated and adds a content-truncated marker in Markdown. " +
 			"To discover URLs for a site instead, use trellis_map. " +
@@ -237,11 +237,11 @@ func NewServer(opts Options) *sdk.Server {
 		resp, err := opts.Extractor.Extract(ctx, extract.Request{
 			URLs:            urls,
 			Provider:        in.Provider,
-			Providers:       provider.StringList(in.Providers),
+			Providers:       in.Providers,
 			MaxChars:        in.MaxChars,
 			MaxTotalChars:   in.MaxTotalChars,
 			Concise:         in.Concise,
-			Formats:         provider.StringList(in.Formats),
+			Formats:         in.Formats,
 			OnlyMainContent: in.OnlyMainContent,
 			ForceFresh:      in.ForceFresh,
 			Schema:          schema,
@@ -290,7 +290,7 @@ func NewServer(opts Options) *sdk.Server {
 			URL:               in.URL,
 			Query:             in.Query,
 			Provider:          in.Provider,
-			Providers:         provider.StringList(in.Providers),
+			Providers:         in.Providers,
 			MaxResults:        in.MaxResults,
 			IncludeSubdomains: in.IncludeSubdomains,
 			ForceFresh:        in.ForceFresh,
@@ -350,8 +350,8 @@ func NewServer(opts Options) *sdk.Server {
 			Mode:           in.Mode,
 			Intent:         in.Intent,
 			Strategy:       in.Strategy,
-			IncludeDomains: provider.StringList(in.IncludeDomains),
-			ExcludeDomains: provider.StringList(in.ExcludeDomains),
+			IncludeDomains: in.IncludeDomains,
+			ExcludeDomains: in.ExcludeDomains,
 			FromDate:       in.FromDate,
 			ToDate:         in.ToDate,
 			Cursor:         in.Cursor,
@@ -435,6 +435,7 @@ func schemaValidationMiddleware() sdk.Middleware {
 				Code:    "invalid_request",
 				Message: "invalid arguments: " + detail,
 				Hint:    "call tools/list for the input schema; check required fields, allowed values, and extra properties",
+				Param:   schemaValidationParam(detail),
 			}
 			fixed := &sdk.CallToolResult{
 				IsError:           true,
@@ -449,6 +450,34 @@ func schemaValidationMiddleware() sdk.Middleware {
 			return fixed, nil
 		}
 	}
+}
+
+func schemaValidationParam(detail string) string {
+	const propsPrefix = "/properties/"
+	if i := strings.Index(detail, propsPrefix); i >= 0 {
+		rest := detail[i+len(propsPrefix):]
+		for j, r := range rest {
+			if r == '/' || r == ':' || r == ' ' {
+				rest = rest[:j]
+				break
+			}
+		}
+		rest = strings.ReplaceAll(strings.ReplaceAll(rest, "~1", "/"), "~0", "~")
+		if rest != "" {
+			return rest
+		}
+	}
+	const missingPrefix = "missing properties: ["
+	if i := strings.Index(detail, missingPrefix); i >= 0 {
+		rest := detail[i+len(missingPrefix):]
+		if q := strings.Index(rest, `"`); q >= 0 {
+			rest = rest[q+1:]
+			if end := strings.Index(rest, `"`); end > 0 {
+				return rest[:end]
+			}
+		}
+	}
+	return ""
 }
 
 func panicRecoveryMiddleware(logger *slog.Logger) sdk.Middleware {

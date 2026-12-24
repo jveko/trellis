@@ -1437,7 +1437,7 @@ func TestToolErrorsSurfaceAsToolResults(t *testing.T) {
 		ctx := testContext(t)
 		res, err := session.CallTool(ctx, &sdk.CallToolParams{
 			Name:      "extract_url",
-			Arguments: map[string]any{},
+			Arguments: map[string]any{"url": "https://a.example/"},
 		})
 		if err != nil {
 			t.Fatalf("CallTool returned protocol error: %v", err)
@@ -1739,7 +1739,7 @@ func TestStructuredErrorPayloads(t *testing.T) {
 		)
 		res, err := session.CallTool(testContext(t), &sdk.CallToolParams{
 			Name:      "extract_url",
-			Arguments: map[string]any{},
+			Arguments: map[string]any{"url": "https://a.example/"},
 		})
 		if err != nil {
 			t.Fatalf("CallTool returned protocol error: %v", err)
@@ -1768,7 +1768,7 @@ func TestStructuredErrorPayloads(t *testing.T) {
 					Message: "invalid cursor",
 					Hint:    "start a new research call without cursor",
 				},
-				wantText: "Error [invalid_cursor]: invalid cursor Hint: start a new research call without cursor",
+				wantText: "Error [invalid_cursor]: invalid cursor Not retryable. Hint: start a new research call without cursor",
 			},
 			{
 				name: "cursor_expired",
@@ -1778,7 +1778,7 @@ func TestStructuredErrorPayloads(t *testing.T) {
 					Message: "cursor expired",
 					Hint:    "cursor expired; rerun without cursor",
 				},
-				wantText: "Error [cursor_expired]: cursor expired Hint: cursor expired; rerun without cursor",
+				wantText: "Error [cursor_expired]: cursor expired Not retryable. Hint: cursor expired; rerun without cursor",
 			},
 			{
 				name: "synthesis_unavailable",
@@ -1786,10 +1786,10 @@ func TestStructuredErrorPayloads(t *testing.T) {
 				want: structuredToolError{
 					Code:      "synthesis_unavailable",
 					Message:   "research synthesis unavailable: research synthesis is not configured",
-					Hint:      "research synthesis is not configured; set synthesize=false",
+					Hint:      "synthesis is not available in research; remove synthesize",
 					Retryable: false,
 				},
-				wantText: "Error [synthesis_unavailable]: research synthesis unavailable: research synthesis is not configured Hint: research synthesis is not configured; set synthesize=false",
+				wantText: "Error [synthesis_unavailable]: research synthesis unavailable: research synthesis is not configured Not retryable. Hint: synthesis is not available in research; remove synthesize",
 			},
 			{
 				name: "timeout",
@@ -1839,7 +1839,7 @@ func TestStructuredErrorPayloads(t *testing.T) {
 					Hint:      "configure a provider key or call trellis_health",
 					Retryable: false,
 				},
-				wantText: "Error [no_providers]: " + search.ErrNoProviders.Error() + " Hint: configure a provider key or call trellis_health",
+				wantText: "Error [no_providers]: " + search.ErrNoProviders.Error() + " Not retryable. Hint: configure a provider key or call trellis_health",
 			},
 			{
 				name: "extract_no_providers",
@@ -1852,7 +1852,7 @@ func TestStructuredErrorPayloads(t *testing.T) {
 					Hint:      "configure a provider key or call trellis_health",
 					Retryable: false,
 				},
-				wantText: "Error [no_providers]: no extract providers configured Hint: configure a provider key or call trellis_health",
+				wantText: "Error [no_providers]: no extract providers configured Not retryable. Hint: configure a provider key or call trellis_health",
 			},
 			{
 				name: "search_canceled",
@@ -1888,10 +1888,10 @@ func TestStructuredErrorPayloads(t *testing.T) {
 				want: structuredToolError{
 					Code:      "unavailable",
 					Message:   "map is not configured",
-					Hint:      "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
+					Hint:      "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health; or use search/extract_url",
 					Retryable: false,
 				},
-				wantText: "Error [unavailable]: map is not configured Hint: configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
+				wantText: "Error [unavailable]: map is not configured Not retryable. Hint: configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health; or use search/extract_url",
 			},
 		}
 		for _, tc := range cases {
@@ -2120,11 +2120,19 @@ func TestToolInputSchemaEnums(t *testing.T) {
 		byName[tool.Name] = tool
 	}
 
+	type schemaBranch struct {
+		Type  string   `json:"type"`
+		Enum  []string `json:"enum"`
+		Items *struct {
+			Enum []string `json:"enum"`
+		} `json:"items"`
+	}
 	type schemaProp struct {
 		Enum  []string `json:"enum"`
 		Items *struct {
 			Enum []string `json:"enum"`
 		} `json:"items"`
+		AnyOf []schemaBranch `json:"anyOf"`
 	}
 	propsFor := func(t *testing.T, name string) map[string]schemaProp {
 		t.Helper()
@@ -2163,11 +2171,25 @@ func TestToolInputSchemaEnums(t *testing.T) {
 		if !ok {
 			t.Fatalf("schema missing property %q", field)
 		}
-		if prop.Items == nil {
-			t.Fatalf("property %q missing items schema", field)
+		if prop.Items != nil {
+			if !reflect.DeepEqual(prop.Items.Enum, want) {
+				t.Errorf("property %q items enum = %v, want %v", field, prop.Items.Enum, want)
+			}
+			return
 		}
-		if !reflect.DeepEqual(prop.Items.Enum, want) {
-			t.Errorf("property %q items enum = %v, want %v", field, prop.Items.Enum, want)
+		var strEnum, arrEnum []string
+		for _, branch := range prop.AnyOf {
+			switch branch.Type {
+			case "string":
+				strEnum = branch.Enum
+			case "array":
+				if branch.Items != nil {
+					arrEnum = branch.Items.Enum
+				}
+			}
+		}
+		if !reflect.DeepEqual(strEnum, want) || !reflect.DeepEqual(arrEnum, want) {
+			t.Fatalf("property %q string/array enum = %v/%v, want %v", field, strEnum, arrEnum, want)
 		}
 	}
 
@@ -2454,7 +2476,8 @@ func TestActionableErrors(t *testing.T) {
 			wantRetryable: false,
 			wantSubs: []string{
 				"Error [synthesis_unavailable]: research synthesis unavailable: research synthesis is not configured",
-				"Hint: research synthesis is not configured; set synthesize=false",
+				"Not retryable.",
+				"Hint: synthesis is not available in research; remove synthesize",
 			},
 		},
 		{
@@ -2465,7 +2488,7 @@ func TestActionableErrors(t *testing.T) {
 			wantCode:    "invalid_request",
 			wantSubs: []string{
 				"Error [invalid_request]: cannot synthesize with cursor",
-				"Hint: start a new research call without cursor or omit synthesize",
+				"Hint: start a new research call without cursor and do not send synthesize",
 			},
 		},
 		{
@@ -3999,6 +4022,7 @@ func TestSchemaBoundsAndFormatsRejected(t *testing.T) {
 		{name: "search max_results below minimum", tool: "search", args: map[string]any{"query": "x", "max_results": 0}},
 		{name: "search max_results above maximum", tool: "search", args: map[string]any{"query": "x", "max_results": 21}},
 		{name: "search from_date pattern", tool: "search", args: map[string]any{"query": "x", "from_date": "2026/01/01"}},
+		{name: "extract missing url and urls", tool: "extract_url", args: map[string]any{}},
 		{name: "extract max_chars zero", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_chars": 0}},
 		{name: "extract max_chars too large", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_chars": 200001}},
 		{name: "extract max_total_chars zero", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_total_chars": 0}},
@@ -4006,6 +4030,7 @@ func TestSchemaBoundsAndFormatsRejected(t *testing.T) {
 		{name: "extract too many urls", tool: "extract_url", args: map[string]any{"urls": urls}},
 		{name: "map max_results zero", tool: "trellis_map", args: map[string]any{"url": "https://example.com", "max_results": 0}},
 		{name: "map max_results too large", tool: "trellis_map", args: map[string]any{"url": "https://example.com", "max_results": 101}},
+		{name: "research missing query and cursor", tool: "research", args: map[string]any{}},
 		{name: "research web_max_results zero", tool: "research", args: map[string]any{"query": "x", "web_max_results": 0}},
 		{name: "research scrape_top_n too large", tool: "research", args: map[string]any{"query": "x", "scrape_top_n": 11}},
 		{name: "research page_size zero", tool: "research", args: map[string]any{"query": "x", "page_size": 0}},
@@ -4028,6 +4053,9 @@ func TestSchemaBoundsAndFormatsRejected(t *testing.T) {
 			payload := decodeStructured[toolErrorPayload](t, res)
 			if payload.Error.Code != "invalid_request" {
 				t.Fatalf("error code = %q, want invalid_request (message=%q)", payload.Error.Code, payload.Error.Message)
+			}
+			if payload.Error.Param == "" {
+				t.Errorf("schema error Param is empty, want failing field (message=%q)", payload.Error.Message)
 			}
 			if len(searcher.recordedRequests()) != 0 || len(extractor.recordedRequests()) != 0 || len(researcher.recordedRequests()) != 0 {
 				t.Error("provider called despite schema bounds rejection")
@@ -4114,12 +4142,15 @@ func TestResearchMarkdownMarksDisplayTruncation(t *testing.T) {
 			URL:      "https://example.com/page",
 			Title:    "Long page",
 			Provider: "parallel",
-			Content:  strings.Repeat("content ", 80),
+			Content:  strings.Repeat("content ", 1000),
 		}},
 	}
 	md := formatResearchMarkdown(resp)
 	if !strings.Contains(md, "*[content truncated]*") {
-		t.Fatalf("markdown missing truncation marker for 500-rune display cap:\n%s", md)
+		t.Fatalf("markdown missing truncation marker for budgeted page cap:\n%s", md)
+	}
+	if !strings.Contains(md, "…") {
+		t.Fatalf("markdown missing word-boundary ellipsis:\n%s", md)
 	}
 }
 
@@ -4131,6 +4162,7 @@ func TestInputSchemaAgentMetadata(t *testing.T) {
 		t.Fatalf("ListTools: %v", err)
 	}
 	schemas := make(map[string]map[string]map[string]any, len(res.Tools))
+	outputSchemas := make(map[string]map[string]any, len(res.Tools))
 	for _, tool := range res.Tools {
 		raw, err := json.Marshal(tool.InputSchema)
 		if err != nil {
@@ -4143,6 +4175,15 @@ func TestInputSchemaAgentMetadata(t *testing.T) {
 			t.Fatalf("unmarshal %s input schema: %v", tool.Name, err)
 		}
 		schemas[tool.Name] = doc.Properties
+		outputRaw, err := json.Marshal(tool.OutputSchema)
+		if err != nil {
+			t.Fatalf("marshal %s output schema: %v", tool.Name, err)
+		}
+		var outDoc map[string]any
+		if err := json.Unmarshal(outputRaw, &outDoc); err != nil {
+			t.Fatalf("unmarshal %s output schema: %v", tool.Name, err)
+		}
+		outputSchemas[tool.Name] = outDoc
 	}
 	prop := func(tool, field string) map[string]any {
 		t.Helper()
@@ -4158,12 +4199,26 @@ func TestInputSchemaAgentMetadata(t *testing.T) {
 	if got := prop("search", "max_results")["default"]; got != float64(5) {
 		t.Errorf("search.max_results default = %v, want 5", got)
 	}
-	if got := prop("search", "include_domains")["type"]; got != "array" {
-		t.Errorf("search.include_domains type = %v, want array", got)
+	isStringOrArray := func(p map[string]any) bool {
+		branches, _ := p["anyOf"].([]any)
+		var hasStr, hasArr bool
+		for _, raw := range branches {
+			branch, _ := raw.(map[string]any)
+			switch branch["type"] {
+			case "string":
+				hasStr = true
+			case "array":
+				hasArr = true
+			}
+		}
+		return hasStr && hasArr
+	}
+	if !isStringOrArray(prop("search", "include_domains")) {
+		t.Errorf("search.include_domains = %v, want string-or-array anyOf", prop("search", "include_domains"))
 	}
 	extractFormats := prop("extract_url", "formats")
-	if got := extractFormats["type"]; got != "array" {
-		t.Errorf("extract_url.formats type = %v, want array", got)
+	if !isStringOrArray(extractFormats) {
+		t.Errorf("extract_url.formats = %v, want string-or-array anyOf", extractFormats)
 	}
 	if desc, _ := extractFormats["description"].(string); !strings.Contains(desc, "default") {
 		t.Errorf("extract_url.formats description = %q, want default guidance", desc)
@@ -4183,11 +4238,117 @@ func TestInputSchemaAgentMetadata(t *testing.T) {
 	if got := prop("research", "scrape_top_n")["default"]; got != float64(1) {
 		t.Errorf("research.scrape_top_n default = %v, want 1", got)
 	}
-	if got := prop("research", "include_domains")["type"]; got != "array" {
-		t.Errorf("research.include_domains type = %v, want array", got)
+	if !isStringOrArray(prop("research", "include_domains")) {
+		t.Errorf("research.include_domains = %v, want string-or-array anyOf", prop("research", "include_domains"))
 	}
 	if desc, _ := prop("research", "cursor")["description"].(string); !strings.Contains(desc, "verbatim") {
 		t.Errorf("research.cursor description = %q, want verbatim guidance", desc)
+	}
+	branches, _ := outputSchemas["research"]["anyOf"].([]any)
+	var cursorDesc, hasMoreDesc string
+	for _, rawBranch := range branches {
+		branch, _ := rawBranch.(map[string]any)
+		props, _ := branch["properties"].(map[string]any)
+		pagination, _ := props["pagination"].(map[string]any)
+		pProps, _ := pagination["properties"].(map[string]any)
+		if c, ok := pProps["cursor"].(map[string]any); ok {
+			cursorDesc, _ = c["description"].(string)
+		}
+		if h, ok := pProps["has_more"].(map[string]any); ok {
+			hasMoreDesc, _ = h["description"].(string)
+		}
+	}
+	if !strings.Contains(cursorDesc, "32-character") || !strings.Contains(hasMoreDesc, "more scraped pages") {
+		t.Errorf("research output pagination descriptions = cursor:%q has_more:%q", cursorDesc, hasMoreDesc)
+	}
+}
+
+func TestInputSchemaStructuralRequirementsAndStringLists(t *testing.T) {
+	t.Parallel()
+	session := connectInMemory(t, &stubSearcher{}, &stubExtractor{}, &stubResearcher{}, nil)
+	res, err := session.ListTools(testContext(t), &sdk.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	rootSchemas := make(map[string]map[string]any, len(res.Tools))
+	for _, tool := range res.Tools {
+		raw, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatalf("marshal %s schema: %v", tool.Name, err)
+		}
+		var root map[string]any
+		if err := json.Unmarshal(raw, &root); err != nil {
+			t.Fatalf("unmarshal %s schema: %v", tool.Name, err)
+		}
+		rootSchemas[tool.Name] = root
+	}
+	requiredAnyOf := func(tool string) map[string]bool {
+		t.Helper()
+		root := rootSchemas[tool]
+		branches, _ := root["anyOf"].([]any)
+		out := make(map[string]bool, len(branches))
+		for _, raw := range branches {
+			branch, _ := raw.(map[string]any)
+			req, _ := branch["required"].([]any)
+			for _, f := range req {
+				if name, ok := f.(string); ok {
+					out[name] = true
+				}
+			}
+		}
+		return out
+	}
+	if got := requiredAnyOf("extract_url"); !got["url"] || !got["urls"] {
+		t.Errorf("extract_url required anyOf = %v, want url and urls", got)
+	}
+	if got := requiredAnyOf("research"); !got["query"] || !got["cursor"] {
+		t.Errorf("research required anyOf = %v, want query and cursor", got)
+	}
+	props := func(tool string) map[string]any {
+		t.Helper()
+		p, _ := rootSchemas[tool]["properties"].(map[string]any)
+		return p
+	}
+	if got := props("search")["query"].(map[string]any)["minLength"]; got != float64(1) {
+		t.Errorf("search.query minLength = %v, want 1", got)
+	}
+	if got := props("trellis_map")["url"].(map[string]any)["minLength"]; got != float64(1) {
+		t.Errorf("trellis_map.url minLength = %v, want 1", got)
+	}
+
+	searcher := &stubSearcher{response: sampleSearchResponse()}
+	extractor := &stubExtractor{response: sampleExtractResponse()}
+	researcher := &stubResearcher{response: sampleResearchResponse()}
+	session = connectInMemory(t, searcher, extractor, researcher, nil)
+	ctx := testContext(t)
+	if res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "search", Arguments: map[string]any{
+		"query": "x", "include_domains": "go.dev", "providers": "exa",
+	}}); err != nil || res.IsError {
+		t.Fatalf("search string list call = (%+v, %v), want success", res, err)
+	}
+	searchReqs := searcher.recordedRequests()
+	if len(searchReqs) != 1 || !reflect.DeepEqual([]string(searchReqs[0].IncludeDomains), []string{"go.dev"}) ||
+		!reflect.DeepEqual(searchReqs[0].Providers, []string{"exa"}) {
+		t.Fatalf("search request = %+v, want string lists decoded to slices", searchReqs)
+	}
+	if res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "extract_url", Arguments: map[string]any{
+		"url": "https://a.example/", "formats": "markdown", "providers": "native",
+	}}); err != nil || res.IsError {
+		t.Fatalf("extract string list call = (%+v, %v), want success", res, err)
+	}
+	extractReqs := extractor.recordedRequests()
+	if len(extractReqs) != 1 || !reflect.DeepEqual([]string(extractReqs[0].Formats), []string{"markdown"}) ||
+		!reflect.DeepEqual([]string(extractReqs[0].Providers), []string{"native"}) {
+		t.Fatalf("extract request = %+v, want string lists decoded to slices", extractReqs)
+	}
+	if res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "research", Arguments: map[string]any{
+		"query": "x", "include_domains": "go.dev",
+	}}); err != nil || res.IsError {
+		t.Fatalf("research string list call = (%+v, %v), want success", res, err)
+	}
+	researchReqs := researcher.recordedRequests()
+	if len(researchReqs) != 1 || !reflect.DeepEqual([]string(researchReqs[0].IncludeDomains), []string{"go.dev"}) {
+		t.Fatalf("research request = %+v, want string list decoded to slice", researchReqs)
 	}
 }
 

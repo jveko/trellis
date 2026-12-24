@@ -316,7 +316,7 @@ query parameters, with URLs supplied as repeated `url` parameters (not
 | `urls` | — | Required, 1–20 valid `http(s)` URLs; trimmed, deduplicated |
 | `provider` | `auto` | Singular extractor override |
 | `providers` | — | Optional chain filter; must name configured extractors |
-| `formats` | `["markdown"]` | Output formats such as `markdown`, `text`, `html`, `json`; `schema` or `prompt` adds/forces `json` |
+| `formats` | `["markdown"]` | Output formats such as `markdown`, `text`, `html`, `json`; when omitted with `schema`/`prompt`, defaults to `["json"]` only; explicit formats get `json` appended/forced |
 | `max_chars` | `8000` | Per-page cap, clamped to 200000; `concise` lowers the default to 1200 |
 | `max_total_chars` | `TRELLIS_EXTRACT_MAX_TOTAL_CHARS` (100000) | Aggregate cap across results, clamped to 1,000,000 |
 | `concise` | `false` | Sets the default `max_chars` to 1200 when `max_total_chars` is unset |
@@ -352,7 +352,9 @@ redirects to an allowlist.
 
 `schema`, `prompt`, and explicit `json` format are hard-gated to capable
 extractors (Firecrawl today). If no configured extractor supports them, the
-request fails with `400 invalid_request` naming the missing capability.
+request fails with `503 no_providers` naming the missing capability; an
+explicitly selected provider that lacks a capability returns `400
+invalid_request`.
 Soft capability mismatches do not fail the request: unsupported formats are
 translated or omitted, full-page requests fall back to main content, and
 unsupported `force_fresh` or `extraction_depth` values are downgraded. Each
@@ -449,8 +451,9 @@ Map providers are `firecrawl` and `tavily`, tried in registry order
 (`firecrawl`, then `tavily`) among configured providers. Firecrawl supports
 `query`, `include_subdomains`, and `force_fresh`; Tavily supports `query`.
 Requesting a capability (`include_subdomains` or `force_fresh`) with no
-configured provider that supports it returns `400 invalid_request`. No
-configured map provider returns `503 no_providers`; an unconfigured map
+configured provider that supports it returns `503 no_providers`; an explicitly
+selected provider that lacks the capability returns `400 invalid_request`. No
+configured map provider also returns `503 no_providers`; an unconfigured map
 service returns `503 unavailable`.
 
 Returned URLs are validated, normalized, deduplicated, filtered to the target
@@ -508,14 +511,17 @@ Research runs within a 60s outer budget:
 
 1. Web search runs with the requested mode (mapped as above), the normalized
    strategy, `web_max_results`, and `include_answer=true`. A provider answer
-   is returned in `answer`, and its citations are merged and deduplicated with
-   citations derived from web results. Web results are deduplicated by
+   is returned in `answer`, and its citations are merged, deduplicated with
+   citations derived from web results, and enriched with matching result
+   snippets/titles. Canonical dedupe ignores `www.`, fragments, and tracking
+   query parameters such as `utm_*`/`ref`. Web results are deduplicated by
    normalized URL.
-2. The first `scrape_top_n` web result URLs are extracted concurrently, up to
-   4 at a time, with a 50,000-character cap, main-content extraction, and the
-   strict quality gate. Scraping reserves 2s of the budget and is skipped when
-   less than 5s remain; skipped pages carry typed timeout errors and
-   `evidence.partial` is set.
+2. Up to `scrape_top_n` targets are extracted concurrently, up to 4 at a time,
+   with a 50,000-character cap, main-content extraction, and the strict quality
+   gate. Targets prefer URLs cited by the answer that pass the request's
+   domain filters, then fill remaining slots from the deduplicated web results.
+   Scraping reserves 2s of the budget and is skipped when less than 5s remain;
+   skipped pages carry typed timeout errors and `evidence.partial` is set.
 3. Each scraped page records `provider`, `truncated`, and `warnings`, or
    typed failure fields (`error`, `error_code`, `error_hint`, `retryable`,
    `retry_after_seconds`). Web search failures appear in `provider_errors`.

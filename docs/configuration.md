@@ -266,7 +266,7 @@ oldest rows beyond `TRELLIS_REQUEST_LOG_MAX_ROWS`.
 Process-local state, cleared on restart unless noted:
 
 - Search and extraction response caches.
-- Research page snapshots (120-second TTL).
+- Research cursor state and page snapshots (120-second TTL).
 - Key round-robin rotation position.
 - Token lookup cache and per-token rate and daily windows.
 - Provider health windows and circuit breakers (persisted snapshots restored at startup).

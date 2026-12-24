@@ -145,11 +145,11 @@ type Options struct {
 
 // Pagination describes slice position and continuation for scraped pages.
 type Pagination struct {
-	Page     int    `json:"page"`
-	PageSize int    `json:"page_size"`
-	HasMore  bool   `json:"has_more"`
-	Total    int    `json:"total,omitempty"`
-	Cursor   string `json:"cursor,omitempty"`
+	Page     int    `json:"page" jsonschema:"Current page number (1-based)."`
+	PageSize int    `json:"page_size" jsonschema:"Scraped pages per results page."`
+	HasMore  bool   `json:"has_more" jsonschema:"True when more scraped pages remain."`
+	Total    int    `json:"total,omitempty" jsonschema:"Total scraped pages across all pages."`
+	Cursor   string `json:"cursor,omitempty" jsonschema:"Short opaque 32-character continuation token (valid 120s); pass verbatim as cursor."`
 }
 
 // Request describes a multi-source research request.
@@ -172,16 +172,16 @@ type Request struct {
 
 // ScrapedPage is the extracted content or failure for one target URL.
 type ScrapedPage struct {
-	URL               string             `json:"url"`
+	URL               string             `json:"url" jsonschema:"Scraped page URL."`
 	Title             string             `json:"title,omitempty"`
-	Content           string             `json:"content,omitempty"`
+	Content           string             `json:"content,omitempty" jsonschema:"Full provider content up to scrape limit."`
 	Excerpt           string             `json:"excerpt,omitempty"`
 	Provider          string             `json:"provider,omitempty"`
-	Truncated         bool               `json:"truncated,omitempty"`
+	Truncated         bool               `json:"truncated,omitempty" jsonschema:"True when provider content hit max_chars."`
 	Warnings          []string           `json:"warnings,omitempty"`
 	Error             string             `json:"error,omitempty"`
-	ErrorCode         provider.ErrorCode `json:"error_code,omitempty"`
-	ErrorHint         string             `json:"error_hint,omitempty"`
+	ErrorCode         provider.ErrorCode `json:"error_code,omitempty" jsonschema:"Typed scrape failure code when scraping failed."`
+	ErrorHint         string             `json:"error_hint,omitempty" jsonschema:"Actionable hint for scrape failure."`
 	Retryable         bool               `json:"retryable,omitempty"`
 	RetryAfterSeconds int                `json:"retry_after_seconds,omitempty"`
 }
@@ -369,15 +369,7 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 	}
 
 	deduped := dedupeWebResults(webResults)
-	targets := make([]string, 0, scrapeTopN)
-	for _, result := range deduped {
-		if len(targets) >= scrapeTopN {
-			break
-		}
-		if result.URL != "" {
-			targets = append(targets, result.URL)
-		}
-	}
+	targets := buildScrapeTargets(webResp, deduped, req.IncludeDomains, req.ExcludeDomains, scrapeTopN)
 
 	reportProgress(req, progressStepScraping, progressMessageScraping)
 
@@ -551,6 +543,7 @@ func buildResponse(
 			citations = search.DedupeCitations(webResp.Citations, citations)
 		}
 	}
+	citations = enrichCitationSnippets(citations, webResults)
 	resp := &Response{
 		Query:        query,
 		WebResults:   webResults,
@@ -574,6 +567,44 @@ func nonNilResults(resp *search.Response) []provider.SearchResult {
 		return []provider.SearchResult{}
 	}
 	return resp.Results
+}
+
+// buildScrapeTargets prefers answer-cited URLs that pass the request's domain
+// filters, then fills remaining slots from the deduplicated web results.
+func buildScrapeTargets(webResp *search.Response, results []provider.SearchResult, include, exclude provider.StringList, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	targets := make([]string, 0, limit)
+	seen := make(map[string]struct{}, limit)
+	add := func(raw string) {
+		if len(targets) >= limit {
+			return
+		}
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if _, err := provider.ValidateURL(raw); err != nil {
+			return
+		}
+		key := search.CanonicalCitationKey(raw)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		targets = append(targets, raw)
+	}
+	if webResp != nil && len(webResp.Citations) > 0 {
+		kept, _ := search.FilterCitationsByDomains(webResp.Citations, []string(include), []string(exclude))
+		for i := range kept {
+			add(kept[i].URL)
+		}
+	}
+	for i := range results {
+		add(results[i].URL)
+	}
+	return targets
 }
 
 func dedupeWebResults(results []provider.SearchResult) []provider.SearchResult {
@@ -600,6 +631,34 @@ func normalizedURLKey(raw string) string {
 		return key
 	}
 	return raw
+}
+
+func enrichCitationSnippets(citations []provider.Citation, webResults []provider.SearchResult) []provider.Citation {
+	if len(citations) == 0 || len(webResults) == 0 {
+		return citations
+	}
+	byURL := make(map[string]*provider.SearchResult, len(webResults))
+	for i := range webResults {
+		if webResults[i].URL != "" {
+			byURL[search.CanonicalCitationKey(webResults[i].URL)] = &webResults[i]
+		}
+	}
+	for i := range citations {
+		if citations[i].URL == "" {
+			continue
+		}
+		result, ok := byURL[search.CanonicalCitationKey(citations[i].URL)]
+		if !ok {
+			continue
+		}
+		if citations[i].Title == "" {
+			citations[i].Title = result.Title
+		}
+		if citations[i].Snippet == "" {
+			citations[i].Snippet = result.Snippet
+		}
+	}
+	return citations
 }
 
 func buildCitations(webResults []provider.SearchResult) []provider.Citation {

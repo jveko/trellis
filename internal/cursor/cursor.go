@@ -45,8 +45,9 @@ type Signer struct {
 	now    func() time.Time
 }
 
-// NewSigner builds a signer. An empty secret generates a random 32-byte key,
-// making cursors valid for this process lifetime only.
+// NewSigner builds a signer. An empty secret generates a random 32-byte key.
+// Cursor payloads live in process-local memory either way, so cursors are
+// valid only in the process that issued them.
 func NewSigner(secret string, maxAge time.Duration) *Signer {
 	key := []byte(secret)
 	if len(key) == 0 {

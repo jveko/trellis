@@ -2601,6 +2601,49 @@ func TestResearchCursorIsShortOpaque(t *testing.T) {
 	}
 }
 
+func TestResearchPrefersAnswerCitationsAndEnrichesMetadata(t *testing.T) {
+	t.Parallel()
+	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
+		return &search.Response{
+			Query:        req.Query,
+			ProviderUsed: "tavily",
+			Answer:       "Official answer [1].",
+			Citations: []provider.Citation{
+				{URL: "https://www.cited.test/release", Title: "Cited Release"},
+			},
+			Results: []provider.SearchResult{
+				{URL: "https://web.test/page", Title: "Web Page", Snippet: "web snippet", Provider: "tavily"},
+				{URL: "https://cited.test/release?ref=weeklyfoo", Title: "Cited Result", Snippet: "official snippet", Provider: "tavily"},
+			},
+		}, nil
+	}}
+	extractor := &stubExtractor{fn: func(_ context.Context, url string, _ extract.ExtractOptions) (provider.ExtractResult, error) {
+		return provider.ExtractResult{URL: url, Title: "Scraped", Content: goodScrapedContent(url), Provider: "parallel"}, nil
+	}}
+	agg := research.NewAggregator(searcher, extractor)
+	resp, err := agg.Research(context.Background(), research.Request{Query: "q", ScrapeTopN: 2})
+	if err != nil {
+		t.Fatalf("Research() error = %v", err)
+	}
+	calls := extractor.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("scrape calls = %+v, want 2 targets", calls)
+	}
+	scraped := make([]string, len(resp.ScrapedPages))
+	for i := range resp.ScrapedPages {
+		scraped[i] = resp.ScrapedPages[i].URL
+	}
+	if !strSliceEqual(scraped, []string{"https://www.cited.test/release", "https://web.test/page"}) {
+		t.Fatalf("scraped pages = %v, want answer-cited URL first then web result", scraped)
+	}
+	if len(resp.Citations) == 0 || resp.Citations[0].URL != "https://www.cited.test/release" || resp.Citations[0].Snippet != "official snippet" {
+		t.Fatalf("citations = %+v, want cited citation enriched with matching result snippet", resp.Citations)
+	}
+	if len(resp.Citations) != 2 {
+		t.Fatalf("citations = %+v, want tracking duplicate deduped", resp.Citations)
+	}
+}
+
 func TestResearchFiltersCitationsByDomainAndRemapsAnswer(t *testing.T) {
 	t.Parallel()
 	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {

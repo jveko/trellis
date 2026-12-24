@@ -76,7 +76,7 @@ func classifyToolError(err error) ToolError {
 		return ToolError{
 			Code:      "unavailable",
 			Message:   err.Error(),
-			Hint:      "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health",
+			Hint:      "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health; or use search/extract_url",
 			Retryable: false,
 		}
 	}
@@ -211,7 +211,7 @@ func classifyToolError(err error) ToolError {
 		return ToolError{
 			Code:      "synthesis_unavailable",
 			Message:   err.Error(),
-			Hint:      "research synthesis is not configured; set synthesize=false",
+			Hint:      "synthesis is not available in research; remove synthesize",
 			Retryable: false,
 		}
 	case errors.Is(err, research.ErrEmptyQuery), errors.Is(err, search.ErrEmptyQuery):
@@ -236,7 +236,7 @@ func classifyToolError(err error) ToolError {
 		return ToolError{
 			Code:    "invalid_request",
 			Message: err.Error(),
-			Hint:    "start a new research call without cursor or omit synthesize",
+			Hint:    "start a new research call without cursor and do not send synthesize",
 		}
 	case errors.Is(err, context.DeadlineExceeded), isTimeoutError(err):
 		return ToolError{
@@ -335,6 +335,8 @@ func toolErrorMessage(te ToolError) string {
 		text += fmt.Sprintf(" Retry after %ds.", te.RetryAfterSeconds)
 	} else if te.Retryable {
 		text += " Retryable."
+	} else if deterministicNotRetryable(te.Code) {
+		text += " Not retryable."
 	}
 	if te.UpstreamCode != "" {
 		text += " Upstream code: " + escapeUntrustedDelimiters(te.UpstreamCode) + "."
@@ -352,6 +354,15 @@ func toolErrorMessage(te ToolError) string {
 		text += " Hint: " + escapeUntrustedDelimiters(te.Hint)
 	}
 	return text
+}
+
+func deterministicNotRetryable(code string) bool {
+	switch code {
+	case "no_providers", "synthesis_unavailable", "unavailable", "invalid_cursor", "cursor_expired":
+		return true
+	default:
+		return false
+	}
 }
 
 func errorToolResult(err error) *sdk.CallToolResult {

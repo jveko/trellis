@@ -456,6 +456,7 @@ func TestDedupeCitations(t *testing.T) {
 	list2 := []provider.Citation{
 		{URL: "https://EXAMPLE.test/p#frag", Title: "Third", Snippet: "s3"},
 		{URL: "https://www.example.test/p/", Title: "WWW Duplicate", Snippet: "s4"},
+		{URL: "https://www.example.test/p?ref=weeklyfoo&utm_source=x", Title: "Tracking Duplicate", Snippet: "s5"},
 		{URL: "https://other.test/a", Title: "Other", Snippet: "so"},
 	}
 	got := search.DedupeCitations(nil, list1, list2, nil)

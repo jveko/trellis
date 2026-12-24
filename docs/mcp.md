@@ -74,8 +74,10 @@ priority as `POST /v1/search`. Inputs are `query` (required), `mode`, `intent`,
 `response_format=concise`), or pass `false` to suppress answers. Search inputs
 do not include social or X handle filters. Auto routes may enrich a missing
 answer from the next healthy answer-capable provider; explicit `provider` or
-`providers` selections stay isolated, so an answer is returned only when a
-selected provider supports answers. Citation entries list the answer
+`providers` selections skip automatic answer enrichment, so an answer is
+returned only when a selected provider supplies one (a single explicit
+`provider` can still fall back to the priority chain if it fails). Citation
+entries list the answer
 provider's citations first, domain filters apply to citations as well as
 results, and answer citation markers are remapped or removed when entries are
 filtered.
@@ -93,7 +95,13 @@ list may contain up to 20 URLs. `formats`, `only_main_content`, `max_chars`,
 `max_total_chars`, `concise`, `provider`, `providers`, `force_fresh`,
 `schema`, `prompt`, and `extraction_depth` match the REST extract request.
 `schema` is a JSON schema object. Schema, prompt, and JSON output are
-hard-gated to capable extractors such as Firecrawl.
+hard-gated to capable extractors such as Firecrawl: with no capable configured
+provider the call returns `no_providers`, while an explicitly selected
+provider lacking the capability returns `invalid_request`. Omitting `formats`
+uses `["markdown"]` normally, or `["json"]` when `schema`/`prompt` is set;
+explicit formats get `json` appended when structured extraction is requested.
+List inputs such as `urls`, `formats`, and `providers` accept an array or a
+single string.
 
 Markdown output renders `## Extracted:` blocks with title, description,
 language, content, structured JSON, warnings, and truncation markers, plus an
@@ -128,19 +136,25 @@ Defaults are `web_max_results=5` and `scrape_top_n=1`. `strategy` accepts
 clamp to `balanced` inside research. Research inputs have no `synthesize`
 field and no social fields. Synthesis is unavailable.
 
-Markdown output renders the report header, untrusted web sources, providers
-consulted, partial evidence marker, scraped pages with provider/truncation/
-warning metadata, typed scrape errors, citations, provider errors, and a
-cursor hint when more pages are available. Continuation calls render
-`## Research Results (Page N)`. Research Markdown is capped at 15,000 runes;
-the trailing truncation closes any open untrusted-content delimiters and
-appends `[Output truncated...]`; scraped-page bodies capped to 500 runes also
-include `*[content truncated]*`. Structured output is `research.Response`.
-`verify` suppresses answers (matching search). Citations are filtered by
-`include_domains`/`exclude_domains`, deduplicated canonically (including
-`www.` host variants), and answer citation markers are remapped to the final
-citation list. `providers_consulted` includes both search providers and scrape
-providers.
+Markdown output renders the report header, answer, numbered citations, web
+sources, providers consulted, partial evidence marker, scraped pages with
+provider/truncation/warning metadata, typed scrape errors, provider errors, and
+a cursor hint when more pages are available. The citation list is printed
+immediately after the answer so answer markers `[n]` map directly to numbered
+citations. Continuation calls render `## Research Results (Page N)` and note
+that the original citations are preserved. Research Markdown is capped at
+15,000 runes; the trailing truncation closes any open untrusted-content
+delimiters and appends `[Output truncated...]`. Scraped-page bodies use a
+budget-aware cap (600–6000 runes per page depending on page count), are cut on
+word boundaries with an ellipsis, and include `*[content truncated]*` when
+capped. Structured output is `research.Response`.
+`verify` suppresses answers (matching search). Scrape targets prefer
+answer-cited URLs that pass `include_domains`/`exclude_domains`, then fill
+remaining slots from web results. Citations are filtered by domain, deduplicated
+canonically (including `www.` hosts and tracking query parameters such as
+`utm_*`/`ref`), enriched with snippets/titles from matching web results, and
+answer citation markers are remapped to the final list.
+`providers_consulted` includes both search providers and scrape providers.
 
 ### Health
 
@@ -189,11 +203,13 @@ entries, map `max_results` 1-100, and research `web_max_results` 1-20,
 `scrape_top_n` 1-10, `page_size` 1-10. Search and research date fields require
 `YYYY-MM-DD`. Out-of-range values are rejected as typed `invalid_request`
 before any provider call. REST endpoints keep their historical
-default/clamp behavior. Optional fields publish schema defaults and examples
-(such as search `strategy=auto`/`max_results=5`, extract `max_chars=8000`,
-map `max_results=25`, and research `web_max_results=5`/`scrape_top_n=1`), and
-list fields use plain array schemas so agents can omit optional fields and
-rely on defaults.
+default/clamp behavior. Selected optional fields publish schema defaults and
+examples (such as search `strategy=auto`/`max_results=5`/`response_format=auto`,
+extract `max_chars=8000`/`only_main_content=true`, map `max_results=25`, and
+research `web_max_results=5`/`scrape_top_n=1`). List fields accept either a
+JSON array or a single string. Required alternatives are enforced structurally:
+`extract_url` requires `url` or `urls`, `research` requires `query` or
+`cursor`, and required `search.query`/`trellis_map.url` must be non-empty.
 
 Each tool publishes an output schema accepting either its success payload or
 the typed tool-error payload `{"error": ToolError}`. The extract output schema
@@ -239,10 +255,10 @@ payload. Tool-error text also escapes delimiter-like sequences.
 Expected failures return `isError: true` with:
 
 - One concise text line:
-  `Error [code]: message [providers: ...] Retry after Ns. Upstream code: ...
-  Param: ... Request ID: ... Docs: ... Hint: ...`. Segments appear only when
-  present, provider failures are summarized up to three entries, and
-  delimiter-like sequences are escaped.
+  `Error [code]: message [providers: ...] Retry after Ns. Not retryable.
+  Upstream code: ... Param: ... Request ID: ... Docs: ... Hint: ...`.
+  Segments appear only when present, provider failures are summarized up to
+  three entries, and delimiter-like sequences are escaped.
 - `structuredContent.error` with typed fields: `code`, `message`, optional
   `hint`, always `retryable`, and optional `retry_after_seconds`,
   `provider_errors`, `attempts`, `upstream_code`, `request_id`, `param`, and
@@ -252,12 +268,12 @@ Typical tool-error codes are:
 
 | Code | Cause |
 | --- | --- |
-| `invalid_request` | Missing/invalid fields, unknown provider, invalid URL batch, invalid research mode or strategy |
-| `no_providers` | No configured provider can serve the request, or a provider is not configured |
+| `invalid_request` | Missing/invalid fields, unknown provider, selected provider lacks a requested capability, invalid URL batch, or invalid research mode/strategy |
+| `no_providers` | No configured provider can serve the request, or an extract/map provider is not configured |
 | `provider_error` | Every consulted provider or extractor failed; includes `provider_errors[]` or `attempts[]` |
 | `timeout`, `canceled` | Deadline exceeded or request canceled |
-| `invalid_cursor` | Malformed cursor or a query that does not match the cursor |
-| `cursor_expired` | Expired cursor or a missing process-local page snapshot |
+| `invalid_cursor` | Malformed, tampered, wrong-secret, or query-mismatched cursor |
+| `cursor_expired` | Expired cursor, evicted cursor state, or missing process-local page snapshot (including after restart or from another process) |
 | `synthesis_unavailable` | Synthesis requested but not configured (not exposed as a research tool input) |
 | `unavailable` | A tool dependency is not configured, such as the map service |
 | `internal_error` | Recovered panic; sanitized message with retry hint |
@@ -303,7 +319,8 @@ when supplied it must match the cursor's query. Continuations use the page
 size encoded in the cursor and return the next `scraped_pages` slice with the
 original citations, evidence, and provider errors. Cursors are valid for 120s
 and their cursor state and page snapshots live in process-local memory; after
-expiry or a server restart, start a new research call without a cursor.
+expiry, a server restart, or from another process, start a new research call
+without a cursor.
 
 Progress notifications are emitted only when the transport exposes a session
 and the client supplies a progress token (stdio or session-capable

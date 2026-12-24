@@ -161,11 +161,13 @@ last. Omitted configured extractors are unused and log a startup warning; the
 chain runs until one provider returns acceptable content.
 
 Registry capabilities gate `schema`, `prompt`, and JSON output to supporting
-providers (Firecrawl); if none is configured the request fails with `400
-invalid_request`. Softer mismatches (formats, full-page content, `force_fresh`,
-`extraction_depth`) downgrade with warnings.
+providers (Firecrawl); if none is configured the request fails with `503
+no_providers` (an explicitly selected provider lacking the capability returns
+`400 invalid_request`). Softer mismatches (formats, full-page content,
+`force_fresh`, `extraction_depth`) downgrade with warnings.
 
-Defaults are `max_chars` 8000 (max 200000), `formats` `["markdown"]`,
+Defaults are `max_chars` 8000 (max 200000), `formats` `["markdown"]` (or
+`["json"]` when `schema`/`prompt` is set and formats are omitted),
 `only_main_content` true, `force_fresh` false, and aggregate `max_total_chars`
 from the request or `TRELLIS_EXTRACT_MAX_TOTAL_CHARS` (100000, max 1000000).
 `concise` lowers the per-result default to 1200 when no limit is explicit;
@@ -229,8 +231,9 @@ passed through, `mode=auto` mapped to `web`, and `include_answer=true`. The
 provider answer and citations become the research answer and citations; typed
 search errors are preserved and partial failures copy to `provider_errors`.
 
-Phase two deduplicates web URLs, takes the first `scrape_top_n`, and checks the
-remaining budget after a 2s reserve. Under 5s left, it skips scraping, sets
+Phase two deduplicates web URLs, prefers answer-cited URLs that pass the
+request's domain filters and fills remaining slots up to `scrape_top_n` from
+web results, then checks the remaining budget after a 2s reserve. Under 5s left, it skips scraping, sets
 `evidence.partial=true`, and records `Scrape skipped: research time budget
 nearly exhausted` per target. Otherwise it extracts pages concurrently (at most
 4) through `ExtractOne` with `max_chars=50000` and `only_main_content=true`
@@ -321,9 +324,9 @@ state writes through only on change, so healthy calls do not write to SQLite.
 on close; overflow drops with rate-limited warnings. Cost estimation parses
 single and composite provider labels and sums per-call costs.
 
-Response caches, the research page cache, key rotation position, token lookup
-cache, and token rate-limit windows are process-local. Health and breaker
-snapshots survive restarts.
+Response caches, research cursor state and page cache, key rotation position,
+token lookup cache, and token rate-limit windows are process-local. Health and
+breaker snapshots survive restarts.
 
 ### Authentication and admin
 
@@ -407,7 +410,7 @@ same server over stdio. See [mcp.md](mcp.md) and [api.md](api.md).
 | `internal/store` | SQLite schema, migrations, keys, tokens, provider state, request-log queries and pruning. |
 | `internal/tokenauth` | Token extraction and lookup cache, role-aware admin authorization, quota guard, sampled last-used writes. |
 | `internal/telemetry` | Asynchronous batched request-log writer and informational cost estimation. |
-| `internal/cursor`, `reqid`, `cache`, `eval` | Signed cursor codec, request-ID generation and context propagation, sharded generic TTL cache, evaluation model and metrics. |
+| `internal/cursor`, `reqid`, `cache`, `eval` | Short opaque HMAC-authenticated cursor codec with process-local state, request-ID generation and context propagation, sharded generic TTL cache, evaluation model and metrics. |
 
 ## Failure and security model
 

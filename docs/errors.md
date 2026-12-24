@@ -246,8 +246,9 @@ token returns `401 unauthorized`. A valid token returns its `role` and
   `errors[]`, or `scraped_pages[]`.
 - Expected failures return `isError: true` with:
   - one concise text line: `Error [code]: message [providers: ...] Retry after
-    Ns. Upstream code: ... Param: ... Request ID: ... Docs: ... Hint: ...`
-    (metadata segments appear only when present)
+    Ns. Not retryable. Upstream code: ... Param: ... Request ID: ... Docs: ...
+    Hint: ...` (metadata segments appear only when present; `Not retryable.`
+    appears for deterministic configuration/capability/cursor errors)
   - `structuredContent.error`: `{code,message,hint,retryable,
     retry_after_seconds,provider_errors,attempts,upstream_code,request_id,
     param,docs_url}`
