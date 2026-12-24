@@ -404,10 +404,24 @@ func sanitizeAgentHint(rawHint string) string {
 	if hint == "" {
 		return ""
 	}
-	if strings.Contains(strings.ToUpper(hint), "TRELLIS_") {
+	if !strings.Contains(strings.ToUpper(hint), "TRELLIS_") {
+		return hint
+	}
+	kept := make([]string, 0, 2)
+	for _, clause := range strings.FieldsFunc(hint, func(r rune) bool { return r == ',' || r == ';' }) {
+		clause = strings.TrimSpace(clause)
+		if clause == "" || strings.Contains(strings.ToUpper(clause), "TRELLIS_") {
+			continue
+		}
+		kept = append(kept, clause)
+	}
+	if len(kept) == 0 {
 		return ""
 	}
-	return hint
+	out := strings.Join(kept, ", ")
+	out = strings.TrimPrefix(out, "or ")
+	out = strings.TrimPrefix(out, "and ")
+	return strings.TrimSpace(strings.TrimRight(out, ".;,"))
 }
 
 func explicitCapabilityHint(tool, rawHint string) string {

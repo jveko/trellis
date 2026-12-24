@@ -440,9 +440,10 @@ func (p *Provider) mapResponse(
 	}
 	if data.HTTPStatus == http.StatusNotFound || data.HTTPStatus == http.StatusGone {
 		return provider.ExtractResult{}, &provider.HTTPError{
-			Provider: p.Name(),
-			Status:   data.HTTPStatus,
-			Body:     fmt.Sprintf("target returned HTTP %d", data.HTTPStatus),
+			Provider:     p.Name(),
+			Status:       data.HTTPStatus,
+			Body:         fmt.Sprintf("target returned HTTP %d", data.HTTPStatus),
+			TargetStatus: data.HTTPStatus,
 		}
 	}
 	maxChars := q.MaxChars

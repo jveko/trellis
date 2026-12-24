@@ -698,18 +698,21 @@ func (p *Provider) fetchEnvelopeHTTPError(resp fetchResponse, key string) *provi
 		return nil
 	}
 	msg := "fetch failed"
+	targetStatus := 0
 	if resp.PageError != nil {
 		switch {
 		case resp.PageError.HTTPStatusCode != nil && *resp.PageError.HTTPStatusCode > 0:
-			msg = fmt.Sprintf("page HTTP %d: %s", *resp.PageError.HTTPStatusCode, resp.PageError.Message)
+			targetStatus = *resp.PageError.HTTPStatusCode
+			msg = fmt.Sprintf("page HTTP %d: %s", targetStatus, resp.PageError.Message)
 		case strings.TrimSpace(resp.PageError.Message) != "":
 			msg = resp.PageError.Message
 		}
 	}
 	return &provider.HTTPError{
-		Provider:  p.Name(),
-		Body:      provider.RedactKey(msg, key),
-		RequestID: provider.RedactKey(resp.RequestID, key),
+		Provider:     p.Name(),
+		Body:         provider.RedactKey(msg, key),
+		RequestID:    provider.RedactKey(resp.RequestID, key),
+		TargetStatus: targetStatus,
 	}
 }
 

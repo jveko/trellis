@@ -454,8 +454,9 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Target non-2xx responses are host-specific, not provider failures.
+		// Never echo the target response body: error pages may contain large
+		// arbitrary HTML or misleading content.
 		p.breaker.ReleaseProbe()
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		status := resp.StatusCode
 		retryable := status == http.StatusTooManyRequests ||
 			status == http.StatusServiceUnavailable ||
@@ -465,11 +466,12 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 			retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
 		}
 		return provider.ExtractResult{}, &provider.HTTPError{
-			Provider:   p.Name(),
-			Status:     status,
-			Body:       snippetText(snippet),
-			Retryable:  retryable,
-			RetryAfter: retryAfter,
+			Provider:     p.Name(),
+			Status:       status,
+			Body:         fmt.Sprintf("target returned HTTP %d", status),
+			Retryable:    retryable,
+			RetryAfter:   retryAfter,
+			TargetStatus: status,
 		}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, p.maxBodyBytes+1))
@@ -1212,32 +1214,6 @@ func looksLikeHTML(body []byte) bool {
 
 func tagBoundaryByte(c byte) bool {
 	return isASCIIWhitespace(c) || c == '>' || c == '/'
-}
-
-func snippetText(body []byte) string {
-	var b strings.Builder
-	b.Grow(min(len(body), 240))
-	prevSpace := false
-	for _, r := range string(body) {
-		if unicode.IsSpace(r) {
-			if b.Len() > 0 {
-				prevSpace = true
-			}
-			continue
-		}
-		if !unicode.IsPrint(r) {
-			continue
-		}
-		if prevSpace {
-			b.WriteByte(' ')
-			prevSpace = false
-		}
-		b.WriteRune(r)
-		if b.Len() >= 240 {
-			break
-		}
-	}
-	return strings.TrimSpace(b.String())
 }
 
 var blockElements = map[string]struct{}{

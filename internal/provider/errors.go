@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -210,6 +211,46 @@ func classifyHTTPError(e *HTTPError) ErrorInfo {
 		if info.RetryAfterSeconds < 1 {
 			info.RetryAfterSeconds = 1
 		}
+	}
+	if e.TargetStatus > 0 {
+		info.Detail = ""
+		info.StatusCode = e.TargetStatus
+		info.Retryable = e.Retryable
+		switch {
+		case e.TargetStatus == http.StatusNotFound:
+			info.Code = ErrorCodeNotFound
+			info.Message = "target returned HTTP 404"
+			info.Hint = "verify the URL; the target page was not found"
+			info.Retryable = false
+		case e.TargetStatus == http.StatusGone:
+			info.Code = ErrorCodeNotFound
+			info.Message = "target returned HTTP 410"
+			info.Hint = "verify the URL; the target page is no longer available"
+			info.Retryable = false
+		case e.TargetStatus == http.StatusUnauthorized || e.TargetStatus == http.StatusForbidden:
+			info.Code = ErrorCodeInvalidRequest
+			info.Message = fmt.Sprintf("target returned HTTP %d", e.TargetStatus)
+			info.Hint = "the target denied access; try another URL or extraction provider"
+			info.Retryable = false
+		case e.TargetStatus == http.StatusTooManyRequests:
+			info.Code = ErrorCodeRateLimited
+			info.Message = "target returned HTTP 429"
+			info.Hint = "retry later or use another extraction provider"
+		case e.TargetStatus == http.StatusRequestTimeout || e.TargetStatus == http.StatusGatewayTimeout:
+			info.Code = ErrorCodeTimeout
+			info.Message = fmt.Sprintf("target returned HTTP %d", e.TargetStatus)
+			info.Hint = "retry later or use another extraction provider"
+		case e.TargetStatus >= 500:
+			info.Code = ErrorCodeUpstreamUnavailable
+			info.Message = fmt.Sprintf("target returned HTTP %d", e.TargetStatus)
+			info.Hint = "retry later or use another extraction provider"
+		default:
+			info.Code = ErrorCodeInvalidRequest
+			info.Message = fmt.Sprintf("target returned HTTP %d", e.TargetStatus)
+			info.Hint = "verify the URL; the target rejected the request"
+			info.Retryable = false
+		}
+		return info
 	}
 	lower := strings.ToLower(e.Body)
 	status := e.Status

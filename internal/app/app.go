@@ -494,7 +494,7 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 				}
 			}
 			details := tracker.Details(e.name)
-			status.LastError = details.LastError
+			status.LastError = sanitizeHealthLastError(details.LastError)
 			status.LastErrorCode = details.LastErrorCode
 			status.LastStatusCode = details.LastStatusCode
 			status.TotalRequests = details.TotalRequests
@@ -648,6 +648,38 @@ func New(cfg config.Config, version string, logger *slog.Logger) (*App, error) {
 	go application.flushLoop(cfg.StateFlushInterval)
 	success = true
 	return application, nil
+}
+
+const maxHealthLastErrorRunes = 240
+
+// sanitizeHealthLastError removes provider-detail suffixes that may embed raw
+// upstream HTML and bounds the remaining human-readable message.
+func sanitizeHealthLastError(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if i := strings.Index(s, "(provider detail:"); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	var b strings.Builder
+	inTag := false
+	for _, r := range s {
+		switch {
+		case r == '<':
+			inTag = true
+		case r == '>' && inTag:
+			inTag = false
+		case !inTag:
+			b.WriteRune(r)
+		}
+	}
+	s = strings.Join(strings.Fields(b.String()), " ")
+	runes := []rune(s)
+	if len(runes) > maxHealthLastErrorRunes {
+		return string(runes[:maxHealthLastErrorRunes-1]) + "…"
+	}
+	return s
 }
 
 func (a *App) flushLoop(interval time.Duration) {

@@ -536,9 +536,10 @@ func TestNon2xxReturnsNonRetryableHTTPError(t *testing.T) {
 			if !errors.As(err, &httpErr) {
 				t.Fatalf("error = %v, want *provider.HTTPError", err)
 			}
+			wantBody := fmt.Sprintf("target returned HTTP %d", status)
 			if httpErr.Provider != "native" || httpErr.Status != status ||
-				httpErr.Retryable || httpErr.Body != "not found here" {
-				t.Fatalf("HTTPError = %+v, want non-retryable status %d body %q", *httpErr, status, "not found here")
+				httpErr.Retryable || httpErr.Body != wantBody || httpErr.TargetStatus != status {
+				t.Fatalf("HTTPError = %+v, want non-retryable target status %d body %q", *httpErr, status, wantBody)
 			}
 			info := provider.ClassifyError(err)
 			if info.Retryable {

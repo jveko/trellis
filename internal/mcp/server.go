@@ -110,7 +110,7 @@ type searchInput struct {
 	ExactMatch     bool                `json:"exact_match,omitempty" jsonschema:"Prefer exact phrase match."`
 	ForceFresh     bool                `json:"force_fresh,omitempty" jsonschema:"Bypass soft provider caches and the service cache."`
 	IncludeContent bool                `json:"include_content,omitempty" jsonschema:"Return extracted page content when supported."`
-	IncludeAnswer  *bool               `json:"include_answer,omitempty" jsonschema:"Request a provider-supplied answer when supported. Omit for the service default (enabled unless verify or explicit provider selection suppresses it); false always suppresses the answer."`
+	IncludeAnswer  *bool               `json:"include_answer,omitempty" jsonschema:"Request a provider-supplied answer when supported. Omit for the service default (enabled unless verify suppresses it; explicit provider or providers selections skip automatic enrichment from other providers but selected providers may still supply their own answer); false always suppresses the answer."`
 }
 
 type extractURLInput struct {
@@ -296,7 +296,7 @@ func NewServer(opts Options) *sdk.Server {
 			"Do not use search to read a known URL's full content — use extract_url instead; do not use search to collect multi-source scraped evidence — use research instead. " +
 			"Routing precedence: an explicit non-auto provider selects that provider (and may fall back to the priority chain if it fails); otherwise an explicit providers allowlist (with provider omitted or auto) fans out across those providers; otherwise mode, intent, and query analysis choose routing. Do not combine an explicit non-auto provider with a non-empty providers list. " +
 			"Strategies: auto resolves from mode and intent; fast (1 provider + snippets); balanced (2-provider blend); verify (3-provider corroboration with counts and the answer suppressed). deep and max are not available over MCP. " +
-			"Defaults: mode=auto, intent=auto, strategy=auto, provider=auto, max_results=5. include_answer omits for the service default (enabled unless verify or explicit provider selection suppresses it); false always suppresses the answer. " +
+			"Defaults: mode=auto, intent=auto, strategy=auto, provider=auto, max_results=5. include_answer omits for the service default (enabled unless verify suppresses it; explicit provider or providers selections skip automatic enrichment from other providers but selected providers may still supply their own answer); false always suppresses the answer. " +
 			"include_domains/exclude_domains filter results and citations. " +
 			"On failure returns isError=true with structuredContent.error (code, message, hint, retryable, retry_after_seconds, param) and structuredContent.error.provider_errors.",
 		InputSchema:  buildSearchInputSchema(sets),
@@ -632,7 +632,7 @@ func NewServer(opts Options) *sdk.Server {
 	sdk.AddTool(server, &sdk.Tool{
 		Name:  "trellis_health",
 		Title: "Health Check",
-		Description: "Check Trellis server health, configured provider status, and effective capabilities for search, extraction, map, and research. Use after failures or to inspect configured providers and capabilities; not a routine status call. " +
+		Description: "Check Trellis server health, configured provider status, and effective capabilities for search, extraction, and map (research uses the search and extraction capabilities). Use after failures or to inspect configured providers and capabilities; not a routine status call. " +
 			"healthy is true only when at least one provider is configured and every provider status is healthy; configured_providers counts configured providers and capabilities lists configured healthy providers per capability (non-empty arrays always present). " +
 			"Do not use trellis_health for normal queries — use search, extract_url, trellis_map, or research instead.",
 		InputSchema:  schemaFor[healthInput](),

@@ -495,7 +495,11 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	// would affect provider breaker/key health accounting.
 	targetErr := provider.RedactKey(scrapeTargetError(resp.Data.Metadata.StatusCode, string(resp.Data.Metadata.Error)), usedKey)
 	if targetErr != "" && (resp.Data.Metadata.StatusCode >= 400 || strings.TrimSpace(content) == "") {
-		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: targetErr}
+		return provider.ExtractResult{}, &provider.HTTPError{
+			Provider:     p.Name(),
+			Body:         targetErr,
+			TargetStatus: resp.Data.Metadata.StatusCode,
+		}
 	}
 	if strings.TrimSpace(content) == "" {
 		return provider.ExtractResult{}, &provider.HTTPError{Provider: p.Name(), Body: "empty content"}

@@ -518,9 +518,13 @@ func (a *Aggregator) executeExplicit(
 	}
 
 	label := strings.Join(names, "+")
+	providerUsed := label
+	if len(names) > 1 {
+		providerUsed = "blended(" + label + ")"
+	}
 	return &Response{
 		Query:        p.query,
-		ProviderUsed: "blended(" + label + ")",
+		ProviderUsed: providerUsed,
 		Results:      fused,
 		Answer:       answer,
 		Citations:    multiLegCitationsWithPriority(legs, answerLeg),

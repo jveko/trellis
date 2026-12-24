@@ -482,7 +482,7 @@ func TestFormatHealthMarkdownContract(t *testing.T) {
 		}
 		md := formatHealthMarkdown(result)
 		for _, want := range []string{
-			"❌ **arxiv**: ok (0 keys)",
+			"❌ **arxiv**: ok (keyless)",
 			"  - Status: ok",
 			"  - Circuit state: open",
 			"**Configured:** 1",

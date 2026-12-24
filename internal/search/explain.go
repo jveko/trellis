@@ -79,11 +79,15 @@ func (a *Aggregator) Explain(ctx context.Context, req Request) (*RouteExplanatio
 		if len(names) == 0 {
 			return nil, ErrNoProviders
 		}
+		providerLabel := names[0]
+		if len(names) > 1 {
+			providerLabel = "blended(" + strings.Join(names, "+") + ")"
+		}
 		return &RouteExplanation{
 			Query:          p.query,
 			Intent:         intent,
 			Strategy:       strategy,
-			Provider:       "blended(" + strings.Join(names, "+") + ")",
+			Provider:       providerLabel,
 			Reason:         "Explicit providers",
 			IncludeContent: p.includeContent || strategy == "deep",
 			BlendProviders: names,

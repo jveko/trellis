@@ -125,8 +125,9 @@ suppresses it); `false` always suppresses answers. Search inputs do not include
 social or X handle filters. Auto routes may enrich a missing answer from the
 next healthy answer-capable provider; explicit `provider` or `providers`
 selections skip automatic answer enrichment, so an answer is returned only when
-a selected provider supplies one (a single explicit `provider` can still fall
-back to the priority chain if it fails). Citation entries list the answer
+a selected provider supplies one (selected providers may still return their own
+answer; a single explicit `provider` can still fall back to the priority chain
+if it fails). Citation entries list the answer
 provider's citations first, domain filters apply to citations as well as
 results, and answer citation markers are remapped or removed when entries are
 filtered.
@@ -319,8 +320,10 @@ Markdown renders one status line per provider using `IsHealthy()` for icons
 when a configured provider is unhealthy (status, circuit state, quota-exhausted
 time, no available keys, last error code/time), `**Configured:** N`, the
 `**Healthy:**` verdict, and `**Capabilities:**` lines for Search, Extract, and
-Map. Use health to inspect configured providers and capabilities or after
-failures, not as a routine query.
+Map. Keyless providers (`native`, `arxiv`) render `(keyless)` instead of a key
+count. Health describes search, extraction, and map capabilities; research uses
+the search and extraction capabilities. Use health to inspect configured
+providers and capabilities or after failures, not as a routine query.
 
 ## Schemas and enums
 

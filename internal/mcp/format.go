@@ -567,11 +567,12 @@ func formatHealthMarkdown(result HealthResult) string {
 		case p.IsHealthy():
 			icon = "✅"
 		}
-		keys := p.AvailableKeys
-		if p.Name == "native" {
-			keys = 0
+		info, known := provider.ProviderInfoByName(p.Name)
+		if known && info.Keyless {
+			fmt.Fprintf(&b, "%s **%s**: %s (keyless)\n", icon, p.Name, p.Status)
+		} else {
+			fmt.Fprintf(&b, "%s **%s**: %s (%d keys)\n", icon, p.Name, p.Status, p.AvailableKeys)
 		}
-		fmt.Fprintf(&b, "%s **%s**: %s (%d keys)\n", icon, p.Name, p.Status, keys)
 		if p.Configured && !p.IsHealthy() {
 			writeProviderHealthReasons(&b, p)
 		}

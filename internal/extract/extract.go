@@ -1533,8 +1533,8 @@ func (a *Aggregator) runProviders(
 			info := provider.ErrorInfo{
 				Provider: "native",
 				Code:     provider.ErrorCodeNotFound,
-				Message:  fmt.Sprintf("target returned HTTP %d", status),
-				Hint:     "verify the URL; not-found pages are rejected before running hosted extractors",
+				Message:  fmt.Sprintf("status preflight: target returned HTTP %d", status),
+				Hint:     "verify the URL; not-found pages are rejected by status preflight before running hosted extractors",
 			}
 			return nil, newProviderFailures([]provider.ErrorInfo{info})
 		}

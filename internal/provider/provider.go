@@ -34,6 +34,11 @@ type HTTPError struct {
 	UpstreamCode string
 	RequestID    string
 	Param        string
+	// TargetStatus is set when the upstream reported an HTTP error from the
+	// target page itself (rather than from the provider API). It lets
+	// classification produce safe target-oriented guidance without making
+	// provider retry/breaker logic treat the target status as an API fault.
+	TargetStatus int
 }
 
 // Unwrap maps an HTTPError to the matching typed sentinel so callers can use

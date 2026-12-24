@@ -1961,7 +1961,7 @@ func TestHealthTool(t *testing.T) {
 			"## Health: Trellis",
 			"✅ **tavily**: ok (2 keys)",
 			"⚪ **firecrawl**: not_configured (0 keys)",
-			"✅ **native**: ok (0 keys)",
+			"✅ **native**: ok (keyless)",
 			"**Healthy:** Yes",
 		} {
 			if !strings.Contains(text, wantSub) {
@@ -4713,6 +4713,44 @@ func TestClassifyToolErrorCapabilityCodes(t *testing.T) {
 	})
 	if preserved.Code != "invalid_request" || preserved.Param != "urls" || preserved.Hint != "provide a valid http(s) URL" {
 		t.Fatalf("safe invalid request hint = %+v, want param and hint preserved", preserved)
+	}
+}
+
+func TestSanitizeAgentHintClauses(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "private target keeps public url guidance",
+			raw:  "use a public http(s) URL, or set TRELLIS_ALLOW_PRIVATE_IPS=true to allow private targets",
+			want: "use a public http(s) URL",
+		},
+		{
+			name: "schema capability keeps retry without schema guidance",
+			raw:  `configure and use "firecrawl" with TRELLIS_FIRECRAWL_API_KEY for schema/prompt/json extraction, or retry without schema/prompt/json`,
+			want: "retry without schema/prompt/json",
+		},
+		{
+			name: "operator-only hint falls back empty",
+			raw:  "set TRELLIS_FIRECRAWL_API_KEY in the deployment to use Firecrawl",
+			want: "",
+		},
+		{
+			name: "safe hint unchanged",
+			raw:  "provide a valid http(s) URL",
+			want: "provide a valid http(s) URL",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := sanitizeAgentHint(tc.raw); got != tc.want {
+				t.Fatalf("sanitizeAgentHint(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
 	}
 }
 

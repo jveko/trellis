@@ -107,6 +107,12 @@ HTTP status itself (You.com), a bounded native HEAD status probe (confirmed by
 GET for 404/410) rejects missing targets as per-URL `not_found` before hosted
 extraction; probe errors and other statuses proceed normally.
 
+Target HTTP errors returned by extractors (for example native 404/410, Jina
+target 404/410, Firecrawl metadata status codes, and Epochal page errors) are
+classified as target errors with messages such as `target returned HTTP 404`,
+target-oriented hints, and no echoed upstream body/HTML. Provider-API errors
+remain classified separately.
+
 `extract` results include `json` as a raw JSON value, not a quoted string, when
 a schema or prompt extraction returns structured output.
 

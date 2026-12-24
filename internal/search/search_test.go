@@ -847,7 +847,7 @@ func TestSearchAnswerEnrichment(t *testing.T) {
 			wantProvider string
 		}{
 			{name: "explicit singular", req: search.Request{Query: "q", Provider: "epochal"}, wantProvider: "epochal"},
-			{name: "explicit plural", req: search.Request{Query: "q", Providers: []string{"epochal"}}, wantProvider: "blended(epochal)"},
+			{name: "explicit plural", req: search.Request{Query: "q", Providers: []string{"epochal"}}, wantProvider: "epochal"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1615,8 +1615,8 @@ func TestSearchExplicitProvidersFanOut(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
-		if resp.ProviderUsed != "blended(alpha)" {
-			t.Fatalf("ProviderUsed = %q, want blended(alpha)", resp.ProviderUsed)
+		if resp.ProviderUsed != "alpha" {
+			t.Fatalf("ProviderUsed = %q, want alpha", resp.ProviderUsed)
 		}
 		if alpha.Calls() != 1 || beta.Calls() != 0 {
 			t.Fatalf("calls alpha=%d beta=%d, want alpha=1 beta=0", alpha.Calls(), beta.Calls())
@@ -5659,15 +5659,15 @@ func TestSearchSingularProviderPrecedenceAndMaxValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("plural Explain() error = %v", err)
 		}
-		if pluralExp.Provider != "blended(firecrawl)" || !slices.Equal(pluralExp.BlendProviders, []string{"firecrawl"}) {
-			t.Fatalf("plural Explain() = %+v, want blended(firecrawl)", pluralExp)
+		if pluralExp.Provider != "firecrawl" || !slices.Equal(pluralExp.BlendProviders, []string{"firecrawl"}) {
+			t.Fatalf("plural Explain() = %+v, want firecrawl", pluralExp)
 		}
 		pluralResp, err := agg.Search(context.Background(), autoPlural)
 		if err != nil {
 			t.Fatalf("plural Search() error = %v", err)
 		}
-		if pluralResp.ProviderUsed != "blended(firecrawl)" {
-			t.Fatalf("plural ProviderUsed = %q, want blended(firecrawl)", pluralResp.ProviderUsed)
+		if pluralResp.ProviderUsed != "firecrawl" {
+			t.Fatalf("plural ProviderUsed = %q, want firecrawl", pluralResp.ProviderUsed)
 		}
 		if tavily.Calls() != 1 || firecrawl.Calls() != 2 {
 			t.Fatalf("calls after auto plural tavily=%d firecrawl=%d, want 1/2", tavily.Calls(), firecrawl.Calls())
@@ -7036,8 +7036,8 @@ func TestSearchExplicitProvidersSkipsUnconfigured(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
 		}
-		if resp.ProviderUsed != "blended(alpha)" {
-			t.Fatalf("ProviderUsed = %q, want blended(alpha)", resp.ProviderUsed)
+		if resp.ProviderUsed != "alpha" {
+			t.Fatalf("ProviderUsed = %q, want alpha", resp.ProviderUsed)
 		}
 		if alpha.Calls() != 1 || beta.Calls() != 0 {
 			t.Fatalf("calls alpha=%d beta=%d, want alpha=1 beta=0", alpha.Calls(), beta.Calls())

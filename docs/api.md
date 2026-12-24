@@ -312,6 +312,9 @@ and `ok` even with no provider keys. Optional details include `last_error`,
 `last_error_code`, `last_error_at`, `rate_limited_at`, `quota_exhausted_at`,
 `last_status_code`, `total_requests`, `error_count`, and `rate_limit_count`.
 `circuit_state` is reported when the provider exposes breaker state.
+`last_error` is sanitized and bounded before health output: provider-detail
+suffixes that may embed raw upstream HTML are removed, remaining markup is
+stripped, and long messages are truncated.
 
 `healthy` is true only when every provider status is `ok` or
 `not_configured`, no circuit is open, and no provider has a recorded quota
