@@ -18,19 +18,22 @@ import (
 
 const (
 	// DefaultBaseURL is the production Parallel API endpoint.
-	DefaultBaseURL      = "https://api.parallel.ai"
-	defaultMaxResults   = 10
-	maxSearchResults    = 20
-	defaultMaxChars     = 8000
-	excerptMaxChars     = 2000
-	maxQueryChars       = 200
-	maxQueryWords       = 6
-	maxObjectiveChars   = 5000
-	includeContentChars = 50000
-	maxDomainEntries    = 200
-	minFetchMaxAgeSecs  = 600
-	searchMaxAttempts   = 3
-	extractMaxAttempts  = 2
+	DefaultBaseURL    = "https://api.parallel.ai"
+	defaultMaxResults = 10
+	maxSearchResults  = 20
+	defaultMaxChars   = 8000
+	excerptMaxChars   = 2000
+	// truncationProbeExtra asks for slightly more than the caller's cap so
+	// local truncation can detect that upstream content was clipped.
+	truncationProbeExtra = 16
+	maxQueryChars        = 200
+	maxQueryWords        = 6
+	maxObjectiveChars    = 5000
+	includeContentChars  = 50000
+	maxDomainEntries     = 200
+	minFetchMaxAgeSecs   = 600
+	searchMaxAttempts    = 3
+	extractMaxAttempts   = 2
 	// defaultMode avoids Parallel's expensive upstream default ("advanced")
 	// when no SearchDepth is provided, favoring latency and cost balance.
 	defaultMode = "fast"
@@ -650,7 +653,7 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	}
 	advanced := extractAdvancedSettings{
 		ExcerptSettings: excerptSettings{MaxCharsPerResult: excerptMaxChars},
-		FullContent:     fullContentSettings{MaxCharsPerResult: maxChars},
+		FullContent:     fullContentSettings{MaxCharsPerResult: maxChars + truncationProbeExtra},
 	}
 	if q.ForceFresh {
 		advanced.FetchPolicy = forceFreshFetchPolicy()

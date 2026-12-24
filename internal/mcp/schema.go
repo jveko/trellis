@@ -20,6 +20,8 @@ var (
 	searchDepthValues    = []string{"basic", "advanced", "fast", "ultra-fast", "auto", "lite", "deep", "deep-lite", "deep-reasoning", "instant"}
 	responseFormatValues = []string{"auto", "concise", "full"}
 	researchStrategyVals = []string{"auto", "fast", "balanced", "verify", "deep"}
+	extractionDepthVals  = []string{"auto", "basic", "advanced", "deep"}
+	datePattern          = `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`
 )
 
 func schemaFor[T any]() *jsonschema.Schema {
@@ -36,6 +38,41 @@ func setEnum(schema *jsonschema.Schema, field string, values []string) {
 		panic(fmt.Sprintf("mcp: input schema missing property %q", field))
 	}
 	prop.Enum = stringEnum(values)
+}
+
+func setBounds(schema *jsonschema.Schema, field string, minimum, maximum *int) {
+	prop, ok := schema.Properties[field]
+	if !ok {
+		panic(fmt.Sprintf("mcp: input schema missing property %q", field))
+	}
+	if minimum != nil {
+		v := float64(*minimum)
+		prop.Minimum = &v
+	}
+	if maximum != nil {
+		v := float64(*maximum)
+		prop.Maximum = &v
+	}
+}
+
+func setBoundsRange(schema *jsonschema.Schema, field string, minimum, maximum int) {
+	setBounds(schema, field, &minimum, &maximum)
+}
+
+func setMaxItems(schema *jsonschema.Schema, field string, maximum int) {
+	prop, ok := schema.Properties[field]
+	if !ok {
+		panic(fmt.Sprintf("mcp: input schema missing property %q", field))
+	}
+	prop.MaxItems = &maximum
+}
+
+func setPattern(schema *jsonschema.Schema, field, pattern string) {
+	prop, ok := schema.Properties[field]
+	if !ok {
+		panic(fmt.Sprintf("mcp: input schema missing property %q", field))
+	}
+	prop.Pattern = pattern
 }
 
 func setItemEnum(schema *jsonschema.Schema, field string, values []string) {
@@ -83,6 +120,9 @@ func buildSearchInputSchema() *jsonschema.Schema {
 	setEnum(schema, "time_range", timeRangeValues)
 	setEnum(schema, "search_depth", searchDepthValues)
 	setEnum(schema, "response_format", responseFormatValues)
+	setBoundsRange(schema, "max_results", 1, search.MaxResultsLimit)
+	setPattern(schema, "from_date", datePattern)
+	setPattern(schema, "to_date", datePattern)
 	return schema
 }
 
@@ -102,6 +142,10 @@ func buildExtractInputSchema() *jsonschema.Schema {
 	schema := schemaFor[extractURLInput]()
 	setEnum(schema, "provider", extractProviderValues())
 	setItemEnum(schema, "providers", extractProviderChainValues())
+	setEnum(schema, "extraction_depth", extractionDepthVals)
+	setMaxItems(schema, "urls", extract.MaxURLs)
+	setBoundsRange(schema, "max_chars", 1, extract.MaxCharsLimit)
+	setBoundsRange(schema, "max_total_chars", 1, extract.MaxTotalCharsLimit)
 	return schema
 }
 
@@ -138,6 +182,7 @@ func buildMapInputSchema() *jsonschema.Schema {
 	schema := schemaFor[mapInput]()
 	setEnum(schema, "provider", mapProviderValues())
 	setItemEnum(schema, "providers", provider.MapProviders())
+	setBoundsRange(schema, "max_results", 1, 100)
 	return schema
 }
 
@@ -146,5 +191,10 @@ func buildResearchInputSchema() *jsonschema.Schema {
 	setEnum(schema, "mode", searchModeValues)
 	setEnum(schema, "intent", searchIntentValues)
 	setEnum(schema, "strategy", researchStrategyVals)
+	setBoundsRange(schema, "web_max_results", 1, 20)
+	setBoundsRange(schema, "scrape_top_n", 1, 10)
+	setBoundsRange(schema, "page_size", 1, 10)
+	setPattern(schema, "from_date", datePattern)
+	setPattern(schema, "to_date", datePattern)
 	return schema
 }

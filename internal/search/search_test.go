@@ -455,6 +455,7 @@ func TestDedupeCitations(t *testing.T) {
 	}
 	list2 := []provider.Citation{
 		{URL: "https://EXAMPLE.test/p#frag", Title: "Third", Snippet: "s3"},
+		{URL: "https://www.example.test/p/", Title: "WWW Duplicate", Snippet: "s4"},
 		{URL: "https://other.test/a", Title: "Other", Snippet: "so"},
 	}
 	got := search.DedupeCitations(nil, list1, list2, nil)
@@ -731,10 +732,10 @@ func TestSearchAnswerEnrichment(t *testing.T) {
 			t.Fatalf("results = %+v, want primary epochal results unchanged", resp.Results)
 		}
 		wantCitations := []provider.Citation{
-			{Title: "Primary A", URL: "https://a.test/page?utm_source=epochal", Snippet: "primary a"},
-			{Title: "Primary B", URL: "https://b.test/page", Snippet: "primary b"},
+			{Title: "Exa A Duplicate", URL: "https://A.test/page/", Snippet: "dup a"},
 			{Title: "Exa C", URL: "https://c.test/page", Snippet: "exa c"},
 			{Title: "Exa D", URL: "https://d.test/page", Snippet: "exa d"},
+			{Title: "Primary B", URL: "https://b.test/page", Snippet: "primary b"},
 		}
 		if !slices.Equal(resp.Citations, wantCitations) {
 			t.Fatalf("citations = %+v, want %+v", resp.Citations, wantCitations)
@@ -786,8 +787,8 @@ func TestSearchAnswerEnrichment(t *testing.T) {
 			t.Fatalf("response provider/answer = %q/%q, want epochal/exa synthesized answer", resp.ProviderUsed, resp.Answer)
 		}
 		want := []provider.Citation{
-			{Title: "Primary", URL: "https://primary.test/page", Snippet: fullQualitySnippet},
 			{Title: "Exa Result", URL: "https://exa.test/page", Snippet: fullQualitySnippet},
+			{Title: "Primary", URL: "https://primary.test/page", Snippet: fullQualitySnippet},
 		}
 		if !slices.Equal(resp.Citations, want) {
 			t.Fatalf("Citations = %+v, want %+v", resp.Citations, want)
@@ -7081,4 +7082,67 @@ func TestSearchExplicitProvidersSkipsUnconfigured(t *testing.T) {
 			t.Fatalf("calls alpha=%d beta=%d, want alpha=0 beta=1", alpha.Calls(), beta.Calls())
 		}
 	})
+}
+
+func TestFilterCitationsByDomainsAndRemapAnswer(t *testing.T) {
+	t.Parallel()
+	citations := []provider.Citation{
+		{URL: "https://go.dev/ref"},
+		{URL: "https://uradical.io/post"},
+		{URL: "https://blog.go.dev/release"},
+		{URL: "https://uradical.io/other"},
+	}
+	kept, remap := search.FilterCitationsByDomains(citations, []string{"go.dev"}, nil)
+	if len(kept) != 2 || kept[0].URL != "https://go.dev/ref" || kept[1].URL != "https://blog.go.dev/release" {
+		t.Fatalf("kept citations = %+v, want go.dev and subdomain", kept)
+	}
+	if remap[1] != 1 || remap[3] != 2 || len(remap) != 2 {
+		t.Fatalf("remap = %v, want {1:1, 3:2}", remap)
+	}
+	answer := "Go release [1][2][3] and multi [1, 2]."
+	got := search.RemapAnswerCitations(answer, len(citations), remap)
+	want := "Go release [1][2] and multi [1]."
+	if got != want {
+		t.Fatalf("remapped answer = %q, want %q", got, want)
+	}
+
+	excluded, _ := search.FilterCitationsByDomains(citations, nil, []string{"uradical.io"})
+	if len(excluded) != 2 || excluded[0].URL != "https://go.dev/ref" || excluded[1].URL != "https://blog.go.dev/release" {
+		t.Fatalf("excluded citations = %+v, want go.dev entries only", excluded)
+	}
+}
+
+func TestSearchFiltersAnswerCitationsAndRemapsMarkers(t *testing.T) {
+	t.Parallel()
+	exa := &stubProvider{name: "exa", fn: func(context.Context, provider.SearchQuery) (provider.SearchOutput, error) {
+		return provider.SearchOutput{
+			Results: []provider.SearchResult{
+				{URL: "https://go.dev/ref", Title: "Go", Snippet: fullQualitySnippet},
+				{URL: "https://other.test/page", Title: "Other", Snippet: fullQualitySnippet},
+			},
+			Answer: "Go 1.27 is supported [1][2][3].",
+			Citations: []provider.Citation{
+				{URL: "https://go.dev/ref", Title: "Go"},
+				{URL: "https://other.test/page", Title: "Other"},
+				{URL: "https://go.dev/blog/release", Title: "Blog"},
+			},
+		}, nil
+	}}
+	agg := search.NewAggregator([]provider.SearchProvider{exa}, search.Options{
+		Timeout:  time.Second,
+		Priority: []string{"exa"},
+	})
+	resp, err := agg.Search(context.Background(), search.Request{
+		Query:          "go release",
+		IncludeDomains: provider.StringList{"go.dev"},
+	})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	if len(resp.Citations) != 2 || resp.Citations[0].URL != "https://go.dev/ref" || resp.Citations[1].URL != "https://go.dev/blog/release" {
+		t.Fatalf("citations = %+v, want filtered go.dev citations", resp.Citations)
+	}
+	if resp.Answer != "Go 1.27 is supported [1][2]." {
+		t.Fatalf("answer = %q, want remapped citation markers", resp.Answer)
+	}
 }

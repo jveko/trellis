@@ -2568,12 +2568,12 @@ func TestExtractCapabilityNegotiation(t *testing.T) {
 				if resp != nil {
 					t.Fatalf("response = %+v, want nil", resp)
 				}
-				var inv *extract.InvalidRequestError
-				if !errors.As(err, &inv) {
-					t.Fatalf("error = %v, want *InvalidRequestError", err)
+				var capErr *extract.CapabilityError
+				if !errors.As(err, &capErr) || !errors.Is(err, extract.ErrNoProviders) {
+					t.Fatalf("error = %v, want *CapabilityError wrapping ErrNoProviders", err)
 				}
-				if !strings.Contains(inv.Message, "firecrawl") || !strings.Contains(inv.Message, tc.want) {
-					t.Fatalf("error = %q, want capability %q and actionable firecrawl hint", inv.Message, tc.want)
+				if !strings.Contains(capErr.Message, tc.want) || !strings.Contains(capErr.Hint(), "firecrawl") {
+					t.Fatalf("error = %+v, want capability %q and actionable firecrawl hint", capErr, tc.want)
 				}
 			})
 		}
@@ -2585,11 +2585,12 @@ func TestExtractCapabilityNegotiation(t *testing.T) {
 		_, err := agg.Extract(context.Background(), explicit)
 		var inv *extract.InvalidRequestError
 		if !errors.As(err, &inv) || !strings.Contains(inv.Message, `provider "native"`) ||
-			!strings.Contains(inv.Message, "schema") || !strings.Contains(inv.Message, "firecrawl") {
+			!strings.Contains(inv.Message, "schema") || !strings.Contains(inv.Hint(), "firecrawl") {
 			t.Fatalf("explicit error = %v, want actionable capability error", err)
 		}
-		if _, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{Schema: schema}); !errors.As(err, &inv) {
-			t.Fatalf("ExtractOne error = %v, want *InvalidRequestError", err)
+		var capErr *extract.CapabilityError
+		if _, err := agg.ExtractOne(context.Background(), pageURL, extract.ExtractOptions{Schema: schema}); !errors.As(err, &capErr) {
+			t.Fatalf("ExtractOne error = %v, want *CapabilityError", err)
 		}
 	})
 
@@ -2597,15 +2598,16 @@ func TestExtractCapabilityNegotiation(t *testing.T) {
 		t.Parallel()
 		agg := extract.NewAggregator([]provider.ExtractProvider{&stubExtractProvider{name: "native"}}, time.Second, 0, 16)
 		_, err := agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Provider: "firecrawl"})
-		var unknown *extract.UnknownProviderError
-		if !errors.As(err, &unknown) || unknown.Name != "firecrawl" ||
+		var capErr *extract.CapabilityError
+		if !errors.As(err, &capErr) || !errors.Is(err, extract.ErrNoProviders) ||
 			!strings.Contains(err.Error(), "not configured") || strings.Contains(err.Error(), "unknown") {
 			t.Fatalf("unconfigured error = %v", err)
 		}
 		_, err = agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Providers: []string{"firecrawl"}})
-		if !errors.As(err, &unknown) || !strings.Contains(err.Error(), "not configured") {
+		if !errors.As(err, &capErr) || !errors.Is(err, extract.ErrNoProviders) || !strings.Contains(err.Error(), "not configured") {
 			t.Fatalf("unconfigured filter error = %v", err)
 		}
+		var unknown *extract.UnknownProviderError
 		_, err = agg.Extract(context.Background(), extract.Request{URLs: []string{pageURL}, Provider: "nope"})
 		if !errors.As(err, &unknown) || unknown.Name != "nope" ||
 			!strings.Contains(err.Error(), `unknown extract provider "nope"`) {
@@ -2966,8 +2968,8 @@ func TestMapSelectionFilterFailoverAndErrors(t *testing.T) {
 		if resp != nil {
 			t.Fatalf("response = %+v, want nil", resp)
 		}
-		var inv *extract.InvalidRequestError
-		if !errors.As(err, &inv) || !strings.Contains(inv.Message, "force_fresh") || !strings.Contains(inv.Message, "firecrawl") {
+		var capErr *extract.CapabilityError
+		if !errors.As(err, &capErr) || !strings.Contains(capErr.Message, "force_fresh") || !strings.Contains(capErr.Hint(), "firecrawl") {
 			t.Fatalf("error = %v, want actionable capability error", err)
 		}
 		if len(tavilyStub.Queries()) != 0 {
@@ -2996,8 +2998,8 @@ func TestMapSelectionFilterFailoverAndErrors(t *testing.T) {
 		if resp != nil {
 			t.Fatalf("response = %+v, want nil", resp)
 		}
-		var inv *extract.InvalidRequestError
-		if !errors.As(err, &inv) || !strings.Contains(inv.Message, "include_subdomains") || !strings.Contains(inv.Message, "firecrawl") {
+		var capErr *extract.CapabilityError
+		if !errors.As(err, &capErr) || !strings.Contains(capErr.Message, "include_subdomains") || !strings.Contains(capErr.Hint(), "firecrawl") {
 			t.Fatalf("error = %v, want actionable include_subdomains capability error", err)
 		}
 		if len(tavilyStub.Queries()) != 0 {
@@ -3860,10 +3862,10 @@ func TestExtractConfiguredPredicateSkipsUnconfigured(t *testing.T) {
 		if resp != nil {
 			t.Fatalf("Extract() response = %+v, want nil", resp)
 		}
-		var unknown *extract.UnknownProviderError
-		if !errors.As(err, &unknown) || unknown.Name != "firecrawl" ||
+		var capErr *extract.CapabilityError
+		if !errors.As(err, &capErr) || !errors.Is(err, extract.ErrNoProviders) ||
 			!strings.Contains(err.Error(), "not configured") || strings.Contains(err.Error(), "unknown") {
-			t.Fatalf("Extract() error = %v, want UnknownProviderError firecrawl not configured", err)
+			t.Fatalf("Extract() error = %v, want unconfigured capability error", err)
 		}
 		if fireCalls.Load() != 0 || tavCalls.Load() != 0 || nativeCalls.Load() != 0 {
 			t.Fatalf("calls firecrawl=%d tavily=%d native=%d, want 0", fireCalls.Load(), tavCalls.Load(), nativeCalls.Load())
@@ -3902,16 +3904,16 @@ func TestExtractConfiguredPredicateSkipsUnconfigured(t *testing.T) {
 		if resp, err := agg.Extract(ctx, extract.Request{URLs: []string{pageURL}, Providers: []string{"firecrawl"}}); resp != nil {
 			t.Fatalf("Extract() response = %+v, want nil", resp)
 		} else {
-			var unknown *extract.UnknownProviderError
-			if !errors.As(err, &unknown) || unknown.Name != "firecrawl" ||
+			var capErr *extract.CapabilityError
+			if !errors.As(err, &capErr) || !errors.Is(err, extract.ErrNoProviders) ||
 				!strings.Contains(err.Error(), "not configured") || strings.Contains(err.Error(), "unknown") {
-				t.Fatalf("Extract(filter) error = %v, want UnknownProviderError firecrawl not configured", err)
+				t.Fatalf("Extract(filter) error = %v, want unconfigured capability error", err)
 			}
 		}
 		_, err := agg.ExtractOne(ctx, pageURL, extract.ExtractOptions{Providers: []string{"firecrawl"}})
-		var unknown *extract.UnknownProviderError
-		if !errors.As(err, &unknown) || unknown.Name != "firecrawl" || !strings.Contains(err.Error(), "not configured") {
-			t.Fatalf("ExtractOne(filter) error = %v, want UnknownProviderError firecrawl not configured", err)
+		var capErr *extract.CapabilityError
+		if !errors.As(err, &capErr) || !errors.Is(err, extract.ErrNoProviders) || !strings.Contains(err.Error(), "not configured") {
+			t.Fatalf("ExtractOne(filter) error = %v, want unconfigured capability error", err)
 		}
 		if fireCalls.Load() != 0 || tavCalls.Load() != 0 || nativeCalls.Load() != 0 {
 			t.Fatalf("calls after rejected filters firecrawl=%d tavily=%d native=%d, want 0", fireCalls.Load(), tavCalls.Load(), nativeCalls.Load())
@@ -4018,10 +4020,10 @@ func TestMapConfiguredPredicate(t *testing.T) {
 		if resp != nil {
 			t.Fatalf("Map(%+v) response = %+v, want nil", req, resp)
 		}
-		var unknown *extract.UnknownProviderError
-		if !errors.As(err, &unknown) || unknown.Name != "firecrawl" ||
+		var capErr *extract.CapabilityError
+		if !errors.As(err, &capErr) || !errors.Is(err, extract.ErrNoProviders) ||
 			!strings.Contains(err.Error(), "not configured") || strings.Contains(err.Error(), "unknown") {
-			t.Fatalf("Map(%+v) error = %v, want UnknownProviderError firecrawl not configured", req, err)
+			t.Fatalf("Map(%+v) error = %v, want unconfigured capability error", req, err)
 		}
 	}
 	if len(firecrawl.Queries()) != 0 || len(tavily.Queries()) != 0 {
@@ -4054,8 +4056,8 @@ func TestMapConfiguredPredicate(t *testing.T) {
 	if _, err := agg.Map(ctx, extract.MapRequest{URL: targetURL, Provider: "firecrawl"}); err == nil {
 		t.Fatal("Map(explicit unconfigured firecrawl) error = nil, want UnknownProviderError")
 	} else {
-		var unknown *extract.UnknownProviderError
-		if !errors.As(err, &unknown) || unknown.Name != "firecrawl" || !strings.Contains(err.Error(), "not configured") {
+		var capErr *extract.CapabilityError
+		if !errors.As(err, &capErr) || !errors.Is(err, extract.ErrNoProviders) || !strings.Contains(err.Error(), "not configured") {
 			t.Fatalf("Map(explicit unconfigured firecrawl) error = %v, want not configured", err)
 		}
 	}

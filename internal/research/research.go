@@ -349,6 +349,7 @@ func (a *Aggregator) Research(ctx context.Context, req Request) (*Response, erro
 		ScrapeTopN:     scrapeTopN,
 	}
 	finish := func(full *Response) (*Response, error) {
+		full = finalizeResearchCitationFilters(full, req.IncludeDomains, req.ExcludeDomains)
 		resp, err := a.paginate(full, basis, pageSize)
 		if err != nil {
 			return nil, err
@@ -558,7 +559,7 @@ func buildResponse(
 		Answer:       answer,
 		Evidence: &Evidence{
 			Summary:            summary,
-			ProvidersConsulted: collectProviders(webResp),
+			ProvidersConsulted: collectProviders(webResp, scraped),
 			Partial:            partial,
 		},
 	}
@@ -622,7 +623,19 @@ func buildCitations(webResults []provider.SearchResult) []provider.Citation {
 	return citations
 }
 
-func collectProviders(webResp *search.Response) []string {
+func finalizeResearchCitationFilters(resp *Response, include, exclude provider.StringList) *Response {
+	if resp == nil || len(resp.Citations) == 0 || (len(include) == 0 && len(exclude) == 0) {
+		return resp
+	}
+	kept, remap := search.FilterCitationsByDomains(resp.Citations, include, exclude)
+	if len(kept) != len(resp.Citations) {
+		resp.Answer = search.RemapAnswerCitations(resp.Answer, len(resp.Citations), remap)
+	}
+	resp.Citations = kept
+	return resp
+}
+
+func collectProviders(webResp *search.Response, scraped []ScrapedPage) []string {
 	providers := make([]string, 0, 4)
 	seen := make(map[string]struct{}, 4)
 	add := func(name string) {
@@ -653,6 +666,9 @@ func collectProviders(webResp *search.Response) []string {
 		for _, result := range webResp.Results {
 			addLabel(result.Provider)
 		}
+	}
+	for i := range scraped {
+		addLabel(scraped[i].Provider)
 	}
 	return providers
 }

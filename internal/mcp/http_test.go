@@ -131,6 +131,215 @@ func TestWrapHTTPHandlerJSONRPCFraming(t *testing.T) {
 	})
 }
 
+func TestWrapHTTPHandlerEnvelopeAndBatchNormalization(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty body returns parse error", func(t *testing.T) {
+		t.Parallel()
+		handler := WrapHTTPHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("next handler called for empty body")
+		}), 1<<20)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("  "))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertJSONRPCError(t, rec, http.StatusBadRequest, -32700, nil)
+	})
+
+	t.Run("missing jsonrpc returns invalid request JSON", func(t *testing.T) {
+		t.Parallel()
+		handler := WrapHTTPHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("next handler called for invalid jsonrpc")
+		}), 1<<20)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"id":9,"method":"tools/list"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertJSONRPCError(t, rec, http.StatusBadRequest, -32600, json.RawMessage("9"))
+	})
+
+	t.Run("missing id returns invalid request JSON", func(t *testing.T) {
+		t.Parallel()
+		handler := WrapHTTPHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("next handler called for missing id")
+		}), 1<<20)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"tools/list"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertJSONRPCError(t, rec, http.StatusBadRequest, -32600, nil)
+	})
+
+	t.Run("tools call missing and null params return invalid params", func(t *testing.T) {
+		t.Parallel()
+		for _, body := range []string{
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`,
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":null}`,
+		} {
+			handler := WrapHTTPHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Fatal("next handler called for missing tools/call params")
+			}), 1<<20)
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assertJSONRPCError(t, rec, http.StatusOK, -32602, json.RawMessage("1"))
+		}
+	})
+
+	t.Run("tools call bad name and arguments types do not leak Go internals", func(t *testing.T) {
+		t.Parallel()
+		for _, body := range []string{
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":123}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":"oops"}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":[]}}`,
+		} {
+			handler := WrapHTTPHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Fatal("next handler called for invalid tools/call params")
+			}), 1<<20)
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			out := assertJSONRPCError(t, rec, http.StatusOK, -32602, json.RawMessage("2"))
+			for _, leak := range []string{"Go value", "Go struct", "mcp.CallToolParams", "json: cannot unmarshal"} {
+				if strings.Contains(out, leak) {
+					t.Fatalf("error leaks Go internals %q: %s", leak, out)
+				}
+			}
+		}
+	})
+
+	t.Run("tools list array params does not leak Go internals", func(t *testing.T) {
+		t.Parallel()
+		handler := WrapHTTPHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("next handler called for tools/list array params")
+		}), 1<<20)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		out := assertJSONRPCError(t, rec, http.StatusOK, -32602, json.RawMessage("3"))
+		if strings.Contains(out, "mcp.ListToolsParams") || strings.Contains(out, "Go value") {
+			t.Fatalf("error leaks Go internals: %s", out)
+		}
+	})
+
+	t.Run("notification with unexpected id is invalid request JSON", func(t *testing.T) {
+		t.Parallel()
+		handler := WrapHTTPHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("next handler called for notification with id")
+		}), 1<<20)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":4,"method":"notifications/initialized"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertJSONRPCError(t, rec, http.StatusBadRequest, -32600, json.RawMessage("4"))
+	})
+
+	t.Run("batch returns per-item JSON-RPC results and errors", func(t *testing.T) {
+		t.Parallel()
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var msg map[string]json.RawMessage
+			_ = json.Unmarshal(body, &msg)
+			var method string
+			_ = json.Unmarshal(msg["method"], &method)
+			switch method {
+			case "tools/list":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)
+			case "tools/nope":
+				http.Error(w, fmt.Sprintf("JSON RPC not handled: %q unsupported", "tools/nope"), http.StatusBadRequest)
+			default:
+				w.WriteHeader(http.StatusAccepted)
+			}
+		})
+		handler := WrapHTTPHandler(next, 1<<20)
+		body := `[{"jsonrpc":"2.0","id":1,"method":"tools/list"},{"jsonrpc":"2.0","id":2,"method":"tools/nope","params":{}},{"jsonrpc":"2.0","method":"notifications/initialized"}]`
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		var responses []struct {
+			ID     json.RawMessage `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  *struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &responses); err != nil {
+			t.Fatalf("decode batch response %q: %v", rec.Body.String(), err)
+		}
+		if len(responses) != 2 {
+			t.Fatalf("batch responses = %d, want 2; body=%s", len(responses), rec.Body.String())
+		}
+		var sawResult, sawMethodNotFound bool
+		for _, resp := range responses {
+			if len(resp.Result) > 0 {
+				sawResult = true
+			}
+			if resp.Error != nil && resp.Error.Code == -32601 {
+				sawMethodNotFound = true
+			}
+		}
+		if !sawResult || !sawMethodNotFound {
+			t.Fatalf("batch response = %s, want tools/list result and -32601 error", rec.Body.String())
+		}
+	})
+
+	t.Run("batch with invalid envelope item gets per-item invalid request", func(t *testing.T) {
+		t.Parallel()
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)
+		})
+		handler := WrapHTTPHandler(next, 1<<20)
+		body := `[{"jsonrpc":"2.0"},{"jsonrpc":"2.0","id":1,"method":"tools/list"}]`
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"code":-32600`) {
+			t.Fatalf("batch body = %s, want -32600 item error", rec.Body.String())
+		}
+	})
+
+	t.Run("batch rejected for 2025-06-18 and later", func(t *testing.T) {
+		t.Parallel()
+		handler := WrapHTTPHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("next handler called for batch rejected by protocol version")
+		}), 1<<20)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertJSONRPCError(t, rec, http.StatusBadRequest, -32600, nil)
+	})
+
+	t.Run("batch of notifications returns 202", func(t *testing.T) {
+		t.Parallel()
+		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+		})
+		handler := WrapHTTPHandler(next, 1<<20)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`[{"jsonrpc":"2.0","method":"notifications/initialized"}]`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
+			t.Fatalf("status=%d body=%q, want 202 empty", rec.Code, rec.Body.String())
+		}
+	})
+}
+
 func assertJSONRPCError(t *testing.T, rec *httptest.ResponseRecorder, wantStatus, wantCode int, wantID json.RawMessage) string {
 	t.Helper()
 	if rec.Code != wantStatus {

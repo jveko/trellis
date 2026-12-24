@@ -218,10 +218,7 @@ func DedupeCitations(lists ...[]provider.Citation) []provider.Citation {
 			if strings.TrimSpace(citation.URL) == "" {
 				continue
 			}
-			key := citation.URL
-			if normalized, ok := provider.NormalizeURL(citation.URL); ok && normalized != "" {
-				key = normalized
-			}
+			key := citationDedupeKey(citation.URL)
 			if _, dup := seen[key]; dup {
 				continue
 			}

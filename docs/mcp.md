@@ -72,7 +72,13 @@ priority as `POST /v1/search`. Inputs are `query` (required), `mode`, `intent`,
 `providers` is an optional explicit provider list or `max` subset.
 `include_answer` is optional: omit it for the default (enabled unless
 `response_format=concise`), or pass `false` to suppress answers. Search inputs
-do not include social or X handle filters.
+do not include social or X handle filters. Auto routes may enrich a missing
+answer from the next healthy answer-capable provider; explicit `provider` or
+`providers` selections stay isolated, so an answer is returned only when a
+selected provider supports answers. Citation entries list the answer
+provider's citations first, domain filters apply to citations as well as
+results, and answer citation markers are remapped or removed when entries are
+filtered.
 
 Markdown output starts with `## Search: "query"`, intent/strategy/provider
 metadata, the reasoning line, an answer when present, numbered result blocks
@@ -93,7 +99,8 @@ Markdown output renders `## Extracted:` blocks with title, description,
 language, content, structured JSON, warnings, and truncation markers, plus an
 errors section for per-URL failures. The structured payload is
 `extract.Response` with `results[]` (including `json` when applicable) and
-`errors[]`.
+`errors[]`. Content capped by an upstream provider or by `max_chars` sets
+`truncated` and renders `*[content truncated]*`.
 
 ### Map
 
@@ -104,6 +111,10 @@ filtered to the target host (with subdomains only when
 `include_subdomains=true`), and capped to `max_results` (default 25, max 100).
 Markdown output lists discovered URLs with titles and descriptions; structured
 output is `{"url","provider","results":[{"url","title","description"}]}`.
+A known map provider that is not configured, or a request whose
+`include_subdomains`/`force_fresh` requirement no configured provider can
+serve, returns typed `no_providers`; an explicitly selected provider that
+lacks the requested capability returns `invalid_request`.
 
 ### Research
 
@@ -123,7 +134,13 @@ warning metadata, typed scrape errors, citations, provider errors, and a
 cursor hint when more pages are available. Continuation calls render
 `## Research Results (Page N)`. Research Markdown is capped at 15,000 runes;
 the trailing truncation closes any open untrusted-content delimiters and
-appends `[Output truncated...]`. Structured output is `research.Response`.
+appends `[Output truncated...]`; scraped-page bodies capped to 500 runes also
+include `*[content truncated]*`. Structured output is `research.Response`.
+`verify` suppresses answers (matching search). Citations are filtered by
+`include_domains`/`exclude_domains`, deduplicated canonically (including
+`www.` host variants), and answer citation markers are remapped to the final
+citation list. `providers_consulted` includes both search providers and scrape
+providers.
 
 ### Health
 
@@ -152,6 +169,7 @@ explicit enums:
 | Search `provider` | `auto`, `epochal`, `exa`, `firecrawl`, `parallel`, `tavily`, `you`, `arxiv` |
 | Search `providers` items | `epochal`, `exa`, `firecrawl`, `parallel`, `tavily`, `you`, `arxiv` |
 | Extract `provider` | `auto`, `firecrawl`, `parallel`, `you`, `exa`, `epochal`, `tavily`, `jina`, `native` |
+| `extraction_depth` | `auto`, `basic`, `advanced`, `deep` |
 | Extract `providers` items | `firecrawl`, `parallel`, `you`, `exa`, `epochal`, `tavily`, `jina`, `native` |
 | Map `provider` | `auto`, `firecrawl`, `tavily` |
 | Map `providers` items | `firecrawl`, `tavily` |
@@ -164,6 +182,14 @@ uses the same mode and intent enums as search, but its strategy enum omits
 before any provider call. Research exposes no `synthesize` input. Search
 inputs use `providers` and `include_answer` and have no social or X handle
 fields.
+
+Numeric bounds are enforced by the MCP schemas: search `max_results` 1-20,
+extract `max_chars` 1-200000, `max_total_chars` 1-1000000, `urls` up to 20
+entries, map `max_results` 1-100, and research `web_max_results` 1-20,
+`scrape_top_n` 1-10, `page_size` 1-10. Search and research date fields require
+`YYYY-MM-DD`. Out-of-range values are rejected as typed `invalid_request`
+before any provider call. REST endpoints keep their historical
+default/clamp behavior.
 
 Each tool publishes an output schema accepting either its success payload or
 the typed tool-error payload `{"error": ToolError}`. The extract output schema
@@ -239,6 +265,16 @@ Schema/argument validation failures are rejected by the tool schema layer and
 returned as typed `invalid_request` tool errors, matching semantic validation
 failures from handlers.
 
+JSON-RPC envelope errors are returned as JSON-RPC error objects: malformed
+JSON is `-32700` parse error, missing/invalid `jsonrpc` or method, missing
+request `id`, and unknown methods are `-32600`/`-32601`, and invalid or
+missing `params`/`arguments` types are `-32602` without leaking Go type
+names. Batch requests (supported for protocol versions before 2025-06-18) are
+handled item by item so valid items return results and invalid items return
+per-item JSON-RPC errors; batches on 2025-06-18 and later are rejected with a
+JSON-RPC error. Transport-level HTTP errors (unsupported methods, media type,
+oversized bodies, and missing `Accept`) remain HTTP status responses.
+
 Partial successes return `isError: false` and keep structured failure details:
 search `provider_errors[]`, extract `errors[]` alongside `results[]`,
 research `provider_errors[]` and per-page error fields in `scraped_pages[]`.
@@ -289,8 +325,10 @@ Tool statuses map to the same HTTP status codes the REST API uses:
 Partial provider failures are recorded as provider-error counts and details
 without marking the request failed. Failed or degraded tool calls emit one
 structured log record with tool name, status, error code, provider details,
-and latency. Stats and error views (`GET /v1/stats`, `GET /v1/errors`, the
-console, and offline `trellisctl`) include MCP rows under the `tool`
+and latency. Schema-validation tool errors record `error_code:
+invalid_request`; unknown tools are recorded as `400 invalid_request` rather
+than server failures. Stats and error views (`GET /v1/stats`, `GET /v1/errors`,
+the console, and offline `trellisctl`) include MCP rows under the `tool`
 dimension and filter. See [api.md](api.md#telemetry-and-cost) for telemetry
 details and [configuration.md](configuration.md) for authentication, limits,
 and other environment settings.

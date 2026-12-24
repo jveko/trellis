@@ -3981,3 +3981,162 @@ func TestMCPPanicLogging(t *testing.T) {
 		}
 	})
 }
+
+func TestSchemaBoundsAndFormatsRejected(t *testing.T) {
+	t.Parallel()
+
+	urls := make([]string, 21)
+	for i := range urls {
+		urls[i] = fmt.Sprintf("https://example.com/%d", i)
+	}
+	cases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{name: "search max_results below minimum", tool: "search", args: map[string]any{"query": "x", "max_results": 0}},
+		{name: "search max_results above maximum", tool: "search", args: map[string]any{"query": "x", "max_results": 21}},
+		{name: "search from_date pattern", tool: "search", args: map[string]any{"query": "x", "from_date": "2026/01/01"}},
+		{name: "extract max_chars zero", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_chars": 0}},
+		{name: "extract max_chars too large", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_chars": 200001}},
+		{name: "extract max_total_chars zero", tool: "extract_url", args: map[string]any{"url": "https://example.com", "max_total_chars": 0}},
+		{name: "extract bad extraction_depth", tool: "extract_url", args: map[string]any{"url": "https://example.com", "extraction_depth": "bogus"}},
+		{name: "extract too many urls", tool: "extract_url", args: map[string]any{"urls": urls}},
+		{name: "map max_results zero", tool: "trellis_map", args: map[string]any{"url": "https://example.com", "max_results": 0}},
+		{name: "map max_results too large", tool: "trellis_map", args: map[string]any{"url": "https://example.com", "max_results": 101}},
+		{name: "research web_max_results zero", tool: "research", args: map[string]any{"query": "x", "web_max_results": 0}},
+		{name: "research scrape_top_n too large", tool: "research", args: map[string]any{"query": "x", "scrape_top_n": 11}},
+		{name: "research page_size zero", tool: "research", args: map[string]any{"query": "x", "page_size": 0}},
+		{name: "research to_date pattern", tool: "research", args: map[string]any{"query": "x", "to_date": "bad-date"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			searcher := &stubSearcher{response: sampleSearchResponse()}
+			extractor := &stubExtractor{response: sampleExtractResponse()}
+			researcher := &stubResearcher{response: sampleResearchResponse()}
+			session := connectInMemory(t, searcher, extractor, researcher, nil)
+			res, err := session.CallTool(testContext(t), &sdk.CallToolParams{Name: tc.tool, Arguments: tc.args})
+			if err != nil {
+				t.Fatalf("CallTool returned protocol error: %v", err)
+			}
+			if !res.IsError {
+				t.Fatalf("IsError = false, want schema rejection; content: %s", resultContentText(t, res))
+			}
+			payload := decodeStructured[toolErrorPayload](t, res)
+			if payload.Error.Code != "invalid_request" {
+				t.Fatalf("error code = %q, want invalid_request (message=%q)", payload.Error.Code, payload.Error.Message)
+			}
+			if len(searcher.recordedRequests()) != 0 || len(extractor.recordedRequests()) != 0 || len(researcher.recordedRequests()) != 0 {
+				t.Error("provider called despite schema bounds rejection")
+			}
+		})
+	}
+}
+
+func TestMCPTelemetryErrorCodesForSchemaAndUnknownTool(t *testing.T) {
+	t.Parallel()
+
+	_, path, logger := openMCPTelemetryEnv(t)
+	server := NewServer(Options{
+		Version:   "telemetry-error-code-test",
+		Searcher:  &stubSearcher{response: sampleSearchResponse()},
+		Extractor: &stubExtractor{},
+		Telemetry: logger,
+	})
+	session := connectServer(t, server, nil)
+	ctx := testContext(t)
+
+	res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "search", Arguments: map[string]any{"query": "x", "max_results": 0}})
+	if err != nil {
+		t.Fatalf("CallTool(schema invalid): %v", err)
+	}
+	if !res.IsError {
+		t.Fatal("schema-invalid search IsError = false, want true")
+	}
+	if _, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "unknown_tool", Arguments: map[string]any{}}); err == nil {
+		t.Fatal("unknown tool CallTool error = nil, want JSON-RPC error")
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("telemetry.Close: %v", err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := db.Query(`SELECT tool, status, error_code, error FROM request_log ORDER BY id`)
+	if err != nil {
+		t.Fatalf("query request_log: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	type row struct {
+		tool, code, text string
+		status           int
+	}
+	byTool := make(map[string]row)
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.tool, &r.status, &r.code, &r.text); err != nil {
+			t.Fatalf("scan request_log: %v", err)
+		}
+		byTool[r.tool] = r
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	schemaRow, ok := byTool["search"]
+	if !ok {
+		t.Fatalf("missing search telemetry row: %+v", byTool)
+	}
+	if schemaRow.status != http.StatusBadRequest || schemaRow.code != "invalid_request" {
+		t.Errorf("schema row status/code = %d/%q, want 400/invalid_request", schemaRow.status, schemaRow.code)
+	}
+	if !strings.Contains(schemaRow.text, "Error [invalid_request]") || strings.Contains(schemaRow.text, "validating root") {
+		t.Errorf("schema row error = %q, want formatted typed error without raw validator internals", schemaRow.text)
+	}
+	unknownRow, ok := byTool["unknown_tool"]
+	if !ok {
+		t.Fatalf("missing unknown tool telemetry row: %+v", byTool)
+	}
+	if unknownRow.status != http.StatusBadRequest || unknownRow.code != "invalid_request" {
+		t.Errorf("unknown tool row status/code = %d/%q, want 400/invalid_request", unknownRow.status, unknownRow.code)
+	}
+}
+
+func TestResearchMarkdownMarksDisplayTruncation(t *testing.T) {
+	t.Parallel()
+	resp := &research.Response{
+		Query: "q",
+		ScrapedPages: []research.ScrapedPage{{
+			URL:      "https://example.com/page",
+			Title:    "Long page",
+			Provider: "parallel",
+			Content:  strings.Repeat("content ", 80),
+		}},
+	}
+	md := formatResearchMarkdown(resp)
+	if !strings.Contains(md, "*[content truncated]*") {
+		t.Fatalf("markdown missing truncation marker for 500-rune display cap:\n%s", md)
+	}
+}
+
+func TestClassifyToolErrorCapabilityCodes(t *testing.T) {
+	t.Parallel()
+	unavailable := classifyToolError(&extract.CapabilityError{
+		Message:     "no configured extract provider supports schema",
+		HintText:    "configure firecrawl",
+		Unavailable: true,
+	})
+	if unavailable.Code != "no_providers" || unavailable.Hint != "configure firecrawl" || !unavailable.Retryable {
+		t.Fatalf("unavailable capability error = %+v, want no_providers with hint", unavailable)
+	}
+	explicit := classifyToolError(&extract.CapabilityError{
+		Message:     `extract provider "native" does not support schema`,
+		HintText:    "configure firecrawl",
+		Unavailable: false,
+	})
+	if explicit.Code != "invalid_request" || explicit.Hint != "configure firecrawl" {
+		t.Fatalf("explicit capability error = %+v, want invalid_request with hint", explicit)
+	}
+}

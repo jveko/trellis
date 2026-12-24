@@ -594,9 +594,9 @@ func (s *Server) doExtract(w http.ResponseWriter, r *http.Request, req extract.R
 		)
 		switch {
 		case errors.As(err, &invalid), errors.As(err, &unknown):
-			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "use 1-20 valid http(s) URLs and an extractor name from auto, "+strings.Join(provider.ExtractPriority(), ", ")+", native")
+			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), errorHint(err, "use 1-20 valid http(s) URLs and an extractor name from auto, "+strings.Join(provider.ExtractPriority(), ", ")+", native"))
 		case errors.Is(err, extract.ErrNoProviders):
-			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), "configure an extraction provider key or ensure native extraction is available")
+			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), errorHint(err, "configure an extraction provider key or ensure native extraction is available"))
 		case errors.Is(err, context.Canceled):
 			writeErrorHint(r.Context(), w, http.StatusGatewayTimeout, "canceled", "request canceled", "retry the request if the result is still needed")
 		case errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "timed out"):
@@ -763,7 +763,7 @@ func (s *Server) doResearch(w http.ResponseWriter, r *http.Request, req research
 				ProviderErrors:    allFailed.Errors,
 			})
 		case errors.Is(err, search.ErrNoProviders), errors.Is(err, extract.ErrNoProviders):
-			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), "configure at least one provider API key, then retry or call trellis_health")
+			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), errorHint(err, "configure at least one provider API key, then retry or call trellis_health"))
 		case errors.As(err, &unknownSearch), errors.As(err, &unknownExtract):
 			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "use one of the configured provider names (call trellis_health or GET /v1/health to see them)")
 		case errors.Is(err, search.ErrEmptyQuery):
@@ -874,9 +874,9 @@ func (s *Server) doMap(w http.ResponseWriter, r *http.Request, req extract.MapRe
 		)
 		switch {
 		case errors.As(err, &invalid), errors.As(err, &unknown):
-			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), "provide a valid http(s) URL and a configured map provider such as firecrawl or tavily; call trellis_health to see providers")
+			writeErrorHint(r.Context(), w, http.StatusBadRequest, "invalid_request", err.Error(), errorHint(err, "provide a valid http(s) URL and a configured map provider such as firecrawl or tavily; call trellis_health to see providers"))
 		case errors.Is(err, extract.ErrNoProviders):
-			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health")
+			writeErrorHint(r.Context(), w, http.StatusServiceUnavailable, "no_providers", err.Error(), errorHint(err, "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health"))
 		case errors.As(err, &mapErr):
 			retryable, retryAfter := mapAttemptsRetry(mapErr.Attempts)
 			upstreamCode, param, docsURL := mapAttemptsMetadata(mapErr.Attempts)

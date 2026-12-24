@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"runtime/debug"
 	"strings"
 	"time"
 
+	sdkjsonrpc "github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/jveko/trellis/internal/extract"
@@ -393,10 +395,10 @@ func NewServer(opts Options) *sdk.Server {
 	})
 
 	server.AddReceivingMiddleware(panicRecoveryMiddleware(opts.Logger))
+	server.AddReceivingMiddleware(schemaValidationMiddleware())
 	if opts.Telemetry != nil || opts.Logger != nil {
 		server.AddReceivingMiddleware(telemetryMiddleware(opts.Telemetry, opts.Logger, opts.Costs))
 	}
-	server.AddReceivingMiddleware(schemaValidationMiddleware())
 
 	return server
 }
@@ -476,6 +478,32 @@ func isTimeoutError(err error) bool {
 
 const telemetryMethodToolsCall = "tools/call"
 
+// classifyTelemetryProtocolError maps JSON-RPC protocol errors (for example an
+// unknown tool) to the same client-error status and error code used for typed
+// tool errors instead of recording them as internal server failures.
+func classifyTelemetryProtocolError(err error) (status int, code, text string) {
+	if err == nil {
+		return http.StatusOK, "", ""
+	}
+	var rpcErr *sdkjsonrpc.Error
+	if errors.As(err, &rpcErr) {
+		message := rpcErr.Message
+		if message == "" {
+			message = err.Error()
+		}
+		switch rpcErr.Code {
+		case sdkjsonrpc.CodeInvalidParams, sdkjsonrpc.CodeInvalidRequest, sdkjsonrpc.CodeMethodNotFound:
+			return http.StatusBadRequest, "invalid_request", telemetry.TruncateMessage(message, telemetry.MaxErrorMessageRunes)
+		default:
+			return http.StatusInternalServerError, "internal_error", telemetry.TruncateMessage(message, telemetry.MaxErrorMessageRunes)
+		}
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "unknown tool") {
+		return http.StatusBadRequest, "invalid_request", telemetry.TruncateMessage(err.Error(), telemetry.MaxErrorMessageRunes)
+	}
+	return http.StatusInternalServerError, "internal_error", telemetry.TruncateMessage(err.Error(), telemetry.MaxErrorMessageRunes)
+}
+
 func toolErrorHTTPStatus(code string, hasStructured bool) int {
 	if code == "" {
 		if !hasStructured {
@@ -536,8 +564,7 @@ func telemetryMiddleware(tel *telemetry.Logger, logger *slog.Logger, costs map[s
 			rateLimitedHint := false
 			resultIsError := false
 			if err != nil {
-				status = 500
-				errText = telemetry.TruncateMessage(err.Error(), telemetry.MaxErrorMessageRunes)
+				status, errorCode, errText = classifyTelemetryProtocolError(err)
 			} else if result, ok := res.(*sdk.CallToolResult); ok && result != nil {
 				providerUsed = providerUsedFromStructured(result.StructuredContent)
 				if result.IsError {

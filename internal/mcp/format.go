@@ -333,6 +333,7 @@ func writeScrapedPage(b *strings.Builder, page *research.ScrapedPage) {
 	if page.Provider != "" {
 		fmt.Fprintf(&block, "*Provider:* %s\n", page.Provider)
 	}
+	displayTruncated := page.Truncated
 	switch {
 	case page.Error != "":
 		if page.ErrorCode != "" {
@@ -344,6 +345,9 @@ func writeScrapedPage(b *strings.Builder, page *research.ScrapedPage) {
 			fmt.Fprintf(&block, "*Hint:* %s\n", page.ErrorHint)
 		}
 	case page.Content != "":
+		if len([]rune(page.Content)) > 500 {
+			displayTruncated = true
+		}
 		block.WriteString(truncateRunes(page.Content, 500))
 		if !strings.HasSuffix(block.String(), "\n") {
 			block.WriteString("\n")
@@ -354,7 +358,7 @@ func writeScrapedPage(b *strings.Builder, page *research.ScrapedPage) {
 			block.WriteString("\n")
 		}
 	}
-	if page.Truncated {
+	if displayTruncated {
 		block.WriteString("*[content truncated]*\n")
 	}
 	if len(page.Warnings) > 0 {

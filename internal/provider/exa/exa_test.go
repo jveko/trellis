@@ -676,7 +676,7 @@ func TestExtractRequestMappingSelectionAndTruncation(t *testing.T) {
 		{
 			name:          "default max chars selects matching URL",
 			maxInput:      0,
-			wantMax:       8000,
+			wantMax:       8016,
 			response:      `{"results":[{"url":"https://other.example.com/","title":"Other","text":"other text"},{"url":"https://example.com/page","title":"Matching Page","text":"abcdef"}]}`,
 			wantURL:       rawURL,
 			wantTitle:     "Matching Page",
@@ -686,7 +686,7 @@ func TestExtractRequestMappingSelectionAndTruncation(t *testing.T) {
 		{
 			name:          "explicit max chars",
 			maxInput:      123,
-			wantMax:       123,
+			wantMax:       139,
 			response:      `{"results":[{"url":"https://example.com/page","title":"Matching Page","text":"abcdef"}]}`,
 			wantURL:       rawURL,
 			wantTitle:     "Matching Page",
@@ -696,7 +696,7 @@ func TestExtractRequestMappingSelectionAndTruncation(t *testing.T) {
 		{
 			name:          "truncates to max chars",
 			maxInput:      4,
-			wantMax:       4,
+			wantMax:       20,
 			response:      `{"results":[{"url":"https://example.com/page","title":"Matching Page","text":"abcdef"}]}`,
 			wantURL:       rawURL,
 			wantTitle:     "Matching Page",
@@ -704,9 +704,19 @@ func TestExtractRequestMappingSelectionAndTruncation(t *testing.T) {
 			wantTruncated: true,
 		},
 		{
+			name:          "upstream response filling probe cap is marked truncated",
+			maxInput:      100,
+			wantMax:       116,
+			response:      `{"results":[{"url":"https://example.com/page","title":"Matching Page","text":"` + strings.Repeat("a", 116) + `"}]}`,
+			wantURL:       rawURL,
+			wantTitle:     "Matching Page",
+			wantContent:   strings.Repeat("a", 100),
+			wantTruncated: true,
+		},
+		{
 			name:          "no matching URL uses first result",
 			maxInput:      100,
-			wantMax:       100,
+			wantMax:       116,
 			response:      `{"results":[{"url":"https://other.example.com/","title":"First","text":"first text"}]}`,
 			wantURL:       "https://other.example.com/",
 			wantTitle:     "First",

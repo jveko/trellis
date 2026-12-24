@@ -225,7 +225,7 @@ func supportsContent(name string) bool {
 func (a *Aggregator) resolveExplicitProvider(p searchParams) (routeDecision, error) {
 	providerName := p.provider
 	if !a.canServe(providerName) {
-		return routeDecision{}, &UnknownProviderError{Name: providerName}
+		return routeDecision{}, a.explicitProviderError(providerName)
 	}
 	return routeDecision{
 		Provider: providerName,

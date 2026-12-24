@@ -364,7 +364,7 @@ func (a *Aggregator) enrichSingleAnswer(
 		resp.Answer = out.Answer
 		cites := providerCitations(out.Citations, out.Results)
 		if len(cites) > 0 {
-			resp.Citations = DedupeCitations(resp.Citations, cites)
+			resp.Citations = DedupeCitations(cites, resp.Citations)
 		}
 		return
 	}
@@ -437,13 +437,23 @@ func (a *Aggregator) runDirectLegsMax(ctx context.Context, names []string, queri
 	return outcomes
 }
 
-func multiLegCitations(legs []directLegOutcome) []provider.Citation {
+// multiLegCitationsWithPriority places the answer-producing leg's citations
+// first so answer citation markers stay aligned with the response citations.
+func multiLegCitationsWithPriority(legs []directLegOutcome, priority int) []provider.Citation {
 	citationLists := make([][]provider.Citation, 0, len(legs))
-	for _, leg := range legs {
-		if !leg.ok {
-			continue
+	addLeg := func(i int) {
+		if i < 0 || i >= len(legs) || !legs[i].ok {
+			return
 		}
-		citationLists = append(citationLists, providerCitations(leg.out.Citations, leg.out.Results))
+		citationLists = append(citationLists, providerCitations(legs[i].out.Citations, legs[i].out.Results))
+	}
+	if priority >= 0 && priority < len(legs) {
+		addLeg(priority)
+	}
+	for i := range legs {
+		if i != priority {
+			addLeg(i)
+		}
 	}
 	return DedupeCitations(citationLists...)
 }
@@ -496,10 +506,12 @@ func (a *Aggregator) executeExplicit(
 	fused := fuseAndDedupe(lists, maxResults)
 
 	answer := ""
+	answerLeg := -1
 	if p.includeAnswer && p.responseFormat != "concise" {
-		for _, leg := range legs {
+		for i, leg := range legs {
 			if leg.ok && supportsAnswer(leg.name) && strings.TrimSpace(leg.out.Answer) != "" {
 				answer = leg.out.Answer
+				answerLeg = i
 				break
 			}
 		}
@@ -511,7 +523,7 @@ func (a *Aggregator) executeExplicit(
 		ProviderUsed: "blended(" + label + ")",
 		Results:      fused,
 		Answer:       answer,
-		Citations:    multiLegCitations(legs),
+		Citations:    multiLegCitationsWithPriority(legs, answerLeg),
 		RouteDebug:   &RouteDebug{Intent: intent, Strategy: strategy, Reason: "Explicit providers"},
 		ProviderErrors: func() []ProviderError {
 			if len(perrs) == 0 {
@@ -562,15 +574,17 @@ func (a *Aggregator) executeBlend(
 
 	label := strings.Join(names, "+")
 	var answer string
+	answerLeg := -1
 	providerUsed := "blended(" + label + ")"
 	reason := "Blended " + label
 	if verify {
 		providerUsed = "verify(" + label + ")"
 		reason = "Verify " + label + " — corroboration counts attached"
 	} else if includeAnswer && p.responseFormat != "concise" {
-		for _, leg := range legs {
+		for i, leg := range legs {
 			if leg.ok && supportsAnswer(leg.name) && strings.TrimSpace(leg.out.Answer) != "" {
 				answer = leg.out.Answer
+				answerLeg = i
 				break
 			}
 		}
@@ -585,7 +599,7 @@ func (a *Aggregator) executeBlend(
 		ProviderUsed:   providerUsed,
 		Results:        fused,
 		Answer:         answer,
-		Citations:      multiLegCitations(legs),
+		Citations:      multiLegCitationsWithPriority(legs, answerLeg),
 		RouteDebug:     &RouteDebug{Intent: route.intent, Strategy: route.strategy, Reason: reason},
 		ProviderErrors: providerErrors,
 	}, nil
@@ -743,10 +757,12 @@ func (a *Aggregator) executeMax(
 	fused := fuseAndDedupe(lists, maxResults)
 
 	answer := ""
+	answerLeg := -1
 	if p.includeAnswer && p.responseFormat != "concise" {
-		for _, leg := range legs {
+		for i, leg := range legs {
 			if leg.ok && supportsAnswer(leg.name) && strings.TrimSpace(leg.out.Answer) != "" {
 				answer = leg.out.Answer
+				answerLeg = i
 				break
 			}
 		}
@@ -764,7 +780,7 @@ func (a *Aggregator) executeMax(
 		ProviderUsed:   "max(" + label + ")",
 		Results:        fused,
 		Answer:         answer,
-		Citations:      multiLegCitations(legs),
+		Citations:      multiLegCitationsWithPriority(legs, answerLeg),
 		RouteDebug:     &RouteDebug{Intent: intent, Strategy: "max", Reason: "Maximum: all providers + corroboration + content scrape"},
 		ProviderErrors: providerErrors,
 	}, nil

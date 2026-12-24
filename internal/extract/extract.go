@@ -46,11 +46,44 @@ var ErrNoProviders = errors.New("no extract providers configured")
 
 // InvalidRequestError reports a malformed extract request.
 type InvalidRequestError struct {
-	Message string
+	Message  string
+	HintText string
 }
 
 func (e InvalidRequestError) Error() string {
 	return e.Message
+}
+
+// Hint returns an optional actionable next step for the error.
+func (e InvalidRequestError) Hint() string {
+	return e.HintText
+}
+
+// CapabilityError reports a request whose capability requirements cannot be
+// served. Unavailable is true when no configured provider supports the
+// requested capability; false when an explicitly selected provider cannot.
+type CapabilityError struct {
+	Message     string
+	HintText    string
+	Unavailable bool
+}
+
+func (e *CapabilityError) Error() string {
+	return e.Message
+}
+
+// Hint returns an actionable next step for the missing capability.
+func (e *CapabilityError) Hint() string {
+	return e.HintText
+}
+
+// Unwrap exposes ErrNoProviders for auto-selected requests that cannot be
+// served by any configured provider.
+func (e *CapabilityError) Unwrap() error {
+	if e != nil && e.Unavailable {
+		return ErrNoProviders
+	}
+	return nil
 }
 
 // UnknownProviderError reports a provider name that is unknown or not
@@ -549,7 +582,8 @@ func (a *Aggregator) ExtractOne(ctx context.Context, rawURL string, opts Extract
 	valid, err := provider.ValidateURL(trimmed)
 	if err != nil {
 		return provider.ExtractResult{}, &InvalidRequestError{
-			Message: fmt.Sprintf("invalid url %q: %v", trimmed, err),
+			Message:  fmt.Sprintf("invalid url %q: %v", trimmed, err),
+			HintText: "provide a valid http(s) URL",
 		}
 	}
 	schema, err := validateSchema(opts.Schema)
@@ -580,7 +614,7 @@ func validateURLs(raws []string) ([]string, error) {
 		}
 	}
 	if len(trimmed) == 0 {
-		return nil, &InvalidRequestError{Message: "at least one url is required"}
+		return nil, &InvalidRequestError{Message: "at least one url is required", HintText: "provide 1-20 valid http(s) URLs"}
 	}
 
 	urls := make([]string, 0, len(trimmed))
@@ -588,7 +622,7 @@ func validateURLs(raws []string) ([]string, error) {
 	for _, raw := range trimmed {
 		valid, err := provider.ValidateURL(raw)
 		if err != nil {
-			return nil, &InvalidRequestError{Message: fmt.Sprintf("invalid url %q: %v", raw, err)}
+			return nil, &InvalidRequestError{Message: fmt.Sprintf("invalid url %q: %v", raw, err), HintText: "provide valid http(s) URLs"}
 		}
 		key, ok := provider.NormalizeURL(valid)
 		if !ok {
@@ -601,7 +635,7 @@ func validateURLs(raws []string) ([]string, error) {
 		urls = append(urls, valid)
 	}
 	if len(urls) > MaxURLs {
-		return nil, &InvalidRequestError{Message: fmt.Sprintf("too many urls: maximum is %d", MaxURLs)}
+		return nil, &InvalidRequestError{Message: fmt.Sprintf("too many urls: maximum is %d", MaxURLs), HintText: fmt.Sprintf("provide at most %d URLs", MaxURLs)}
 	}
 	return urls, nil
 }
@@ -612,11 +646,11 @@ func validateSchema(raw json.RawMessage) (json.RawMessage, error) {
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, &InvalidRequestError{Message: "schema must be valid JSON"}
+		return nil, &InvalidRequestError{Message: "schema must be valid JSON", HintText: "provide a JSON Schema object"}
 	}
 	var decoded any
 	if err := jsonv2.Unmarshal(trimmed, &decoded, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)); err != nil {
-		return nil, &InvalidRequestError{Message: "schema must be valid JSON"}
+		return nil, &InvalidRequestError{Message: "schema must be valid JSON", HintText: "provide a JSON Schema object"}
 	}
 	out := make(json.RawMessage, len(raw))
 	copy(out, raw)
@@ -702,7 +736,8 @@ func (a *Aggregator) Map(ctx context.Context, req MapRequest) (*MapResponse, err
 	valid, err := provider.ValidateURL(trimmed)
 	if err != nil {
 		return nil, &InvalidRequestError{
-			Message: fmt.Sprintf("invalid url %q: %v", trimmed, err),
+			Message:  fmt.Sprintf("invalid url %q: %v", trimmed, err),
+			HintText: "provide a valid http(s) URL",
 		}
 	}
 	selected, _, err := a.selectMapProviders(req.Provider, req.Providers, req)
@@ -882,7 +917,10 @@ func (a *Aggregator) selectMapProviders(providerName string, filter []string, re
 			return nil, nil, &UnknownProviderError{Name: key, Message: fmt.Sprintf("provider %q does not support map discovery", key)}
 		}
 		if eligible, missing := mapProviderEligible(mp.Name(), req); !eligible {
-			return nil, nil, &InvalidRequestError{Message: fmt.Sprintf("map provider %q does not support %s; %s", mp.Name(), strings.Join(missing, "/"), mapCapabilityHint(missing))}
+			return nil, nil, &InvalidRequestError{
+				Message:  fmt.Sprintf("map provider %q does not support %s", mp.Name(), strings.Join(missing, "/")),
+				HintText: mapCapabilityHint(missing),
+			}
 		}
 		return []provider.MapProvider{mp}, []string{mp.Name()}, nil
 	}
@@ -932,7 +970,11 @@ func (a *Aggregator) selectMapProviders(providerName string, filter []string, re
 					missing = append(missing, key)
 				}
 			}
-			return nil, nil, &InvalidRequestError{Message: fmt.Sprintf("no configured map provider supports %s; %s", strings.Join(missing, "/"), mapCapabilityHint(missing))}
+			return nil, nil, &CapabilityError{
+				Message:     fmt.Sprintf("no configured map provider supports %s", strings.Join(missing, "/")),
+				HintText:    mapCapabilityHint(missing),
+				Unavailable: true,
+			}
 		}
 		return nil, nil, ErrNoProviders
 	}
@@ -1116,7 +1158,15 @@ func (a *Aggregator) providerLookupError(key, kind string) error {
 		if kind != "map" && !info.Extract {
 			return &UnknownProviderError{Name: key, Message: fmt.Sprintf("provider %q does not support extract", key)}
 		}
-		return &UnknownProviderError{Name: key, Message: fmt.Sprintf("%s provider %q is not configured", kind, key)}
+		hint := "configure this provider's API key or omit the provider to use the fallback chain"
+		if kind == "map" {
+			hint = "configure this map provider's API key (Firecrawl or Tavily), or omit the provider to use the configured map providers"
+		}
+		return &CapabilityError{
+			Message:     fmt.Sprintf("%s provider %q is not configured", kind, key),
+			HintText:    hint,
+			Unavailable: true,
+		}
 	}
 	if kind == "map" {
 		return &UnknownProviderError{Name: key, Message: fmt.Sprintf("unknown map provider %q", key)}
@@ -1136,7 +1186,10 @@ func (a *Aggregator) selectProviders(providerName string, filter []string, setti
 			return nil, nil, a.providerLookupError(key, "extract")
 		}
 		if eligible, missing := providerSupportsRequirements(p.Name(), reqs); !eligible {
-			return nil, nil, &InvalidRequestError{Message: fmt.Sprintf("extract provider %q does not support %s; %s", p.Name(), capabilityRequirementLabel(missing), capabilityHint(missing))}
+			return nil, nil, &InvalidRequestError{
+				Message:  fmt.Sprintf("extract provider %q does not support %s", p.Name(), capabilityRequirementLabel(missing)),
+				HintText: capabilityHint(missing),
+			}
 		}
 		return []provider.ExtractProvider{p}, []string{p.Name()}, nil
 	}
@@ -1173,7 +1226,11 @@ func (a *Aggregator) selectProviders(providerName string, filter []string, setti
 	}
 	if len(selected) == 0 {
 		if missing := reqs.requestedMissing(); len(missing) > 0 {
-			return nil, nil, &InvalidRequestError{Message: fmt.Sprintf("no configured extract provider supports %s; %s", capabilityRequirementLabel(missing), capabilityHint(missing))}
+			return nil, nil, &CapabilityError{
+				Message:     fmt.Sprintf("no configured extract provider supports %s", capabilityRequirementLabel(missing)),
+				HintText:    capabilityHint(missing),
+				Unavailable: true,
+			}
 		}
 		return nil, nil, ErrNoProviders
 	}

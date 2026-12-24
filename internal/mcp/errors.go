@@ -122,7 +122,28 @@ func classifyToolError(err error) ToolError {
 	var extractUnknown *extract.UnknownProviderError
 	var extractInvalid *extract.InvalidRequestError
 	var extractFailures *extract.ProviderFailuresError
+	var capabilityErr *extract.CapabilityError
 	switch {
+	case errors.As(err, &capabilityErr):
+		code := "invalid_request"
+		retryable := false
+		if capabilityErr.Unavailable {
+			code = "no_providers"
+			retryable = true
+		}
+		hint := capabilityErr.Hint()
+		if hint == "" {
+			hint = "configure a provider key or call trellis_health"
+			if mapCall {
+				hint = "configure a map-capable provider key (Firecrawl or Tavily) or call trellis_health"
+			}
+		}
+		return ToolError{
+			Code:      code,
+			Message:   err.Error(),
+			Hint:      hint,
+			Retryable: retryable,
+		}
 	case errors.Is(err, search.ErrNoProviders), errors.Is(err, extract.ErrNoProviders):
 		hint := "configure a provider key or call trellis_health"
 		if mapCall {
@@ -151,9 +172,12 @@ func classifyToolError(err error) ToolError {
 			Hint:    hint,
 		}
 	case errors.As(err, &extractInvalid):
-		hint := "provider options: auto, " + strings.Join(provider.ExtractPriority(), ", ") + ", native; provide 1-20 valid http(s) URLs and valid formats"
-		if mapCall {
-			hint = "provider options: auto, " + strings.Join(provider.MapProviders(), ", ") + "; provide a valid http(s) URL and query"
+		hint := extractInvalid.Hint()
+		if hint == "" {
+			hint = "provider options: auto, " + strings.Join(provider.ExtractPriority(), ", ") + ", native; provide 1-20 valid http(s) URLs and valid formats"
+			if mapCall {
+				hint = "provider options: auto, " + strings.Join(provider.MapProviders(), ", ") + "; provide a valid http(s) URL and query"
+			}
 		}
 		return ToolError{
 			Code:    "invalid_request",

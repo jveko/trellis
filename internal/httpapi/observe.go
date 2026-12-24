@@ -2,8 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/jveko/trellis/internal/extract"
@@ -11,6 +13,21 @@ import (
 	"github.com/jveko/trellis/internal/search"
 	"github.com/jveko/trellis/internal/telemetry"
 )
+
+type errorHinter interface {
+	Hint() string
+}
+
+// errorHint prefers a typed error's actionable hint over a generic fallback.
+func errorHint(err error, fallback string) string {
+	var hinter errorHinter
+	if errors.As(err, &hinter) {
+		if hint := strings.TrimSpace(hinter.Hint()); hint != "" {
+			return hint
+		}
+	}
+	return fallback
+}
 
 type telemetryEventKey struct{}
 

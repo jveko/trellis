@@ -2570,3 +2570,42 @@ func TestResearchPartialScrapeBudgetPagination(t *testing.T) {
 		t.Fatalf("calls searcher=%d extractor=%d, want 1/0", len(searcher.Calls()), len(extractor.Calls()))
 	}
 }
+
+func TestResearchFiltersCitationsByDomainAndRemapsAnswer(t *testing.T) {
+	t.Parallel()
+	searcher := &stubSearcher{fn: func(_ context.Context, req search.Request) (*search.Response, error) {
+		return &search.Response{
+			Query:        req.Query,
+			ProviderUsed: "tavily",
+			Results: []provider.SearchResult{
+				{URL: "https://go.dev/ref", Title: "Go", Snippet: "s", Provider: "tavily"},
+			},
+			Answer: "Go 1.27 facts [1][2][3].",
+			Citations: []provider.Citation{
+				{URL: "https://go.dev/ref", Title: "Go"},
+				{URL: "https://uradical.io/post", Title: "Outside"},
+				{URL: "https://go.dev/blog/release", Title: "Go Blog"},
+			},
+		}, nil
+	}}
+	extractor := &stubExtractor{fn: func(_ context.Context, url string, _ extract.ExtractOptions) (provider.ExtractResult, error) {
+		return provider.ExtractResult{URL: url, Title: "Go", Content: goodScrapedContent(url), Provider: "parallel"}, nil
+	}}
+	agg := research.NewAggregator(searcher, extractor)
+	resp, err := agg.Research(context.Background(), research.Request{
+		Query:          "go release",
+		IncludeDomains: provider.StringList{"go.dev"},
+	})
+	if err != nil {
+		t.Fatalf("Research() error = %v", err)
+	}
+	if len(resp.Citations) != 2 || resp.Citations[0].URL != "https://go.dev/ref" || resp.Citations[1].URL != "https://go.dev/blog/release" {
+		t.Fatalf("citations = %+v, want only go.dev citations", resp.Citations)
+	}
+	if resp.Answer != "Go 1.27 facts [1][2]." {
+		t.Fatalf("answer = %q, want remapped markers", resp.Answer)
+	}
+	if resp.Evidence == nil || !strSliceEqual(resp.Evidence.ProvidersConsulted, []string{"tavily", "parallel"}) {
+		t.Fatalf("providers consulted = %+v, want [tavily parallel]", resp.Evidence)
+	}
+}

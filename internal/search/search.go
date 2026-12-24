@@ -40,10 +40,14 @@ var (
 // UnknownProviderError reports a provider name that is not configured or
 // cannot serve search requests.
 type UnknownProviderError struct {
-	Name string
+	Name    string
+	Message string
 }
 
 func (e UnknownProviderError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
 	return fmt.Sprintf("unknown search provider %q", e.Name)
 }
 
@@ -454,6 +458,14 @@ func (a *Aggregator) canServe(name string) bool {
 	return true
 }
 
+func (a *Aggregator) explicitProviderError(name string) error {
+	key := strings.ToLower(strings.TrimSpace(name))
+	if info, ok := provider.ProviderInfoByName(key); ok && info.Search {
+		return &UnknownProviderError{Name: key, Message: fmt.Sprintf("search provider %q is not configured", key)}
+	}
+	return &UnknownProviderError{Name: key}
+}
+
 func (a *Aggregator) selectExplicitProviders(names []string) ([]provider.SearchProvider, []string, error) {
 	wanted := make(map[string]struct{}, len(names))
 	for _, raw := range names {
@@ -463,7 +475,7 @@ func (a *Aggregator) selectExplicitProviders(names []string) ([]provider.SearchP
 		}
 		p, ok := a.lookupProvider(name)
 		if !ok || !supportsSearch(p) || !a.isConfigured(name) {
-			return nil, nil, &UnknownProviderError{Name: name}
+			return nil, nil, a.explicitProviderError(name)
 		}
 		wanted[name] = struct{}{}
 	}
@@ -673,7 +685,11 @@ func (a *Aggregator) Search(ctx context.Context, req Request) (*Response, error)
 	}
 
 	if p.strategy == "max" {
-		return a.searchMax(ctx, p)
+		resp, err := a.searchMax(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		return finalizeSearchResponse(p, resp), nil
 	}
 
 	if len(p.providers) > 0 && p.provider == "auto" {
@@ -691,7 +707,7 @@ func (a *Aggregator) Search(ctx context.Context, req Request) (*Response, error)
 			keyParams.intent = intent
 			keyParams.strategy = strategy
 			key := cacheKey(keyParams, names)
-			return a.fetch(ctx, key, p.forceFresh, func(workCtx context.Context) (*Response, error) {
+			resp, err := a.fetch(ctx, key, p.forceFresh, func(workCtx context.Context) (*Response, error) {
 				route := routeResult{
 					intent:         intent,
 					strategy:       strategy,
@@ -708,6 +724,10 @@ func (a *Aggregator) Search(ctx context.Context, req Request) (*Response, error)
 				}
 				return a.finalizeDeep(budgetCtx, route, strings.Join(names, "+"), resp), nil
 			})
+			if err != nil {
+				return nil, err
+			}
+			return finalizeSearchResponse(p, resp), nil
 		}
 	}
 
@@ -726,7 +746,11 @@ func (a *Aggregator) Search(ctx context.Context, req Request) (*Response, error)
 	keyParams.intent = route.intent
 	keyParams.strategy = route.strategy
 	key := cacheKey(keyParams, plan.selectedNames(route))
-	return a.fetch(ctx, key, p.forceFresh, func(workCtx context.Context) (*Response, error) {
+	resp, err := a.fetch(ctx, key, p.forceFresh, func(workCtx context.Context) (*Response, error) {
 		return a.dispatch(workCtx, p, route, plan)
 	})
+	if err != nil {
+		return nil, err
+	}
+	return finalizeSearchResponse(p, resp), nil
 }

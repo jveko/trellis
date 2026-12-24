@@ -98,9 +98,10 @@ Research `scraped_pages[]` failures include `error`, `error_code`,
 
 `POST /v1/map` and `GET /v1/map` return
 `{url, provider, results:[{url,title,description}]}`. A missing or invalid URL,
-or an unknown provider, returns `400 invalid_request`. No configured map
-provider returns `503 no_providers`; an unwired mapper returns `503
-unavailable`. When every map provider fails, the response is `502
+or an unknown provider, returns `400 invalid_request`. No configured provider
+that can serve the request (including a known provider that is not configured
+or lacks a requested capability such as `include_subdomains`) returns `503
+no_providers`; an unwired mapper returns `503 unavailable`. When every map provider fails, the response is `502
 provider_error` with top-level `attempts[]` carrying the typed attempt list
 (`provider`, `code`, `hint`, `detail`, `retryable`, `retry_after_seconds`,
 `status_code`, `upstream_code`, `request_id`, `param`, `docs_url`), plus
@@ -112,8 +113,9 @@ top-level `retryable`, `retry_after_seconds` (and the `Retry-After` header),
 `POST /v1/extract` accepts `schema` (JSON schema object or raw), `prompt`, and
 `extraction_depth`. `GET /v1/extract` accepts `prompt`, `extraction_depth`, and
 `schema` as a URL-encoded raw JSON string. Invalid `schema` JSON returns `400
-invalid_request` before calling extractors. MCP `extract_url` accepts the same
-`schema`, `prompt`, and `extraction_depth` fields.
+invalid_request` before calling extractors. A valid schema/prompt request with
+no configured capable extractor returns `503 no_providers`. MCP `extract_url`
+accepts the same `schema`, `prompt`, and `extraction_depth` fields.
 
 ## Provider error codes
 
@@ -261,7 +263,9 @@ MCP telemetry maps tool errors to statuses matching the REST mapping for log
 rows: 400 for validation, 429 for rate or quota errors, 502 for
 `provider_error`, 503 for `no_providers`, `synthesis_unavailable`, or
 `unavailable`, 504 for timeout or canceled, 410 for `cursor_expired`, and 500
-for internal or unclassified failures.
+for internal or unclassified failures. Schema-validation failures are recorded
+with `error_code: invalid_request`; unknown tools and malformed JSON-RPC
+requests are client errors (`400 invalid_request`), not server failures.
 
 See [api.md](api.md) for REST routes and payloads, [mcp.md](mcp.md) for tool
 schemas, [configuration.md](configuration.md) for retry and key-pool settings,

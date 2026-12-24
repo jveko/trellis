@@ -24,6 +24,7 @@ const (
 	maxSearchResults       = 100
 	defaultMaxChars        = 8000
 	maxTextCharacters      = 5_000_000
+	truncationProbeExtra   = 16
 	searchContentMaxChars  = 10000
 	searchMaxAttempts      = 3
 	extractMaxAttempts     = 2
@@ -501,6 +502,10 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	if maxChars > maxTextCharacters {
 		maxChars = maxTextCharacters
 	}
+	requestedChars := maxChars + truncationProbeExtra
+	if requestedChars > maxTextCharacters {
+		requestedChars = maxTextCharacters
+	}
 	var maxAgeHours *int
 	if q.ForceFresh {
 		zero := 0
@@ -508,7 +513,7 @@ func (p *Provider) Extract(ctx context.Context, q provider.ExtractQuery) (provid
 	}
 	body, err := json.Marshal(contentsRequest{
 		URLs:        []string{q.URL},
-		Text:        textContents{MaxCharacters: maxChars},
+		Text:        textContents{MaxCharacters: requestedChars},
 		MaxAgeHours: maxAgeHours,
 	})
 	if err != nil {
